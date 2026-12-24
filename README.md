@@ -35,6 +35,9 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z` | Redo |
 | `C` | Show or hide completed tasks |
+| `Ctrl+K` or `/` | Search tasks and commands |
+| `Ctrl+O` | Import a backup |
+| `Ctrl+E` | Export a backup |
 | `Esc` | Leave the capture bar |
 | `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
@@ -42,15 +45,26 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 
 A deleted task goes to the trash, where it is kept for 30 days.
 
+## Backups
+
+`Ctrl+E` writes everything to one JSON file, in the format the web, iOS and Android apps share, so a backup made here imports there and theirs import here. `Ctrl+O` reads one, or name it when starting: `gsd backup.json`.
+
+An import shows what the file holds and asks before it changes anything:
+
+- **Merge** adds the file's tasks beside yours. A task whose id is already taken gets a new one.
+- **Replace** makes this app match the file, and says first how many of your tasks that removes. A file with nothing GSD can restore is refused, so another app's export can never empty your matrix.
+
+A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. Smart views and settings are left out, because this app does not have them yet, and it says so when it does.
+
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags), complete, move, delete, and undo and redo.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags), complete, move, delete, undo and redo, the command palette, and import and export.
 
-Not here yet: the command palette, import and export in the shared backup format, due dates, recurrence, subtasks, a view of the trash, and sync with the other GSD apps.
+Not here yet: due dates, recurrence, subtasks, views of the archive and the trash, smart views, and sync with the other GSD apps.
 
 ## Staying in step with the other apps
 
-The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus and three backup files. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
+The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus and three backup files, which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
 
 ## Building
 

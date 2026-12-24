@@ -268,5 +268,10 @@ QString TaskValidator::problem(const Task &task) {
         return QStringLiteral("At most 50 dependencies");
     if (task.estimatedMinutes && (*task.estimatedMinutes < 1 || *task.estimatedMinutes > 10080))
         return QStringLiteral("Estimate must be 1 to 10080 minutes");
+    if (task.timeEntries.size() > 1000)
+        return QStringLiteral("At most 1000 time entries");
+    for (const TimeEntry &entry : task.timeEntries)
+        if (entry.notes && entry.notes->size() > 200)
+            return QStringLiteral("Time entry notes are limited to 200 characters");
     return {};
 }

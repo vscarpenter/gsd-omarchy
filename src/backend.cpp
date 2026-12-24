@@ -1,7 +1,17 @@
 #include "backend.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QEventLoopLocker>
+#include <QFile>
+#include <QFileInfo>
+#include <QPointer>
 #include <QRegularExpression>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QThreadPool>
 #include <algorithm>
+#include <memory>
 
 #include "captureparser.h"
 
@@ -25,7 +35,13 @@ bool before(const Task &a, const Task &b) {
 
 } // namespace
 
-Backend::Backend(TaskStore *store, QObject *parent) : QObject(parent), m_store(store) {
+Backend::Backend(TaskStore *store, FilePicker *picker, QObject *parent)
+    : QObject(parent), m_store(store), m_picker(picker) {
+    if (m_picker) {
+        connect(m_picker, &FilePicker::openSelected, this, &Backend::readBackup);
+        connect(m_picker, &FilePicker::saveSelected, this, &Backend::writeBackup);
+        connect(m_picker, &FilePicker::failed, this, &Backend::problem);
+    }
     m_showCompleted = m_store->setting(QStringLiteral("showCompleted"), QStringLiteral("1")) != QLatin1String("0");
     connect(m_store, &TaskStore::changed, this, &Backend::refresh);
     refresh();
@@ -228,6 +244,37 @@ void Backend::moveSelection(int dx, int dy) {
     }
 }
 
+QVariantList Backend::find(const QString &query, int limit) const {
+    // The whole trimmed text as one piece, as every GSD client searches.
+    const QString needle = query.trimmed().toLower();
+    if (needle.isEmpty())
+        return {};
+    QList<Task> found;
+    for (const Task &task : m_store->tasks()) {
+        if (task.completed || task.savedAt.isValid())
+            continue;
+        bool matches = task.title.toLower().contains(needle) || task.description.toLower().contains(needle);
+        for (qsizetype i = 0; !matches && i < task.tags.size(); ++i)
+            matches = task.tags[i].toLower().contains(needle);
+        for (qsizetype i = 0; !matches && i < task.subtasks.size(); ++i)
+            matches = task.subtasks[i].title.toLower().contains(needle);
+        if (matches)
+            found << task;
+    }
+    std::sort(found.begin(), found.end(), before);
+    QVariantList results;
+    for (qsizetype i = 0; i < found.size() && i < limit; ++i) {
+        QStringList tags;
+        for (const QString &tag : found[i].tags)
+            tags << QLatin1Char('#') + tag;
+        results << QVariantMap{{"id", found[i].id},
+                               {"title", found[i].title},
+                               {"detail", tags.join(QLatin1Char(' '))},
+                               {"quadrant", static_cast<int>(found[i].quadrant())}};
+    }
+    return results;
+}
+
 QVariantMap Backend::task(const QString &id) const {
     const auto current = m_store->task(id);
     if (!current)
@@ -275,4 +322,160 @@ QString Backend::save(const QString &id, const QString &title, const QString &no
         return tr("This task could not be saved");
     record(current, stored);
     return {};
+}
+
+void Backend::setBusy(bool busy) {
+    if (m_busy == busy)
+        return;
+    m_busy = busy;
+    emit busyChanged();
+}
+
+QVariantMap Backend::pendingImport() const {
+    if (!m_pending)
+        return {};
+    // What a Replace would do, worked out without doing it.
+    const ImportPlan replaced = ImportPlanner::replace(m_store->contents(), *m_pending, m_store->currentTime());
+    return {{"file", m_pendingName},
+            {"tasks", static_cast<int>(m_pending->backup.tasks.size())},
+            {"skipped", m_pending->skippedRows},
+            {"leftOut", m_pending->leftOut},
+            {"removes", replaced.removed},
+            {"replaceRefused", replaced.refused}};
+}
+
+void Backend::chooseImport() {
+    if (m_busy)
+        return;
+    if (!m_store->isOpen())
+        emit problem(storeProblem());
+    else if (!m_picker)
+        emit problem(tr("There is no file dialog to choose a backup with"));
+    else
+        m_picker->openBackup();
+}
+
+void Backend::chooseExport() {
+    if (m_busy)
+        return;
+    if (!m_store->isOpen()) {
+        emit problem(storeProblem());
+        return;
+    }
+    if (!m_picker) {
+        emit problem(tr("There is no file dialog to choose a backup with"));
+        return;
+    }
+    const QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    const QString folder = QDir(documents).exists() ? documents : QDir::homePath();
+    const QString day = m_store->currentTime().toLocalTime().date().toString(Qt::ISODate);
+    m_picker->saveBackup(QUrl::fromLocalFile(folder + QStringLiteral("/gsd-backup-%1.json").arg(day)));
+}
+
+void Backend::readBackup(const QUrl &url) {
+    if (m_busy)
+        return;
+    setBusy(true);
+    const QString path = url.toLocalFile();
+    const QDateTime now = m_store->currentTime();
+    // A large backup takes a moment to read, so it is read off the window's
+    // thread. The lock keeps the app alive until the answer is back, and it
+    // is let go on the window's thread, with the answer.
+    QPointer<Backend> self(this);
+    auto lock = std::make_shared<QEventLoopLocker>();
+    QThreadPool::globalInstance()->start([self, path, now, lock = std::move(lock)]() mutable {
+        QFile file(path);
+        const bool readable = file.open(QIODevice::ReadOnly);
+        BackupImport read;
+        if (readable && file.size() > BackupFile::maxBytes)
+            read.problem = BackupImport::Problem::TooLarge;
+        else if (readable)
+            read = BackupFile::read(file.readAll(), now);
+        QMetaObject::invokeMethod(qApp, [self, path, readable, read, lock = std::move(lock)] {
+            if (self)
+                self->backupRead(path, readable, read);
+        });
+    });
+}
+
+void Backend::backupRead(const QString &path, bool readable, const BackupImport &file) {
+    setBusy(false);
+    if (!readable) {
+        emit problem(tr("This file could not be read"));
+    } else if (file.problem == BackupImport::Problem::TooLarge) {
+        emit problem(tr("This file is too large to import: a backup can be 10 MB and 10,000 tasks at most"));
+    } else if (file.problem == BackupImport::Problem::NotABackup) {
+        emit problem(tr("This file is not a GSD backup"));
+    } else {
+        m_pending = file;
+        m_pendingName = QFileInfo(path).fileName();
+        emit pendingImportChanged();
+    }
+}
+
+void Backend::cancelImport() {
+    if (!m_pending)
+        return;
+    m_pending.reset();
+    emit pendingImportChanged();
+}
+
+void Backend::applyImport(bool replace) {
+    if (!m_pending)
+        return;
+    const BackupImport file = *m_pending;
+    m_pending.reset();
+    emit pendingImportChanged();
+
+    bool applied = false;
+    const ImportPlan plan = m_store->importBackup(file, replace, &applied);
+    if (plan.refused) {
+        emit problem(tr("Nothing in this file can be restored, so nothing was replaced"));
+        return;
+    }
+    if (!applied) {
+        emit problem(tr("The import could not be saved, so nothing was changed"));
+        return;
+    }
+    // The steps before the import describe tasks that may be gone or renamed.
+    m_history.clear();
+    m_undone = 0;
+    emit historyChanged();
+
+    QStringList said{tr("%Ln tasks imported.", "", plan.imported)};
+    if (file.skippedRows > 0)
+        said << tr("%Ln rows could not be read and were left out.", "", file.skippedRows);
+    if (file.leftOut)
+        said << tr("Smart views and settings were left out: this app does not have them yet.");
+    emit notice(said.join(QLatin1Char(' ')));
+}
+
+void Backend::writeBackup(const QUrl &url) {
+    if (m_busy)
+        return;
+    setBusy(true);
+    const QString path = url.toLocalFile();
+    const Backup backup = m_store->backup();
+    const QDateTime now = m_store->currentTime();
+    QPointer<Backend> self(this);
+    auto lock = std::make_shared<QEventLoopLocker>();
+    QThreadPool::globalInstance()->start([self, path, backup, now, lock = std::move(lock)]() mutable {
+        const QByteArray bytes = BackupFile::write(backup, now);
+        // Written beside the target and moved into place, so a failure part
+        // way never leaves half a backup, or half of the one it replaces.
+        QSaveFile file(path);
+        file.setDirectWriteFallback(false);
+        const bool saved = file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
+        const QString error = saved ? QString() : file.errorString();
+        const int count = static_cast<int>(backup.tasks.size());
+        QMetaObject::invokeMethod(qApp, [self, path, saved, error, count, lock = std::move(lock)] {
+            if (!self)
+                return;
+            self->setBusy(false);
+            if (saved)
+                emit self->notice(tr("%Ln tasks exported to %1.", "", count).arg(QFileInfo(path).fileName()));
+            else
+                emit self->problem(tr("The backup could not be saved: %1").arg(error));
+        });
+    });
 }

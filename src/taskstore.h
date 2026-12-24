@@ -7,14 +7,17 @@
 #include <functional>
 #include <optional>
 
+#include "backup.h"
 #include "task.h"
 
 // Where the tasks live: one SQLite file, and the only path by which a task
 // changes. Every write stamps updatedAt from the store's clock, which is the
 // key the other clients compare when sync arrives, so nothing else may set it.
 //
-// A task id is in exactly one of two places: the active tasks, or the trash.
-// Deleting moves the whole record to the trash, where it stays for 30 days.
+// A task id is in exactly one of three places: the active tasks, the archive,
+// or the trash. Deleting moves the whole record to the trash, where it stays
+// for 30 days. Nothing here archives a task yet, but an imported archive is
+// kept and written back out, so a backup loses nothing by passing through.
 class TaskStore : public QObject {
     Q_OBJECT
 
@@ -48,6 +51,20 @@ public:
     // days ago. Runs on open.
     int purgeTrash();
 
+    // The time every write is stamped with: the clock's, to the millisecond.
+    QDateTime currentTime() const;
+
+    StoreContents contents() const { return {m_tasks, m_archive, m_trash}; }
+    // What an export writes. The archive is left out while it is empty: this
+    // app has none of its own yet, and an empty list would tell another
+    // client's Replace to clear its archive.
+    Backup backup() const;
+    // Merges the file in, or replaces everything with it, in one step that
+    // either lands whole or changes nothing. The plan says what it did;
+    // nothing is written when it is refused, and applied is false when the
+    // write failed.
+    ImportPlan importBackup(const BackupImport &file, bool replace, bool *applied = nullptr);
+
     // A small setting, kept beside the tasks.
     QString setting(const QString &key, const QString &fallback = {}) const;
     void setSetting(const QString &key, const QString &value);
@@ -60,7 +77,7 @@ private:
     bool migrate();
     bool load();
     bool write(const Task &task);
-    QDateTime now() const;
+    bool replaceContents(const StoreContents &next);
     void fail(const QString &what);
 
     QString m_connection;
@@ -68,9 +85,6 @@ private:
     bool m_open = false;
     QString m_error;
     QList<Task> m_tasks;
-    struct Trashed {
-        Task task;
-        QDateTime deletedAt;
-    };
-    QList<Trashed> m_trash;
+    QList<ArchivedTask> m_archive;
+    QList<DeletedTask> m_trash;
 };

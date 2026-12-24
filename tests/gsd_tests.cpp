@@ -17,7 +17,9 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "backup.h"
 #include "captureparser.h"
+#include "filepicker.h"
 #include "task.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
@@ -54,6 +56,68 @@ void type(QWindow *window, const QString &text) {
     for (const QChar c : text)
         QTest::keyClick(window, c.toLatin1());
 }
+
+QByteArray read(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+const QDateTime importTime = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+
+// A task as a backup row, with whatever else the row should carry.
+QJsonObject row(const QString &id, const QString &title, const QJsonObject &extra = {}) {
+    QJsonObject json{{"id", id}, {"title", title}, {"urgent", false}, {"important", false},
+                     {"createdAt", "2026-08-01T09:00:00.000Z"}, {"updatedAt", "2026-08-01T09:00:00.000Z"}};
+    for (auto it = extra.begin(); it != extra.end(); ++it)
+        json[it.key()] = it.value();
+    return json;
+}
+
+BackupImport backupOf(const QJsonObject &root) {
+    return BackupFile::read(QJsonDocument(root).toJson(), importTime);
+}
+
+Task taskOf(const QString &id, const QString &title) {
+    return *Task::fromJson(row(id, title));
+}
+
+QStringList titlesOf(const QList<Task> &tasks) {
+    QStringList titles;
+    for (const Task &task : tasks)
+        titles << task.title;
+    titles.sort();
+    return titles;
+}
+
+// A file picker that answers at once with the file a test chose, as the
+// user would have, or says nothing, as when the dialog is dismissed.
+class AnsweringPicker : public FilePicker {
+public:
+    void openBackup() override {
+        ++asked;
+        if (answer.isValid())
+            emit openSelected(answer);
+    }
+    void saveBackup(const QUrl &suggestedUrl) override {
+        ++asked;
+        suggested = suggestedUrl;
+        if (answer.isValid())
+            emit saveSelected(answer);
+    }
+    QUrl answer;
+    QUrl suggested;
+    int asked = 0;
+};
+
+// The app's own English for as long as it lives: counted strings take their
+// singular from the catalog, so a test that reads one needs it installed.
+// The language file is a temp one, never the desktop's.
+struct English {
+    QTemporaryDir dir;
+    Translator translator{dir.path() + "/language"};
+    English() { QCoreApplication::installTranslator(&translator); }
+    ~English() { QCoreApplication::removeTranslator(&translator); }
+};
 
 // A hyprctl that answers with response.json beside it and counts its calls.
 QString fakeHyprctl(const QString &directory) {
@@ -347,6 +411,162 @@ private slots:
         QCOMPARE(store.task(id)->title, QString("Draft"));
     }
 
+    void searchFindsWhatIsStillToDo() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        Backend backend(&store);
+        QCOMPARE(backend.capture("Book the venue !! #Offsite"), QString());
+        QCOMPARE(backend.capture("Email the caterer https://example.com/menu"), QString());
+        QCOMPARE(backend.capture("Venue deposit paid"), QString());
+        backend.toggleCompleted(backend.selectedId());
+        bool applied = false;
+        store.importBackup(backupOf({{"tasks", QJsonArray{row("sub-1", "Plan the day", {{"subtasks", QJsonArray{QJsonObject{
+                               {"id", "st-1"}, {"title", "Order the VENUE signs"}, {"completed", false}}}}})}}}),
+                           false, &applied);
+        QVERIFY(applied);
+
+        auto titles = [&](const QString &query) {
+            QStringList found;
+            for (const QVariant &entry : backend.find(query))
+                found << entry.toMap().value("title").toString();
+            return found;
+        };
+        // Title and subtasks, whatever the case; what is done is not offered.
+        // Soonest due first, and then the newest.
+        QCOMPARE(titles("  venue "), QStringList({"Book the venue", "Plan the day"}));
+        QCOMPARE(titles("offsite"), QStringList{"Book the venue"});
+        QCOMPARE(titles("example.com"), QStringList{"Email the caterer"});
+        QCOMPARE(titles("nothing like this"), QStringList());
+        QCOMPARE(titles("   "), QStringList());
+        QCOMPARE(backend.find("e", 1).size(), 1);
+        const QVariantMap first = backend.find("book").first().toMap();
+        QCOMPARE(first.value("quadrant").toInt(), 0);
+        QCOMPARE(first.value("detail").toString(), QString("#offsite"));
+    }
+
+    void exportWritesAndImportReadsBack() {
+        QTemporaryDir dir;
+        English english;
+        const QString path = dir.filePath("backup.json");
+        AnsweringPicker picker;
+        TaskStore store(":memory:", [] { return importTime; });
+        Backend backend(&store, &picker);
+        QStringList notices, problems;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        connect(&backend, &Backend::problem, this, [&](const QString &text) { problems << text; });
+        QCOMPARE(backend.capture("Ship the deck !! #work"), QString());
+        QCOMPARE(backend.capture("Sort the bookmarks"), QString());
+        backend.remove(backend.selectedId());
+        notices.clear();
+
+        // A dismissed dialog changes nothing.
+        backend.chooseExport();
+        QCOMPARE(picker.asked, 1);
+        QCOMPARE(picker.suggested.fileName(), QString("gsd-backup-2026-12-24.json"));
+        QVERIFY(!backend.busy());
+
+        picker.answer = QUrl::fromLocalFile(path);
+        backend.chooseExport();
+        QVERIFY(backend.busy());
+        QTRY_COMPARE(notices.size(), 1);
+        QVERIFY(!backend.busy());
+        QCOMPARE(notices.first(), QString("1 task exported to backup.json."));
+        const BackupImport written = BackupFile::read(read(path), importTime);
+        QCOMPARE(written.problem, BackupImport::Problem::None);
+        QCOMPARE(titlesOf(written.backup.tasks), QStringList{"Ship the deck"});
+        QCOMPARE(written.backup.deletedTasks->size(), 1);
+        QVERIFY(!written.backup.archivedTasks.has_value());
+
+        // Into a store that already has the same task: Merge keeps both.
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        QVariantMap pending = backend.pendingImport();
+        QCOMPARE(pending.value("file").toString(), QString("backup.json"));
+        QCOMPARE(pending.value("tasks").toInt(), 1);
+        QCOMPARE(pending.value("skipped").toInt(), 0);
+        QCOMPARE(pending.value("removes").toInt(), 0);
+        QVERIFY(!pending.value("replaceRefused").toBool());
+        QCOMPARE(store.tasks().size(), 1); // nothing yet: the choice is still open
+        QVERIFY(backend.canUndo());
+        backend.applyImport(false);
+        QVERIFY(backend.pendingImport().isEmpty());
+        QCOMPARE(store.tasks().size(), 2);
+        QCOMPARE(notices.last(), QString("1 task imported."));
+        // The steps from before the import are no longer there to undo.
+        QVERIFY(!backend.canUndo());
+
+        // Replace says what it would remove before it does, and Cancel keeps it all.
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        QCOMPARE(backend.pendingImport().value("removes").toInt(), 1);
+        backend.cancelImport();
+        QVERIFY(backend.pendingImport().isEmpty());
+        QCOMPARE(store.tasks().size(), 2);
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        backend.applyImport(true);
+        QCOMPARE(titlesOf(store.tasks()), QStringList{"Ship the deck"});
+        QVERIFY(problems.isEmpty());
+    }
+
+    void importSaysWhatIsWrongWithAFile() {
+        QTemporaryDir dir;
+        English english;
+        AnsweringPicker picker;
+        TaskStore store(":memory:", [] { return importTime; });
+        Backend backend(&store, &picker);
+        QStringList notices, problems;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        connect(&backend, &Backend::problem, this, [&](const QString &text) { problems << text; });
+        QCOMPARE(backend.capture("Mine"), QString());
+
+        picker.answer = QUrl::fromLocalFile(dir.filePath("missing.json"));
+        backend.chooseImport();
+        QTRY_COMPARE(problems.size(), 1);
+        QVERIFY(write(dir.filePath("notes.json"), "{\"notes\": []}"));
+        picker.answer = QUrl::fromLocalFile(dir.filePath("notes.json"));
+        backend.chooseImport();
+        QTRY_COMPARE(problems.size(), 2);
+        QVERIFY(problems.last().contains("not a GSD backup"));
+        QVERIFY(backend.pendingImport().isEmpty());
+
+        // Another app's export: Merge has nothing to add and says what it
+        // left out; Replace is refused, and nothing is removed.
+        QVERIFY(write(dir.filePath("other.json"), "{\"tasks\": [{\"id\": \"x1\", \"name\": \"Not ours\"}]}"));
+        picker.answer = QUrl::fromLocalFile(dir.filePath("other.json"));
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        QVERIFY(backend.pendingImport().value("replaceRefused").toBool());
+        QCOMPARE(backend.pendingImport().value("skipped").toInt(), 1);
+        backend.applyImport(true);
+        QCOMPARE(problems.size(), 3);
+        QCOMPARE(store.tasks().size(), 1);
+
+        // What the other clients write reads here, with what is left out said.
+        picker.answer = QUrl::fromLocalFile(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json"));
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        QVERIFY(backend.pendingImport().value("leftOut").toBool());
+        backend.applyImport(false);
+        QCOMPARE(store.tasks().size(), 3);
+        QVERIFY(notices.last().startsWith("2 tasks imported."));
+        QVERIFY(notices.last().contains("left out"));
+
+        // A folder that cannot be written to fails the export, out loud.
+        picker.answer = QUrl::fromLocalFile(dir.filePath("no/such/folder/backup.json"));
+        backend.chooseExport();
+        QTRY_COMPARE(problems.size(), 4);
+        QVERIFY(!backend.busy());
+
+        // With no file dialog at all, that is said too.
+        Backend bare(&store);
+        QStringList bareProblems;
+        connect(&bare, &Backend::problem, this, [&](const QString &text) { bareProblems << text; });
+        bare.chooseImport();
+        bare.chooseExport();
+        QCOMPARE(bareProblems.size(), 2);
+    }
+
     void aStoreThatWillNotOpenIsSaid() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("gsd.sqlite"), "this is not a database, and it is long enough to be read as one"));
@@ -622,6 +842,291 @@ private slots:
         QVERIFY(!store.add(draft).has_value());
     }
 
+    void backupsFromTheOtherClientsRead() {
+        const BackupImport web = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json")),
+                                                  importTime);
+        QCOMPARE(web.problem, BackupImport::Problem::None);
+        QCOMPARE(web.version, QString("2.1.0"));
+        QCOMPARE(web.backup.tasks.size(), 2);
+        QCOMPARE(web.backup.archivedTasks->size(), 1);
+        QCOMPARE(web.backup.deletedTasks->size(), 1);
+        QCOMPARE(web.skippedRows, 0);
+        QVERIFY(web.leftOut); // its smart view and settings have nowhere to go here yet
+        QVERIFY(web.backup.archivedTasks->first().archivedAt != importTime);
+
+        const BackupImport ios = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/ios-backup-export.json")),
+                                                  importTime);
+        QCOMPARE(ios.problem, BackupImport::Problem::None);
+        QCOMPARE(ios.backup.tasks.size(), 2);
+        QCOMPARE(ios.skippedRows, 0);
+
+        const BackupImport picks = BackupFile::read(
+            read(QFINDTESTDATA("fixtures/cross-platform/web-top-three-2.2.0.json")), importTime);
+        QCOMPARE(picks.version, QString("2.2.0"));
+        QCOMPARE(picks.backup.tasks.size(), 3);
+        QCOMPARE(picks.skippedRows, 0);
+    }
+
+    void anExportReadsBackTheSame() {
+        // What the other clients wrote goes out again with every task intact.
+        for (const QString name : {"web-backup-2.1.0.json", "ios-backup-export.json", "web-top-three-2.2.0.json"}) {
+            const BackupImport first = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/" + name)),
+                                                        importTime);
+            const QByteArray written = BackupFile::write(first.backup, importTime);
+            const BackupImport second = BackupFile::read(written, importTime.addDays(1));
+            QCOMPARE(second.problem, BackupImport::Problem::None);
+            QCOMPARE(second.skippedRows, 0);
+            QCOMPARE(second.backup.tasks.size(), first.backup.tasks.size());
+            for (qsizetype i = 0; i < first.backup.tasks.size(); ++i)
+                QCOMPARE(second.backup.tasks[i].toJson(), first.backup.tasks[i].toJson());
+            QCOMPARE(second.backup.archivedTasks->size(), first.backup.archivedTasks->size());
+            QCOMPARE(second.backup.archivedTasks->first().archivedAt, first.backup.archivedTasks->first().archivedAt);
+            QCOMPARE(second.backup.deletedTasks->first().deletedAt, first.backup.deletedTasks->first().deletedAt);
+            QCOMPARE(second.backup.deletedTasks->first().task.toJson(), first.backup.deletedTasks->first().task.toJson());
+        }
+    }
+
+    void anExportHasTheSharedShape() {
+        Backup backup;
+        backup.tasks << taskOf("task-1", "One");
+        backup.deletedTasks.emplace();
+        const QByteArray written = BackupFile::write(backup, importTime);
+        const QJsonObject root = QJsonDocument::fromJson(written).object();
+        QCOMPARE(root.value("version"), QJsonValue("2.2.0"));
+        QCOMPARE(root.value("exportedAt").toString(), QString("2026-12-24T12:00:00.000Z"));
+        QCOMPARE(root.value("tasks").toArray().first().toObject().value("quadrant").toString(),
+                 QString("not-urgent-not-important"));
+        // A list that is not held is not written: it says nothing, where an
+        // empty one would tell a Replace elsewhere to clear that store.
+        QVERIFY(!root.contains("archivedTasks"));
+        QVERIFY(root.value("deletedTasks").isArray());
+        QVERIFY(!root.contains("smartViews"));
+        // Two spaces a level, keys in order, one line break at the end.
+        const QList<QByteArray> lines = written.split('\n');
+        QCOMPARE(lines.at(0), QByteArray("{"));
+        QVERIFY(lines.at(1).startsWith("  \"deletedTasks\""));
+        QVERIFY(written.contains("\n      \"id\": \"task-1\""));
+        QVERIFY(written.endsWith("}\n") && !written.endsWith("\n\n"));
+    }
+
+    void aFileThatIsNotABackupIsRefused() {
+        QCOMPARE(BackupFile::read("not json at all", importTime).problem, BackupImport::Problem::NotABackup);
+        QCOMPARE(BackupFile::read("[1, 2]", importTime).problem, BackupImport::Problem::NotABackup);
+        // No list of tasks must never read as an empty one.
+        QCOMPARE(backupOf({{"version", "2.2.0"}, {"archivedTasks", QJsonArray()}}).problem,
+                 BackupImport::Problem::NotABackup);
+        QCOMPARE(backupOf({{"tasks", QJsonArray()}}).problem, BackupImport::Problem::None);
+
+        QCOMPARE(BackupFile::read(QByteArray(BackupFile::maxBytes + 1, ' '), importTime).problem,
+                 BackupImport::Problem::TooLarge);
+        // The three lists are counted together.
+        QJsonArray many, more;
+        for (int i = 0; i < 6000; ++i)
+            many << row(QString("task-%1").arg(i), "T");
+        for (int i = 0; i < 4001; ++i)
+            more << row(QString("gone-%1").arg(i), "T");
+        QCOMPARE(backupOf({{"tasks", many}, {"deletedTasks", more}}).problem, BackupImport::Problem::TooLarge);
+        more.removeLast();
+        QCOMPARE(backupOf({{"tasks", many}, {"deletedTasks", more}}).problem, BackupImport::Problem::None);
+    }
+
+    void oneBadRowNeverCostsTheRest() {
+        const BackupImport file = backupOf(
+            {{"version", 3},
+             {"tasks", QJsonArray{row("good-1", "Good"),
+                                  row("long-1", QString(81, 'x')),                       // over the title limit
+                                  QJsonObject{{"id", "bare-1"}, {"title", "No flags"}},   // not a task
+                                  QJsonObject{{"title", "No id"}},                        // names no task
+                                  "just a string",
+                                  row("good-1", "Twice"),                                 // the first one stands
+                                  row("pick-1", "Picked", {{"focusDate", "2026-11-07"}, {"focusRank", 2}}),
+                                  row("pick-2", "Bad pick", {{"focusDate", "2026-13-45"}, {"focusRank", 2}}),
+                                  row("pick-3", "Bad rank", {{"focusDate", "2026-11-07"}, {"focusRank", "one"}})}},
+             {"archivedTasks", QJsonArray{row("arch-1", "Archived", {{"archivedAt", "not a date"}}), 7}}});
+        QCOMPARE(file.problem, BackupImport::Problem::None);
+        QCOMPARE(file.version, QString("3"));
+        QCOMPARE(titlesOf(file.backup.tasks), QStringList({"Bad pick", "Bad rank", "Good", "Picked"}));
+        QCOMPARE(file.skippedRows, 6);
+        QCOMPARE(file.skippedIds, QSet<QString>({"long-1", "bare-1"}));
+        for (const Task &task : file.backup.tasks) {
+            QCOMPARE(task.focusDate.has_value(), task.title == "Picked");
+            QCOMPARE(task.focusRank.has_value(), task.title == "Picked");
+        }
+        // A date that goes with a row and does not read becomes now.
+        QCOMPARE(file.backup.archivedTasks->size(), 1);
+        QCOMPARE(file.backup.archivedTasks->first().archivedAt, importTime);
+        QVERIFY(!file.backup.deletedTasks.has_value());
+        QCOMPARE(backupOf({{"tasks", QJsonArray()}}).version, QString("1"));
+    }
+
+    void mergeAddsBesideWhatIsHere() {
+        StoreContents here;
+        here.tasks << taskOf("same-1", "Mine");
+        here.archive << ArchivedTask{taskOf("arch-1", "My archived"), importTime.addDays(-5)};
+        here.trash << DeletedTask{taskOf("gone-1", "My trashed"), importTime.addDays(-2)};
+
+        const BackupImport file = backupOf(
+            {{"tasks", QJsonArray{row("child-1", "Child", {{"dependencies", QJsonArray{"same-1"}}, {"parentTaskId", "same-1"}}),
+                                  row("same-1", "Theirs"), row("gone-1", "Their copy of my trashed")}},
+             {"archivedTasks", QJsonArray{row("arch-1", "Their archived"), row("arch-2", "New archived"),
+                                          row("child-1", "A task's id")}},
+             {"deletedTasks", QJsonArray{row("gone-2", "New trashed"), row("arch-2", "Already archived")}}});
+        const ImportPlan plan = ImportPlanner::merge(here, file, importTime);
+        QVERIFY(!plan.refused);
+        QCOMPARE(plan.imported, 3);
+        QCOMPARE(plan.removed, 0);
+        QCOMPARE(titlesOf(plan.contents.tasks),
+                 QStringList({"Child", "Mine", "Their copy of my trashed", "Theirs"}));
+
+        // The taken ids got new ones, and what pointed at them follows, even
+        // though the child comes first in the file.
+        QHash<QString, Task> byTitle;
+        for (const Task &task : plan.contents.tasks)
+            byTitle.insert(task.title, task);
+        const QString renamed = byTitle["Theirs"].id;
+        QVERIFY(renamed != "same-1" && renamed.size() == 21);
+        QCOMPARE(byTitle["Mine"].id, QString("same-1"));
+        QCOMPARE(byTitle["Child"].dependencies, QStringList{renamed});
+        QCOMPARE(*byTitle["Child"].parentTaskId, renamed);
+        QVERIFY(byTitle["Their copy of my trashed"].id != "gone-1");
+        QCOMPARE(byTitle["Theirs"].updatedAt, importTime);
+        QVERIFY(byTitle["Mine"].updatedAt != importTime);
+
+        // In the archive and the trash, what is here wins, and no id repeats.
+        QCOMPARE(plan.contents.archive.size(), 2);
+        QCOMPARE(plan.contents.archive[0].task.title, QString("My archived"));
+        QCOMPARE(plan.contents.archive[1].task.title, QString("New archived"));
+        QCOMPARE(plan.contents.trash.size(), 2);
+        QCOMPARE(plan.contents.trash[1].task.title, QString("New trashed"));
+    }
+
+    void replaceMakesTheStoreWhatTheFileSays() {
+        StoreContents here;
+        here.tasks << taskOf("keep-1", "Stays, rewritten") << taskOf("drop-1", "Goes") << taskOf("long-1", "Kept as it is");
+        here.archive << ArchivedTask{taskOf("arch-1", "My archived"), importTime.addDays(-5)};
+        here.trash << DeletedTask{taskOf("gone-1", "My trashed"), importTime.addDays(-2)}
+                   << DeletedTask{taskOf("back-1", "Trashed here, live in the file"), importTime.addDays(-2)};
+
+        const BackupImport file = backupOf(
+            {{"tasks", QJsonArray{row("keep-1", "Theirs"), row("new-1", "New"), row("long-1", QString(81, 'x')),
+                                  row("back-1", "Back again")}},
+             {"deletedTasks", QJsonArray{row("gone-9", "Their trashed"), row("new-1", "A task's id")}}});
+        const ImportPlan plan = ImportPlanner::replace(here, file, importTime);
+        QVERIFY(!plan.refused);
+        QCOMPARE(plan.imported, 3);
+        QCOMPARE(plan.removed, 1); // only "Goes": the file never names it
+        QCOMPARE(titlesOf(plan.contents.tasks), QStringList({"Back again", "Kept as it is", "New", "Theirs"}));
+        // The file says nothing about the archive, so it is left alone.
+        QCOMPARE(plan.contents.archive.size(), 1);
+        // It does list a trash, which replaces the one here.
+        QCOMPARE(plan.contents.trash.size(), 1);
+        QCOMPARE(plan.contents.trash.first().task.title, QString("Their trashed"));
+
+        // An empty list that is there clears the store.
+        const ImportPlan cleared = ImportPlanner::replace(
+            here, backupOf({{"tasks", QJsonArray()}, {"archivedTasks", QJsonArray()}}), importTime);
+        QVERIFY(!cleared.refused);
+        QCOMPARE(cleared.removed, 3);
+        QVERIFY(cleared.contents.tasks.isEmpty() && cleared.contents.archive.isEmpty());
+        QCOMPARE(cleared.contents.trash.size(), 2);
+    }
+
+    void replaceRefusesAFileItCanRestoreNothingFrom() {
+        StoreContents here;
+        here.tasks << taskOf("mine-1", "Mine");
+        // Another app's export: rows, and none of them a task.
+        const BackupImport other = backupOf(
+            {{"tasks", QJsonArray{QJsonObject{{"id", "x1"}, {"name", "Not ours"}}, QJsonObject{{"text", "Nor this"}}}}});
+        QCOMPARE(other.problem, BackupImport::Problem::None);
+        const ImportPlan plan = ImportPlanner::replace(here, other, importTime);
+        QVERIFY(plan.refused);
+        QCOMPARE(plan.contents.tasks.size(), 1);
+        // Merge deletes nothing, so it just reports the rows it left out.
+        const ImportPlan merged = ImportPlanner::merge(here, other, importTime);
+        QVERIFY(!merged.refused);
+        QCOMPARE(merged.imported, 0);
+        QCOMPARE(merged.contents.tasks.size(), 1);
+    }
+
+    void storeImportsWholeOrNotAtAll() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        const BackupImport web = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json")),
+                                                  importTime);
+        {
+            TaskStore store(path, [] { return importTime; });
+            Task mine;
+            mine.title = "Mine";
+            QVERIFY(store.add(mine).has_value());
+            int changes = 0;
+            connect(&store, &TaskStore::changed, this, [&] { ++changes; });
+
+            bool applied = false;
+            const ImportPlan merged = store.importBackup(web, false, &applied);
+            QVERIFY(applied);
+            QCOMPARE(merged.imported, 2);
+            QCOMPARE(changes, 1);
+            QCOMPARE(store.tasks().size(), 3);
+            QCOMPARE(store.contents().archive.size(), 1);
+            QCOMPARE(store.trashCount(), 1);
+            QCOMPARE(store.task("web-task-1")->updatedAt, importTime);
+
+            // A refused Replace writes nothing.
+            const ImportPlan refused = store.importBackup(
+                backupOf({{"tasks", QJsonArray{QJsonObject{{"id", "x1"}}}}}), true, &applied);
+            QVERIFY(refused.refused && !applied);
+            QCOMPARE(store.tasks().size(), 3);
+        }
+        TaskStore store(path, [] { return importTime; });
+        QCOMPARE(store.tasks().size(), 3);
+        QCOMPARE(store.contents().archive.size(), 1);
+        // The file's trashed task was deleted months before: opening the
+        // store again empties what is past its 30 days, imported or not.
+        QCOMPARE(store.trashCount(), 0);
+
+        // What it holds goes out again: the archive too, now that there is one.
+        const Backup out = store.backup();
+        QCOMPARE(out.tasks.size(), 3);
+        QCOMPARE(out.archivedTasks->size(), 1);
+        QVERIFY(out.deletedTasks->isEmpty());
+
+        bool applied = false;
+        const ImportPlan replaced = store.importBackup(web, true, &applied);
+        QVERIFY(applied);
+        QCOMPARE(replaced.removed, 1);
+        QCOMPARE(titlesOf(store.tasks()), QStringList({"Blocked on the first one", "Ship the parity fixes"}));
+    }
+
+    void storeFromTheFirstVersionGainsAnArchive() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "v1");
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery query(db);
+            QVERIFY(query.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)"));
+            QVERIFY(query.exec("CREATE TABLE deleted_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
+                               "deleted_at INTEGER NOT NULL)"));
+            QVERIFY(query.exec("CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"));
+            query.prepare("INSERT INTO tasks (id, body) VALUES (?, ?)");
+            query.addBindValue("old-1");
+            query.addBindValue(QString::fromUtf8(QJsonDocument(row("old-1", "From before")).toJson()));
+            QVERIFY(query.exec());
+            QVERIFY(query.exec("PRAGMA user_version = 1"));
+            db.close();
+        }
+        QSqlDatabase::removeDatabase("v1");
+        TaskStore store(path);
+        QVERIFY2(store.isOpen(), qPrintable(store.error()));
+        QCOMPARE(store.task("old-1")->title, QString("From before"));
+        bool applied = false;
+        store.importBackup(backupOf({{"tasks", QJsonArray()}, {"archivedTasks", QJsonArray{row("arch-1", "A")}}}),
+                           false, &applied);
+        QVERIFY(applied);
+        QCOMPARE(store.contents().archive.size(), 1);
+    }
+
     void themeFallsBack() {
         QTemporaryDir dir;
         Theme theme(dir.path());
@@ -816,7 +1321,8 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         TaskStore store(":memory:");
-        Backend backend(&store);
+        AnsweringPicker picker;
+        Backend backend(&store, &picker);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -904,6 +1410,65 @@ private slots:
         QVERIFY(button);
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+
+        // Ctrl+K opens the palette on its commands; typing finds the task,
+        // and Return opens it in the editor.
+        auto *palette = window->findChild<QObject *>("palette");
+        auto *paletteList = window->findChild<QObject *>("paletteList");
+        QVERIFY(palette && paletteList);
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        QCOMPARE(paletteList->property("count").toInt(), 6);
+        QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
+        type(window, "DECK");
+        QCOMPARE(paletteList->property("count").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(title->property("text").toString(), QString("Ship the deck nowd"));
+        QCOMPARE(backend.selectedId(), id);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(backend.taskCount(), 2);
+
+        // A search with no match says so; a command runs from the palette.
+        QTest::keyClick(window, Qt::Key_Slash);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        type(window, "zzz");
+        QCOMPARE(paletteList->property("count").toInt(), 0);
+        QVERIFY(window->findChild<QObject *>("paletteEmpty")->property("visible").toBool());
+        for (int i = 0; i < 3; ++i)
+            QTest::keyClick(window, Qt::Key_Backspace);
+        type(window, "hide");
+        QCOMPARE(paletteList->property("count").toInt(), 1);
+        QVERIFY(backend.showCompleted());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!backend.showCompleted());
+        QTRY_VERIFY(!palette->property("visible").toBool());
+
+        // Ctrl+O reads the chosen backup and asks before anything changes;
+        // Escape answers no.
+        auto *importDialog = window->findChild<QObject *>("importDialog");
+        QVERIFY(importDialog);
+        picker.answer = QUrl::fromLocalFile(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json"));
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(importDialog->property("opened").toBool());
+        QCOMPARE(importDialog->findChild<QObject *>("importFile")->property("text").toString(),
+                 QString("web-backup-2.1.0.json"));
+        QCOMPARE(importDialog->findChild<QObject *>("importCount")->property("text").toString(),
+                 QString("2 tasks in this file."));
+        QVERIFY(importDialog->findChild<QObject *>("importReplaceNote")->property("text").toString().contains("2 tasks"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!importDialog->property("visible").toBool());
+        QVERIFY(backend.pendingImport().isEmpty());
+        QCOMPARE(backend.taskCount(), 2);
+
+        // Asked again, Merge adds the file's tasks and says so.
+        QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
+        QTRY_VERIFY(importDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(importDialog->findChild<QObject *>("importMerge"), "clicked"));
+        QTRY_VERIFY(!importDialog->property("visible").toBool());
+        QCOMPARE(backend.taskCount(), 4);
+        QVERIFY(notice->property("text").toString().startsWith("2 tasks imported."));
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

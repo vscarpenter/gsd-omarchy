@@ -1,6 +1,7 @@
 // gsd — an Eisenhower matrix for your tasks, kept on this machine.
 
 #include <QCommandLineParser>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
@@ -14,6 +15,7 @@
 #include <algorithm>
 
 #include "backend.h"
+#include "portalfilepicker.h"
 #include "taskstore.h"
 #include "theme.h"
 #include "translator.h"
@@ -41,6 +43,7 @@ int main(int argc, char *argv[]) {
     arguments.addHelpOption();
     arguments.addVersionOption();
     arguments.addOption({"data", "Keep the tasks in <file> instead of the usual place.", "file"});
+    arguments.addPositionalArgument("backup", "A GSD backup to import; GSD asks before it changes anything.", "[backup]");
     arguments.process(app);
 
     // ~/.local/share/gsd/gsd.sqlite, unless told otherwise.
@@ -50,7 +53,8 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     TaskStore store(data);
-    Backend backend(&store);
+    PortalFilePicker picker;
+    Backend backend(&store, &picker);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
@@ -60,6 +64,10 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    // The window is up, so the question the import asks has somewhere to show.
+    if (!arguments.positionalArguments().isEmpty())
+        backend.readBackup(QUrl::fromLocalFile(QFileInfo(arguments.positionalArguments().constFirst()).absoluteFilePath()));
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

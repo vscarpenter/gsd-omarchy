@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -53,7 +54,7 @@ void TaskStore::fail(const QString &what) {
     qWarning("gsd: %s", qPrintable(what));
 }
 
-QDateTime TaskStore::now() const {
+QDateTime TaskStore::currentTime() const {
     // Milliseconds, in UTC: the precision the other clients compare at.
     const QDateTime current = m_clock ? m_clock() : QDateTime::currentDateTimeUtc();
     return QDateTime::fromMSecsSinceEpoch(current.toMSecsSinceEpoch(), QTimeZone::UTC);
@@ -83,19 +84,26 @@ bool TaskStore::migrate() {
     const int current = version.value(0).toInt();
     version.finish();
     // A file written by a newer GSD may hold what this one would misread.
-    if (current > 1) {
+    if (current > 2) {
         fail(QStringLiteral("This data was written by a newer version of GSD"));
         return false;
     }
-    if (current == 1)
-        return true;
     // Each record is the shared JSON task, whole, so a field this version
     // doesn't edit yet still survives a save.
-    return run(QStringLiteral("CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)"))
-           && run(QStringLiteral("CREATE TABLE deleted_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
-                                 "deleted_at INTEGER NOT NULL)"))
-           && run(QStringLiteral("CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"))
-           && run(QStringLiteral("PRAGMA user_version = 1"));
+    if (current < 1
+        && !(run(QStringLiteral("CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)"))
+             && run(QStringLiteral("CREATE TABLE deleted_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
+                                   "deleted_at INTEGER NOT NULL)"))
+             && run(QStringLiteral("CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"))
+             && run(QStringLiteral("PRAGMA user_version = 1"))))
+        return false;
+    // Version 2 adds the archive, so that importing a backup keeps it.
+    if (current < 2
+        && !(run(QStringLiteral("CREATE TABLE archived_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
+                                "archived_at INTEGER NOT NULL)"))
+             && run(QStringLiteral("PRAGMA user_version = 2"))))
+        return false;
+    return true;
 }
 
 bool TaskStore::load() {
@@ -118,7 +126,15 @@ bool TaskStore::load() {
     }
     while (query.next())
         if (const auto task = decode(query.value(0).toByteArray()))
-            m_trash << Trashed{*task, QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
+            m_trash << DeletedTask{*task, QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
+    if (!query.exec(QStringLiteral("SELECT body, archived_at FROM archived_tasks"))) {
+        fail(query.lastError().text());
+        return false;
+    }
+    while (query.next())
+        if (const auto task = decode(query.value(0).toByteArray()))
+            m_archive << ArchivedTask{*task,
+                                      QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
     return true;
 }
 
@@ -141,12 +157,15 @@ std::optional<Task> TaskStore::add(Task task) {
     if (task.id.isEmpty())
         task.id = newId();
     task.tags = TaskValidator::normalizeTags(task.tags);
-    task.createdAt = task.updatedAt = now();
+    task.createdAt = task.updatedAt = currentTime();
     for (const Task &existing : m_tasks)
         if (existing.id == task.id)
             return std::nullopt;
-    for (const Trashed &trashed : m_trash)
+    for (const DeletedTask &trashed : m_trash)
         if (trashed.task.id == task.id)
+            return std::nullopt;
+    for (const ArchivedTask &archived : m_archive)
+        if (archived.task.id == task.id)
             return std::nullopt;
     if (!TaskValidator::problem(task).isEmpty() || !write(task))
         return std::nullopt;
@@ -163,7 +182,7 @@ std::optional<Task> TaskStore::update(Task task) {
             continue;
         task.tags = TaskValidator::normalizeTags(task.tags);
         task.createdAt = existing.createdAt;
-        task.updatedAt = now();
+        task.updatedAt = currentTime();
         if (!TaskValidator::problem(task).isEmpty() || !write(task))
             return std::nullopt;
         existing = task;
@@ -180,8 +199,8 @@ std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed) {
     if (current->completed == completed)
         return current;
     current->completed = completed;
-    current->completedAt = completed ? now() : QDateTime();
-    current->updatedAt = current->completedAt.isValid() ? current->completedAt : now();
+    current->completedAt = completed ? currentTime() : QDateTime();
+    current->updatedAt = current->completedAt.isValid() ? current->completedAt : currentTime();
     // A state change never refuses a task for a limit it already broke
     // somewhere else: completing it must still work.
     if (!write(*current))
@@ -201,7 +220,7 @@ std::optional<Task> TaskStore::setQuadrant(const QString &id, Quadrant quadrant)
         return current;
     current->urgent = quadrantUrgent(quadrant);
     current->important = quadrantImportant(quadrant);
-    current->updatedAt = now();
+    current->updatedAt = currentTime();
     if (!write(*current))
         return std::nullopt;
     for (Task &existing : m_tasks)
@@ -215,7 +234,7 @@ bool TaskStore::remove(const QString &id) {
     const auto current = task(id);
     if (!m_open || !current)
         return false;
-    const QDateTime deletedAt = now();
+    const QDateTime deletedAt = currentTime();
     // Both halves or neither: an id is never in both places, and never lost.
     QSqlDatabase db = QSqlDatabase::database(m_connection);
     if (!db.transaction()) {
@@ -229,7 +248,7 @@ bool TaskStore::remove(const QString &id) {
         return false;
     }
     m_tasks.removeIf([&](const Task &task) { return task.id == id; });
-    m_trash << Trashed{*current, deletedAt};
+    m_trash << DeletedTask{*current, deletedAt};
     emit changed();
     return true;
 }
@@ -263,13 +282,90 @@ int TaskStore::purgeTrash() {
         return 0;
     // The start of the local day 30 days back, as iOS and Android count it.
     // A record deleted exactly then is kept.
-    const QDateTime cutoff = now().toLocalTime().date().addDays(-30).startOfDay();
+    const QDateTime cutoff = currentTime().toLocalTime().date().addDays(-30).startOfDay();
     const qint64 before = cutoff.toMSecsSinceEpoch();
     if (!run(QStringLiteral("DELETE FROM deleted_tasks WHERE deleted_at < ?"), {before}))
         return 0;
     const qsizetype had = m_trash.size();
-    m_trash.removeIf([&](const Trashed &trashed) { return trashed.deletedAt.toMSecsSinceEpoch() < before; });
+    m_trash.removeIf([&](const DeletedTask &trashed) { return trashed.deletedAt.toMSecsSinceEpoch() < before; });
     return static_cast<int>(had - m_trash.size());
+}
+
+Backup TaskStore::backup() const {
+    Backup backup;
+    backup.tasks = m_tasks;
+    if (!m_archive.isEmpty())
+        backup.archivedTasks = m_archive;
+    backup.deletedTasks = m_trash;
+    return backup;
+}
+
+ImportPlan TaskStore::importBackup(const BackupImport &file, bool replace, bool *applied) {
+    if (applied)
+        *applied = false;
+    const QDateTime stamp = currentTime();
+    const ImportPlan plan = replace ? ImportPlanner::replace(contents(), file, stamp)
+                                    : ImportPlanner::merge(contents(), file, stamp);
+    if (!m_open || plan.refused || file.problem != BackupImport::Problem::None)
+        return plan;
+    const bool written = replaceContents(plan.contents);
+    if (applied)
+        *applied = written;
+    return plan;
+}
+
+bool TaskStore::replaceContents(const StoreContents &next) {
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.transaction()) {
+        fail(db.lastError().text());
+        return false;
+    }
+    // Only the rows that go are deleted, by id, and the rest are written
+    // over: a row this version could not read is not ours to drop.
+    auto drop = [&](const QString &table, const QSet<QString> &before, const QSet<QString> &after) {
+        for (const QString &id : before)
+            if (!after.contains(id) && !run(QStringLiteral("DELETE FROM %1 WHERE id = ?").arg(table), {id}))
+                return false;
+        return true;
+    };
+    QSet<QString> tasksBefore, tasksAfter, archiveBefore, archiveAfter, trashBefore, trashAfter;
+    for (const Task &task : m_tasks)
+        tasksBefore << task.id;
+    for (const Task &task : next.tasks)
+        tasksAfter << task.id;
+    for (const ArchivedTask &row : m_archive)
+        archiveBefore << row.task.id;
+    for (const ArchivedTask &row : next.archive)
+        archiveAfter << row.task.id;
+    for (const DeletedTask &row : m_trash)
+        trashBefore << row.task.id;
+    for (const DeletedTask &row : next.trash)
+        trashAfter << row.task.id;
+
+    bool ok = drop(QStringLiteral("tasks"), tasksBefore, tasksAfter)
+              && drop(QStringLiteral("archived_tasks"), archiveBefore, archiveAfter)
+              && drop(QStringLiteral("deleted_tasks"), trashBefore, trashAfter);
+    for (qsizetype i = 0; ok && i < next.tasks.size(); ++i)
+        ok = write(next.tasks[i]);
+    for (qsizetype i = 0; ok && i < next.archive.size(); ++i)
+        ok = run(QStringLiteral("INSERT INTO archived_tasks (id, body, archived_at) VALUES (?, ?, ?) "
+                                "ON CONFLICT(id) DO UPDATE SET body = excluded.body, archived_at = excluded.archived_at"),
+                 {next.archive[i].task.id, QString::fromUtf8(encode(next.archive[i].task)),
+                  next.archive[i].archivedAt.toMSecsSinceEpoch()});
+    for (qsizetype i = 0; ok && i < next.trash.size(); ++i)
+        ok = run(QStringLiteral("INSERT INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?) "
+                                "ON CONFLICT(id) DO UPDATE SET body = excluded.body, deleted_at = excluded.deleted_at"),
+                 {next.trash[i].task.id, QString::fromUtf8(encode(next.trash[i].task)),
+                  next.trash[i].deletedAt.toMSecsSinceEpoch()});
+    if (!ok || !db.commit()) {
+        db.rollback();
+        return false;
+    }
+    m_tasks = next.tasks;
+    m_archive = next.archive;
+    m_trash = next.trash;
+    emit changed();
+    return true;
 }
 
 QString TaskStore::setting(const QString &key, const QString &fallback) const {
