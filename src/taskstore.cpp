@@ -1,0 +1,287 @@
+#include "taskstore.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
+#include <QTimeZone>
+#include <QUuid>
+#include <QVariant>
+
+namespace {
+
+QByteArray encode(const Task &task) {
+    return QJsonDocument(task.toJson()).toJson(QJsonDocument::Compact);
+}
+
+std::optional<Task> decode(const QByteArray &body) {
+    return Task::fromJson(QJsonDocument::fromJson(body).object());
+}
+
+} // namespace
+
+TaskStore::TaskStore(const QString &path, Clock clock, QObject *parent)
+    : QObject(parent), m_connection(QUuid::createUuid().toString()), m_clock(std::move(clock)) {
+    if (path != QLatin1String(":memory:") && !QDir().mkpath(QFileInfo(path).absolutePath())) {
+        fail(QStringLiteral("Could not create the folder for %1").arg(path));
+        return;
+    }
+    QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_connection);
+    db.setDatabaseName(path);
+    if (!db.open()) {
+        fail(db.lastError().text());
+        return;
+    }
+    m_open = migrate() && load();
+    if (m_open)
+        purgeTrash();
+}
+
+TaskStore::~TaskStore() {
+    {
+        QSqlDatabase db = QSqlDatabase::database(m_connection, false);
+        if (db.isValid())
+            db.close();
+    }
+    QSqlDatabase::removeDatabase(m_connection);
+}
+
+void TaskStore::fail(const QString &what) {
+    m_error = what;
+    qWarning("gsd: %s", qPrintable(what));
+}
+
+QDateTime TaskStore::now() const {
+    // Milliseconds, in UTC: the precision the other clients compare at.
+    const QDateTime current = m_clock ? m_clock() : QDateTime::currentDateTimeUtc();
+    return QDateTime::fromMSecsSinceEpoch(current.toMSecsSinceEpoch(), QTimeZone::UTC);
+}
+
+bool TaskStore::run(const QString &sql, const QVariantList &values) {
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    if (!query.prepare(sql)) {
+        fail(query.lastError().text());
+        return false;
+    }
+    for (const QVariant &value : values)
+        query.addBindValue(value);
+    if (!query.exec()) {
+        fail(query.lastError().text());
+        return false;
+    }
+    return true;
+}
+
+bool TaskStore::migrate() {
+    QSqlQuery version(QSqlDatabase::database(m_connection));
+    if (!version.exec(QStringLiteral("PRAGMA user_version")) || !version.next()) {
+        fail(version.lastError().text());
+        return false;
+    }
+    const int current = version.value(0).toInt();
+    version.finish();
+    // A file written by a newer GSD may hold what this one would misread.
+    if (current > 1) {
+        fail(QStringLiteral("This data was written by a newer version of GSD"));
+        return false;
+    }
+    if (current == 1)
+        return true;
+    // Each record is the shared JSON task, whole, so a field this version
+    // doesn't edit yet still survives a save.
+    return run(QStringLiteral("CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)"))
+           && run(QStringLiteral("CREATE TABLE deleted_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
+                                 "deleted_at INTEGER NOT NULL)"))
+           && run(QStringLiteral("CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"))
+           && run(QStringLiteral("PRAGMA user_version = 1"));
+}
+
+bool TaskStore::load() {
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    if (!query.exec(QStringLiteral("SELECT body FROM tasks"))) {
+        fail(query.lastError().text());
+        return false;
+    }
+    while (query.next()) {
+        // A row that no longer reads stays in the file, untouched, rather
+        // than being dropped: a later version may read it.
+        if (const auto task = decode(query.value(0).toByteArray()))
+            m_tasks << *task;
+        else
+            qWarning("gsd: skipped a task that could not be read");
+    }
+    if (!query.exec(QStringLiteral("SELECT body, deleted_at FROM deleted_tasks"))) {
+        fail(query.lastError().text());
+        return false;
+    }
+    while (query.next())
+        if (const auto task = decode(query.value(0).toByteArray()))
+            m_trash << Trashed{*task, QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
+    return true;
+}
+
+std::optional<Task> TaskStore::task(const QString &id) const {
+    for (const Task &task : m_tasks)
+        if (task.id == id)
+            return task;
+    return std::nullopt;
+}
+
+bool TaskStore::write(const Task &task) {
+    return run(QStringLiteral("INSERT INTO tasks (id, body) VALUES (?, ?) "
+                              "ON CONFLICT(id) DO UPDATE SET body = excluded.body"),
+               {task.id, QString::fromUtf8(encode(task))});
+}
+
+std::optional<Task> TaskStore::add(Task task) {
+    if (!m_open)
+        return std::nullopt;
+    if (task.id.isEmpty())
+        task.id = newId();
+    task.tags = TaskValidator::normalizeTags(task.tags);
+    task.createdAt = task.updatedAt = now();
+    for (const Task &existing : m_tasks)
+        if (existing.id == task.id)
+            return std::nullopt;
+    for (const Trashed &trashed : m_trash)
+        if (trashed.task.id == task.id)
+            return std::nullopt;
+    if (!TaskValidator::problem(task).isEmpty() || !write(task))
+        return std::nullopt;
+    m_tasks << task;
+    emit changed();
+    return task;
+}
+
+std::optional<Task> TaskStore::update(Task task) {
+    if (!m_open)
+        return std::nullopt;
+    for (Task &existing : m_tasks) {
+        if (existing.id != task.id)
+            continue;
+        task.tags = TaskValidator::normalizeTags(task.tags);
+        task.createdAt = existing.createdAt;
+        task.updatedAt = now();
+        if (!TaskValidator::problem(task).isEmpty() || !write(task))
+            return std::nullopt;
+        existing = task;
+        emit changed();
+        return task;
+    }
+    return std::nullopt;
+}
+
+std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed) {
+    auto current = task(id);
+    if (!m_open || !current)
+        return std::nullopt;
+    if (current->completed == completed)
+        return current;
+    current->completed = completed;
+    current->completedAt = completed ? now() : QDateTime();
+    current->updatedAt = current->completedAt.isValid() ? current->completedAt : now();
+    // A state change never refuses a task for a limit it already broke
+    // somewhere else: completing it must still work.
+    if (!write(*current))
+        return std::nullopt;
+    for (Task &existing : m_tasks)
+        if (existing.id == id)
+            existing = *current;
+    emit changed();
+    return current;
+}
+
+std::optional<Task> TaskStore::setQuadrant(const QString &id, Quadrant quadrant) {
+    auto current = task(id);
+    if (!m_open || !current)
+        return std::nullopt;
+    if (current->quadrant() == quadrant)
+        return current;
+    current->urgent = quadrantUrgent(quadrant);
+    current->important = quadrantImportant(quadrant);
+    current->updatedAt = now();
+    if (!write(*current))
+        return std::nullopt;
+    for (Task &existing : m_tasks)
+        if (existing.id == id)
+            existing = *current;
+    emit changed();
+    return current;
+}
+
+bool TaskStore::remove(const QString &id) {
+    const auto current = task(id);
+    if (!m_open || !current)
+        return false;
+    const QDateTime deletedAt = now();
+    // Both halves or neither: an id is never in both places, and never lost.
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.transaction()) {
+        fail(db.lastError().text());
+        return false;
+    }
+    if (!run(QStringLiteral("INSERT INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?)"),
+             {id, QString::fromUtf8(encode(*current)), deletedAt.toMSecsSinceEpoch()})
+        || !run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {id}) || !db.commit()) {
+        db.rollback();
+        return false;
+    }
+    m_tasks.removeIf([&](const Task &task) { return task.id == id; });
+    m_trash << Trashed{*current, deletedAt};
+    emit changed();
+    return true;
+}
+
+bool TaskStore::restore(const QString &id) {
+    if (!m_open)
+        return false;
+    for (qsizetype i = 0; i < m_trash.size(); ++i) {
+        if (m_trash[i].task.id != id)
+            continue;
+        const Task task = m_trash[i].task;
+        QSqlDatabase db = QSqlDatabase::database(m_connection);
+        if (!db.transaction()) {
+            fail(db.lastError().text());
+            return false;
+        }
+        if (!write(task) || !run(QStringLiteral("DELETE FROM deleted_tasks WHERE id = ?"), {id}) || !db.commit()) {
+            db.rollback();
+            return false;
+        }
+        m_trash.removeAt(i);
+        m_tasks << task;
+        emit changed();
+        return true;
+    }
+    return false;
+}
+
+int TaskStore::purgeTrash() {
+    if (!m_open)
+        return 0;
+    // The start of the local day 30 days back, as iOS and Android count it.
+    // A record deleted exactly then is kept.
+    const QDateTime cutoff = now().toLocalTime().date().addDays(-30).startOfDay();
+    const qint64 before = cutoff.toMSecsSinceEpoch();
+    if (!run(QStringLiteral("DELETE FROM deleted_tasks WHERE deleted_at < ?"), {before}))
+        return 0;
+    const qsizetype had = m_trash.size();
+    m_trash.removeIf([&](const Trashed &trashed) { return trashed.deletedAt.toMSecsSinceEpoch() < before; });
+    return static_cast<int>(had - m_trash.size());
+}
+
+QString TaskStore::setting(const QString &key, const QString &fallback) const {
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    query.prepare(QStringLiteral("SELECT value FROM settings WHERE key = ?"));
+    query.addBindValue(key);
+    return m_open && query.exec() && query.next() ? query.value(0).toString() : fallback;
+}
+
+void TaskStore::setSetting(const QString &key, const QString &value) {
+    if (m_open)
+        run(QStringLiteral("INSERT INTO settings (key, value) VALUES (?, ?) "
+                           "ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
+            {key, value});
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GSD
+Comment=Decide what matters with an Eisenhower matrix
+Comment[da]=Find ud af hvad der betyder noget med en Eisenhower-matrix
+Exec=gsd
+Icon=gsd
+Terminal=false
+Categories=Office;ProjectManagement;
+Keywords=tasks;todo;eisenhower;matrix;
+StartupWMClass=gsd

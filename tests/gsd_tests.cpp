@@ -1,0 +1,921 @@
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "backend.h"
+#include "captureparser.h"
+#include "task.h"
+#include "tasklistmodel.h"
+#include "taskstore.h"
+#include "theme.h"
+#include "translator.h"
+
+namespace {
+
+bool write(const QString &path, const QByteArray &contents) {
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+int lines(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll().count('\n') : 0;
+}
+
+// The window's item with this objectName. What a Repeater, ListView or Loader
+// makes isn't a QObject child of the window, so findChild never finds it; walk
+// the items instead. Popups aren't items: find those with findChild.
+QQuickItem *item(QQuickItem *from, const QString &name) {
+    for (auto *child : from->childItems()) {
+        if (child->objectName() == name)
+            return child;
+        if (auto *found = item(child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+// Types text into whatever has the keyboard; QTest::keyClicks is for widgets.
+void type(QWindow *window, const QString &text) {
+    for (const QChar c : text)
+        QTest::keyClick(window, c.toLatin1());
+}
+
+// A hyprctl that answers with response.json beside it and counts its calls.
+QString fakeHyprctl(const QString &directory) {
+    const QString command = directory + "/hyprctl";
+    write(command, "#!/bin/bash\necho >> '" + directory.toUtf8() + "/calls'\ncat '" + directory.toUtf8()
+                       + "/response.json'\n");
+    QFile::setPermissions(command, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return command;
+}
+
+QJsonObject readCatalog(const QString &path) {
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
+// The placeholders in a text, sorted: %1 to %99, and the count (%n, %Ln).
+QStringList placeholders(const QString &text) {
+    static const QRegularExpression placeholder("%L?(?:[1-9][0-9]?|n)");
+    QStringList found;
+    for (auto it = placeholder.globalMatch(text); it.hasNext();)
+        found << it.next().captured();
+    found.sort();
+    return found;
+}
+
+// Every text the sources hand to qsTr() or tr(), and whether a call passes it
+// a count. It walks the code a token at a time, so a string never hides a
+// comment or the other way round, C++'s adjacent literals join, and QML's
+// single quotes count. A text that isn't a literal can't be in a catalog.
+QMap<QString, bool> translatables(const QString &folder, QStringList *problems) {
+    QMap<QString, bool> found;
+    for (const QFileInfo &info : QDir(folder).entryInfoList({"*.qml", "*.js", "*.cpp", "*.h"}, QDir::Files)) {
+        QFile file(info.filePath());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        const QString code = QString::fromUtf8(file.readAll());
+        qsizetype i = 0;
+        auto literal = [&](QString *text) {
+            const QChar quote = code[i++];
+            for (; i < code.size() && code[i] != quote; ++i) {
+                if (code[i] == '\\' && i + 1 < code.size()) {
+                    const QChar escaped = code[++i];
+                    const int digits = escaped == 'u' ? 4 : escaped == 'x' ? 2 : 0;
+                    bool hex = false;
+                    const ushort unit = code.mid(i + 1, digits).toUShort(&hex, 16);
+                    if (digits && hex) {
+                        *text += QChar(unit);
+                        i += digits;
+                    } else {
+                        *text += escaped == 'n' ? QChar('\n') : escaped == 't' ? QChar('\t') : escaped;
+                    }
+                } else {
+                    *text += code[i];
+                }
+            }
+            ++i;
+        };
+        auto skipSpace = [&] {
+            while (i < code.size() && code[i].isSpace())
+                ++i;
+        };
+        while (i < code.size()) {
+            const QChar c = code[i];
+            if (code.mid(i, 2) == "//") {
+                i = code.indexOf('\n', i);
+                if (i < 0)
+                    break;
+            } else if (code.mid(i, 2) == "/*") {
+                i = code.indexOf("*/", i + 2);
+                if (i < 0)
+                    break;
+                i += 2;
+            } else if (c == '"' || c == '\'') {
+                QString skipped;
+                literal(&skipped);
+            } else if (c.isLetter() || c == '_') {
+                const qsizetype start = i;
+                while (i < code.size() && (code[i].isLetterOrNumber() || code[i] == '_'))
+                    ++i;
+                const QString word = code.mid(start, i - start);
+                skipSpace();
+                if ((word != "qsTr" && word != "tr") || i >= code.size() || code[i] != '(')
+                    continue;
+                ++i;
+                skipSpace();
+                if (i >= code.size() || (code[i] != '"' && code[i] != '\'')) {
+                    *problems << info.fileName() + ": not a literal: " + code.mid(start, 40);
+                    continue;
+                }
+                QString text;
+                do {
+                    literal(&text);
+                    skipSpace();
+                } while (i < code.size() && code[i] == '"');
+                // The arguments after the text, to the call's closing parenthesis.
+                int depth = 0, commas = 0;
+                while (i < code.size()) {
+                    const QChar d = code[i];
+                    if (d == '"' || d == '\'') {
+                        QString skipped;
+                        literal(&skipped);
+                        continue;
+                    }
+                    if (d == '(' || d == '[' || d == '{')
+                        ++depth;
+                    else if ((d == ')' || d == ']' || d == '}') && depth-- == 0)
+                        break;
+                    else if (d == ',' && depth == 0)
+                        ++commas;
+                    ++i;
+                }
+                found[text] = found.value(text) || commas >= 2;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return found;
+}
+
+} // namespace
+
+class GSDTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase() { QQuickStyle::setStyle("Material"); }
+
+    void captureFilesTheTaskByItsShorthand() {
+        TaskStore store(":memory:");
+        Backend backend(&store);
+        QCOMPARE(backend.capture("Ship the deck !! #Work https://example.com/deck."), QString());
+        QCOMPARE(backend.capture("Plan the offsite *"), QString());
+        QCOMPARE(backend.capture("Answer the survey !"), QString());
+        QCOMPARE(backend.capture("Sort the bookmarks"), QString());
+
+        const QList<QObject *> lists = backend.quadrants();
+        QStringList titles;
+        for (QObject *list : lists) {
+            const auto *model = qobject_cast<TaskListModel *>(list);
+            QCOMPARE(model->count(), 1);
+            QCOMPARE(model->activeCount(), 1);
+            titles << model->tasks().first().title;
+        }
+        QCOMPARE(titles, QStringList({"Ship the deck", "Plan the offsite", "Answer the survey", "Sort the bookmarks"}));
+        const Task first = qobject_cast<TaskListModel *>(lists[0])->tasks().first();
+        QCOMPARE(first.tags, QStringList{"work"});
+        QCOMPARE(first.description, QString("https://example.com/deck"));
+        QCOMPARE(backend.taskCount(), 4);
+
+        // Nothing to add, and too much to add, are said and not saved.
+        QVERIFY(!backend.capture("  !! #tag ").isEmpty());
+        QVERIFY(!backend.capture(QString(81, 'x')).isEmpty());
+        QCOMPARE(backend.taskCount(), 4);
+
+        const QVariantMap preview = backend.preview("Call the bank ! #money");
+        QCOMPARE(preview.value("quadrant").toInt(), 2);
+        QCOMPARE(preview.value("title").toString(), QString("Call the bank"));
+        QCOMPARE(preview.value("tags").toStringList(), QStringList{"money"});
+    }
+
+    void listsKeepWhatIsDoneBelowWhatIsNot() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        Backend backend(&store);
+        for (const QString title : {"One", "Two", "Three"})
+            QCOMPARE(backend.capture(title), QString());
+        auto *list = qobject_cast<TaskListModel *>(backend.quadrants()[3]);
+        auto titles = [&] {
+            QStringList found;
+            for (const Task &task : list->tasks())
+                found << task.title;
+            return found;
+        };
+        // Newest on top.
+        QCOMPARE(titles(), QStringList({"Three", "Two", "One"}));
+
+        backend.toggleCompleted(list->tasks()[0].id);
+        QCOMPARE(titles(), QStringList({"Two", "One", "Three"}));
+        QCOMPARE(list->activeCount(), 2);
+
+        backend.setShowCompleted(false);
+        QCOMPARE(titles(), QStringList({"Two", "One"}));
+        QCOMPARE(store.setting("showCompleted"), QString("0"));
+        // The choice outlasts the window.
+        Backend again(&store);
+        QVERIFY(!again.showCompleted());
+    }
+
+    void everyStepCanBeTakenBackAndRedone() {
+        TaskStore store(":memory:");
+        Backend backend(&store);
+        QVERIFY(!backend.canUndo());
+        QCOMPARE(backend.capture("Write the report *"), QString());
+        const QString id = backend.selectedId();
+        QVERIFY(!id.isEmpty());
+
+        backend.moveToQuadrant(id, 0);
+        backend.toggleCompleted(id);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        backend.remove(id);
+        QCOMPARE(notices.size(), 1);
+        QVERIFY(notices.first().contains("Write the report"));
+        QCOMPARE(backend.taskCount(), 0);
+        QCOMPARE(backend.selectedId(), QString());
+
+        backend.undo(); // the delete
+        QCOMPARE(backend.taskCount(), 1);
+        QCOMPARE(backend.selectedId(), id);
+        QVERIFY(store.task(id)->completed);
+        backend.undo(); // the completion
+        QVERIFY(!store.task(id)->completed);
+        QVERIFY(!store.task(id)->completedAt.isValid());
+        backend.undo(); // the move
+        QCOMPARE(store.task(id)->quadrant(), Quadrant::Schedule);
+        backend.undo(); // the capture
+        QCOMPARE(backend.taskCount(), 0);
+        QVERIFY(!backend.canUndo());
+
+        backend.redo();
+        backend.redo();
+        QCOMPARE(store.task(id)->quadrant(), Quadrant::DoFirst);
+        QVERIFY(backend.canRedo());
+        // A new step ends what could be redone.
+        backend.moveToQuadrant(id, 3);
+        QVERIFY(!backend.canRedo());
+        QCOMPARE(store.task(id)->quadrant(), Quadrant::Eliminate);
+    }
+
+    void arrowsWalkTheMatrix() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        Backend backend(&store);
+        // Do First: A2, A1. Schedule: B1. Delegate: none. Eliminate: D1.
+        for (const QString text : {"A1 !!", "A2 !!", "B1 *", "D1"})
+            QCOMPARE(backend.capture(text), QString());
+        auto selected = [&] { return store.task(backend.selectedId())->title; };
+
+        backend.select(QString());
+        backend.moveSelection(0, 1);
+        QCOMPARE(selected(), QString("A2"));
+        backend.moveSelection(0, 1);
+        QCOMPARE(selected(), QString("A1"));
+        // Delegate, below, is empty: there is nowhere to go.
+        backend.moveSelection(0, 1);
+        QCOMPARE(selected(), QString("A1"));
+        backend.moveSelection(1, 0);
+        QCOMPARE(selected(), QString("B1"));
+        backend.moveSelection(1, 0);
+        QCOMPARE(selected(), QString("B1"));
+        backend.moveSelection(0, 1);
+        QCOMPARE(selected(), QString("D1"));
+        backend.moveSelection(-1, 0);
+        QCOMPARE(selected(), QString("D1"));
+        backend.moveSelection(0, -1);
+        QCOMPARE(selected(), QString("B1"));
+        backend.moveSelection(-1, 0);
+        QCOMPARE(selected(), QString("A2"));
+
+        // Deleting the selected task lands on its neighbor.
+        backend.remove(backend.selectedId());
+        QCOMPARE(selected(), QString("A1"));
+    }
+
+    void editorSavesWhatItIsGiven() {
+        TaskStore store(":memory:");
+        Backend backend(&store);
+        QCOMPARE(backend.capture("Draft"), QString());
+        const QString id = backend.selectedId();
+        const QVariantMap loaded = backend.task(id);
+        QCOMPARE(loaded.value("title").toString(), QString("Draft"));
+        QVERIFY(backend.task("nope").isEmpty());
+
+        QCOMPARE(backend.save(id, "  Final draft ", "Two pages", true, true, "#Work, home  work"), QString());
+        const Task saved = *store.task(id);
+        QCOMPARE(saved.title, QString("Final draft"));
+        QCOMPARE(saved.description, QString("Two pages"));
+        QCOMPARE(saved.quadrant(), Quadrant::DoFirst);
+        QCOMPARE(saved.tags, QStringList({"work", "home"}));
+        QCOMPARE(backend.task(id).value("tags").toString(), QString("work, home"));
+
+        QVERIFY(!backend.save(id, "", "", false, false, "").isEmpty());
+        QVERIFY(!backend.save(id, QString(81, 'x'), "", false, false, "").isEmpty());
+        QVERIFY(!backend.save(id, "Fine", QString(601, 'x'), false, false, "").isEmpty());
+        QVERIFY(!backend.save(id, "Fine", "", false, false, QString(31, 't')).isEmpty());
+        QVERIFY(!backend.save("nope", "Fine", "", false, false, "").isEmpty());
+        QCOMPARE(store.task(id)->title, QString("Final draft"));
+
+        backend.undo();
+        QCOMPARE(store.task(id)->title, QString("Draft"));
+    }
+
+    void aStoreThatWillNotOpenIsSaid() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("gsd.sqlite"), "this is not a database, and it is long enough to be read as one"));
+        QTest::ignoreMessage(QtWarningMsg, QRegularExpression("^gsd: "));
+        TaskStore store(dir.filePath("gsd.sqlite"));
+        QVERIFY(!store.isOpen());
+        Backend backend(&store);
+        QVERIFY(!backend.storeProblem().isEmpty());
+        QVERIFY(!backend.capture("Lost?").isEmpty());
+        QCOMPARE(backend.taskCount(), 0);
+    }
+
+    void captureParserMatchesTheSharedCorpus() {
+        // The same file the web, iOS and Android suites run, so the four
+        // parsers cannot drift apart unnoticed.
+        const QJsonArray cases = readCatalog(QFINDTESTDATA("fixtures/cross-platform/capture-parser-corpus.json"))
+                                     .value("cases").toArray();
+        QCOMPARE(cases.size(), 40);
+        QStringList problems;
+        for (const QJsonValue &entry : cases) {
+            const QJsonObject expect = entry.toObject().value("expect").toObject();
+            const ParsedCapture parsed = CaptureParser::parse(entry.toObject().value("input").toString());
+            const QJsonObject got{{"title", parsed.title},
+                                  {"urgent", parsed.urgent},
+                                  {"important", parsed.important},
+                                  {"tags", QJsonArray::fromStringList(parsed.tags)},
+                                  {"urls", QJsonArray::fromStringList(parsed.urls)}};
+            if (got != expect)
+                problems << entry.toObject().value("name").toString() + ": got "
+                                + QJsonDocument(got).toJson(QJsonDocument::Compact);
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void quadrantsDeriveFromTheFlags() {
+        QCOMPARE(quadrantFor(true, true), Quadrant::DoFirst);
+        QCOMPARE(quadrantFor(false, true), Quadrant::Schedule);
+        QCOMPARE(quadrantFor(true, false), Quadrant::Delegate);
+        QCOMPARE(quadrantFor(false, false), Quadrant::Eliminate);
+        QCOMPARE(quadrantId(Quadrant::Delegate), QString("urgent-not-important"));
+        for (Quadrant quadrant : {Quadrant::DoFirst, Quadrant::Schedule, Quadrant::Delegate, Quadrant::Eliminate})
+            QCOMPARE(quadrantFor(quadrantUrgent(quadrant), quadrantImportant(quadrant)), quadrant);
+    }
+
+    void tasksRoundTripThroughTheSharedBackups() {
+        // Every task the other clients' backups hold reads here, and writes
+        // back with nothing lost. The files also carry two keys this client
+        // derives rather than stores.
+        int seen = 0;
+        for (const QString name : {"web-backup-2.1.0.json", "ios-backup-export.json", "web-top-three-2.2.0.json"}) {
+            const QJsonObject backup = readCatalog(QFINDTESTDATA("fixtures/cross-platform/" + name));
+            for (const QString store : {"tasks", "archivedTasks", "deletedTasks"}) {
+                for (const QJsonValue &entry : backup.value(store).toArray()) {
+                    QJsonObject row = entry.toObject();
+                    const auto task = Task::fromJson(row);
+                    QVERIFY2(task.has_value(), qPrintable(name + ": " + row.value("id").toString()));
+                    QCOMPARE(quadrantId(task->quadrant()), row.value("quadrant").toString());
+                    for (const QString derived : {"quadrant", "timeSpent", "archivedAt", "deletedAt"})
+                        row.remove(derived);
+                    const QJsonObject written = task->toJson();
+                    for (auto it = row.begin(); it != row.end(); ++it)
+                        QVERIFY2(written.value(it.key()) == it.value(),
+                                 qPrintable(name + ": " + task->id + ": " + it.key()));
+                    ++seen;
+                }
+            }
+        }
+        QVERIFY(seen >= 12);
+    }
+
+    void aRowThatIsNotATaskIsRefused() {
+        const QJsonObject good{{"id", "abcd"}, {"title", "T"}, {"urgent", true}, {"important", false},
+                               {"createdAt", "2026-08-01T09:00:00.000Z"}, {"updatedAt", "2026-08-01T04:00:00.000-05:00"}};
+        const auto task = Task::fromJson(good);
+        QVERIFY(task.has_value());
+        QCOMPARE(isoDate(task->updatedAt), QString("2026-08-01T09:00:00.000Z"));
+        QCOMPARE(task->recurrence, QString("none"));
+        QVERIFY(task->notificationEnabled);
+
+        for (const QString missing : {"id", "title", "urgent", "important", "createdAt", "updatedAt"}) {
+            QJsonObject row = good;
+            row.remove(missing);
+            QVERIFY2(!Task::fromJson(row).has_value(), qPrintable(missing));
+        }
+        QJsonObject row = good;
+        row["urgent"] = "yes";
+        QVERIFY(!Task::fromJson(row).has_value());
+        row = good;
+        row["createdAt"] = "2026-08-01T09:00:00"; // no zone: a different instant on every device
+        QVERIFY(!Task::fromJson(row).has_value());
+        row = good;
+        row["recurrence"] = "yearly";
+        QVERIFY(!Task::fromJson(row).has_value());
+        row = good;
+        row["dueDate"] = QJsonValue::Null; // a null is an unset date
+        QVERIFY(Task::fromJson(row).has_value());
+    }
+
+    void idsUseTheNanoidAlphabet() {
+        static const QRegularExpression alphabet("^[A-Za-z0-9_-]{21}$");
+        QSet<QString> ids;
+        for (int i = 0; i < 500; ++i) {
+            const QString id = newId();
+            QVERIFY(alphabet.match(id).hasMatch());
+            ids << id;
+        }
+        QCOMPARE(ids.size(), 500);
+        QCOMPARE(newId(8).size(), 8);
+    }
+
+    void validatorHoldsTheSharedLimits() {
+        Task task;
+        task.id = newId();
+        task.title = "Fine";
+        QVERIFY(TaskValidator::problem(task).isEmpty());
+        task.title = QString(81, 'x');
+        QVERIFY(!TaskValidator::problem(task).isEmpty());
+        task.title = "";
+        QVERIFY(!TaskValidator::problem(task).isEmpty());
+        task.title = "Fine";
+        task.description = QString(601, 'x');
+        QVERIFY(!TaskValidator::problem(task).isEmpty());
+        task.description.clear();
+        task.tags = QStringList(21, "t");
+        QVERIFY(!TaskValidator::problem(task).isEmpty());
+        QCOMPARE(TaskValidator::normalizeTags({" Work ", "work", "", "Home"}), QStringList({"work", "home"}));
+    }
+
+    void storeStampsEveryWriteFromItsClock() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T10:00:00.123Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        QVERIFY2(store.isOpen(), qPrintable(store.error()));
+
+        Task draft;
+        draft.title = "Ship it";
+        draft.urgent = true;
+        draft.tags = {" Work ", "work"};
+        const auto added = store.add(draft);
+        QVERIFY(added.has_value());
+        QCOMPARE(added->id.size(), 21);
+        QCOMPARE(added->tags, QStringList{"work"});
+        QCOMPARE(isoDate(added->createdAt), QString("2026-12-24T10:00:00.123Z"));
+        QCOMPARE(added->updatedAt, added->createdAt);
+
+        clock = clock.addSecs(60);
+        const auto done = store.setCompleted(added->id, true);
+        QVERIFY(done && done->completed);
+        QCOMPARE(isoDate(done->completedAt), QString("2026-12-24T10:01:00.123Z"));
+        QCOMPARE(done->updatedAt, done->completedAt);
+        QCOMPARE(done->createdAt, added->createdAt);
+
+        clock = clock.addSecs(60);
+        const auto undone = store.setCompleted(added->id, false);
+        QVERIFY(undone && !undone->completed && !undone->completedAt.isValid());
+        QCOMPARE(isoDate(undone->updatedAt), QString("2026-12-24T10:02:00.123Z"));
+
+        clock = clock.addSecs(60);
+        const auto moved = store.setQuadrant(added->id, Quadrant::Schedule);
+        QVERIFY(moved && !moved->urgent && moved->important);
+        QCOMPARE(isoDate(moved->updatedAt), QString("2026-12-24T10:03:00.123Z"));
+
+        // An edit keeps when the task was made, whatever the caller passes.
+        Task edit = *moved;
+        edit.title = "Ship it today";
+        edit.createdAt = clock.addDays(-400);
+        clock = clock.addSecs(60);
+        const auto edited = store.update(edit);
+        QVERIFY(edited.has_value());
+        QCOMPARE(edited->createdAt, added->createdAt);
+        QCOMPARE(isoDate(edited->updatedAt), QString("2026-12-24T10:04:00.123Z"));
+    }
+
+    void storeRefusesWhatBreaksALimit() {
+        TaskStore store(":memory:");
+        Task draft;
+        QVERIFY(!store.add(draft).has_value()); // no title
+        draft.title = "Fine";
+        const auto added = store.add(draft);
+        QVERIFY(added.has_value());
+        QVERIFY(!store.add(*added).has_value()); // the id is taken
+
+        Task edit = *added;
+        edit.title = QString(81, 'x');
+        QVERIFY(!store.update(edit).has_value());
+        QCOMPARE(store.task(added->id)->title, QString("Fine"));
+        edit.id = "nope";
+        edit.title = "Fine";
+        QVERIFY(!store.update(edit).has_value());
+        QVERIFY(!store.setCompleted("nope", true).has_value());
+        QVERIFY(!store.remove("nope"));
+        QVERIFY(!store.restore("nope"));
+        QCOMPARE(store.tasks().size(), 1);
+    }
+
+    void storeKeepsTasksAcrossARestart() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("nested/gsd.sqlite");
+        QString kept, trashed;
+        {
+            TaskStore store(path);
+            QVERIFY2(store.isOpen(), qPrintable(store.error()));
+            Task draft;
+            draft.title = "Keep me";
+            draft.description = "https://example.com";
+            draft.important = true;
+            kept = store.add(draft)->id;
+            draft.title = "Bin me";
+            trashed = store.add(draft)->id;
+            QVERIFY(store.remove(trashed));
+            store.setSetting("showCompleted", "0");
+        }
+        TaskStore store(path);
+        QVERIFY2(store.isOpen(), qPrintable(store.error()));
+        QCOMPARE(store.tasks().size(), 1);
+        QCOMPARE(store.task(kept)->description, QString("https://example.com"));
+        QCOMPARE(store.task(kept)->quadrant(), Quadrant::Schedule);
+        QCOMPARE(store.trashCount(), 1);
+        QCOMPARE(store.setting("showCompleted", "1"), QString("0"));
+        QCOMPARE(store.setting("missing", "fallback"), QString("fallback"));
+
+        // Back from the trash exactly as it was.
+        QVERIFY(store.restore(trashed));
+        QCOMPARE(store.tasks().size(), 2);
+        QCOMPARE(store.trashCount(), 0);
+        QCOMPARE(store.task(trashed)->title, QString("Bin me"));
+    }
+
+    void storeEmptiesTheTrashAfterThirtyDays() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        QDateTime clock = QDateTime::fromString("2026-11-01T12:00:00.000Z", Qt::ISODateWithMs);
+        QString id;
+        {
+            TaskStore store(path, [&] { return clock; });
+            Task draft;
+            draft.title = "Old";
+            id = store.add(draft)->id;
+            QVERIFY(store.remove(id));
+        }
+        {
+            // 29 days on, it is still there to restore.
+            clock = clock.addDays(29);
+            TaskStore store(path, [&] { return clock; });
+            QCOMPARE(store.trashCount(), 1);
+        }
+        clock = clock.addDays(3);
+        TaskStore store(path, [&] { return clock; });
+        QCOMPARE(store.trashCount(), 0);
+        QVERIFY(!store.restore(id));
+    }
+
+    void storeRefusesAFileFromANewerVersion() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        {
+            TaskStore store(path);
+            QVERIFY(store.isOpen());
+        }
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "bump");
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery(db).exec("PRAGMA user_version = 99");
+            db.close();
+        }
+        QSqlDatabase::removeDatabase("bump");
+        QTest::ignoreMessage(QtWarningMsg, "gsd: This data was written by a newer version of GSD");
+        TaskStore store(path);
+        QVERIFY(!store.isOpen());
+        QVERIFY(!store.error().isEmpty());
+        Task draft;
+        draft.title = "Refused";
+        QVERIFY(!store.add(draft).has_value());
+    }
+
+    void themeFallsBack() {
+        QTemporaryDir dir;
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#FFD60A"));
+        QCOMPARE(theme.accentForeground(), QColor("black"));
+        QVERIFY(!theme.light());
+        QCOMPARE(theme.radius(), 0);
+    }
+
+    void themeReadsThePalette() {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "mode = \"light\"\n"
+                                                         "theme_type = \"dark\"\n"
+                                                         "accent = \"#112233\"\n"
+                                                         "bg = #fafafa # paper\n"
+                                                         "foreground = '#202020'\n"
+                                                         "color1 = \"#aa0000\"\n"));
+
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QColor("#112233"));
+        QCOMPARE(theme.accentForeground(), QColor("white"));
+        QCOMPARE(theme.background(), QColor("#fafafa"));
+        QCOMPARE(theme.foreground(), QColor("#202020"));
+        QCOMPARE(theme.colors().value("red").value<QColor>(), QColor("#aa0000"));
+        QVERIFY(theme.light());
+    }
+
+    void themeAsksHyprlandAgainOnlyWhenItReloads() {
+        // The fake Hyprland lives outside the theme directory, whose changes
+        // the Theme also follows.
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+
+        // Once on start, and once more when the event socket connects.
+        Theme theme(dir.path(), nullptr, command, events.fullServerName());
+        QTRY_VERIFY(events.hasPendingConnections());
+        QLocalSocket *hyprland = events.nextPendingConnection();
+        QTRY_COMPARE(lines(hypr.filePath("calls")), 2);
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":10}"));
+        QTest::qWait(300);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        // Events arrive in pieces; only a whole configreloaded line counts.
+        hyprland->write("activewindow>>kitty,~\nconfigrel");
+        hyprland->flush();
+        QTest::qWait(100);
+        QCOMPARE(lines(hypr.filePath("calls")), 2);
+        hyprland->write("oaded>>\n");
+        QTRY_COMPARE(theme.radius(), 10);
+        QCOMPARE(lines(hypr.filePath("calls")), 3);
+    }
+
+    void themeReachesHyprlandOnceItListens() {
+        QTemporaryDir dir, hypr;
+        const QString command = fakeHyprctl(hypr.path());
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":4}"));
+        Theme theme(dir.path(), nullptr, command, hypr.filePath("events.sock"));
+        QTRY_COMPARE(theme.radius(), 4);
+
+        QVERIFY(write(hypr.filePath("response.json"), "{\"int\":8}"));
+        QLocalServer events;
+        QVERIFY(events.listen(hypr.filePath("events.sock")));
+        QTRY_VERIFY_WITH_TIMEOUT(events.hasPendingConnections(), 5000);
+        QTRY_COMPARE(theme.radius(), 8);
+    }
+
+    void translatorFallsBackToEnglish() {
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("en"));
+        QVERIFY(translator.translate("Main", "Save").isNull());
+    }
+
+    void translatorFollowsTheLanguageFile() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "pt-BR\n"));
+        QVERIFY(write(dir.path() + "/pt.json", R"({"Save": "Guardar", "Open": "Abrir"})"));
+        QVERIFY(write(dir.path() + "/pt-BR.json", R"({"Save": "Salvar"})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.language(), QString("pt-BR"));
+        QCOMPARE(translator.translate("Main", "Save"), QString("Salvar"));
+        QCOMPARE(translator.translate("Main", "Open"), QString("Abrir"));
+        QVERIFY(translator.translate("Main", "Quit").isNull());
+    }
+
+    void translatorSeesAFirstPick() {
+        // Before the first pick there is no ~/.config/omarchy to watch.
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/da.json", R"({"Save": "Gem"})"));
+        Translator translator(dir.path() + "/omarchy/language", dir.path());
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        QVERIFY(write(dir.path() + "/omarchy/language", "da\n"));
+        QTRY_COMPARE(translator.translate("Main", "Save"), QString("Gem"));
+    }
+
+    void translatorPicksPluralForms() {
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/language", "ru\n"));
+        QVERIFY(write(dir.path() + "/en.json", R"({"%n clips": {"one": "%n clip", "other": "%n clips"},
+                                                   "%n files": {"one": "%n file", "other": "%n files"}})"));
+        QVERIFY(write(dir.path() + "/ru.json", R"({"%n clips": {"one": "%n клип", "few": "%n клипа", "many": "%n клипов", "other": "%n клипа"}})"));
+
+        Translator translator(dir.path() + "/language", dir.path());
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 21), QString("%n клип"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 22), QString("%n клипа"));
+        QCOMPARE(translator.translate("Main", "%n clips", nullptr, 25), QString("%n клипов"));
+        // An untranslated counted string falls back to English, with English rules.
+        QCOMPARE(translator.translate("Main", "%n files", nullptr, 21), QString("%n files"));
+    }
+
+    void englishCatalogListsEveryString() {
+        // en.json is what translators work from: every text the sources
+        // translate is in it, as itself or, when counted, as its English
+        // plural forms, and nothing else is.
+        const QString sources = QFileInfo(QFINDTESTDATA("../src/Main.qml")).absolutePath();
+        QStringList problems;
+        const QMap<QString, bool> used = translatables(sources, &problems);
+        const QJsonObject english = readCatalog(sources + "/i18n/en.json");
+        for (auto it = used.begin(); it != used.end(); ++it) {
+            const QJsonValue value = english.value(it.key());
+            if (value.isUndefined())
+                problems << "missing from en.json: " + it.key();
+            else if (it.value() && (value.toObject().keys() != QStringList{"one", "other"}
+                                    || value.toObject().value("other").toString() != it.key()))
+                problems << "counted, so needs its one and other forms: " + it.key();
+            else if (!it.value() && value.toString() != it.key())
+                problems << "should be itself: " + it.key();
+        }
+        for (const QString &key : english.keys())
+            if (!used.contains(key))
+                problems << "in en.json but no source translates it: " + key;
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void catalogsMatchTheEnglishOne() {
+        // A catalog may lack a string (it shows in English meanwhile), but what
+        // it has translates something in en.json, with the same placeholders,
+        // and a counted string has every form its language uses.
+        const QString folder = QFileInfo(QFINDTESTDATA("../src/i18n/en.json")).absolutePath();
+        const QJsonObject english = readCatalog(folder + "/en.json");
+        QStringList problems;
+        for (const QFileInfo &file : QDir(folder).entryInfoList({"*.json"}, QDir::Files)) {
+            const QString code = file.completeBaseName();
+            const QJsonObject catalog = readCatalog(file.filePath());
+            if (catalog.isEmpty())
+                problems << code + ": not a JSON object, or empty";
+            // Some languages reach a form only at a million ("many" in French).
+            QSet<QString> categories{"other", Translator::pluralCategory(code, 1000000)};
+            for (long long n = 0; n <= 1000; ++n)
+                categories << Translator::pluralCategory(code, n);
+            for (auto it = catalog.begin(); it != catalog.end(); ++it) {
+                const QString where = code + ": " + it.key() + ": ";
+                const QJsonValue source = english.value(it.key());
+                if (source.isUndefined()) {
+                    problems << where + "not in en.json";
+                } else if (source.isString()) {
+                    if (!it.value().isString() || it.value().toString().isEmpty())
+                        problems << where + "needs a translation";
+                    else if (placeholders(it.value().toString()) != placeholders(it.key()))
+                        problems << where + "has other placeholders than the English";
+                } else {
+                    const QJsonObject forms = it.value().toObject();
+                    const QStringList wanted = placeholders(source.toObject().value("other").toString());
+                    for (const QString &category : categories)
+                        if (forms.value(category).toString().isEmpty())
+                            problems << where + "needs its " + category + " form";
+                    // A form other than "other" may say its number in words.
+                    for (auto form = forms.begin(); form != forms.end(); ++form) {
+                        const QStringList has = placeholders(form.value().toString());
+                        QStringList needed = wanted;
+                        if (form.key() != "other")
+                            needed.removeIf([&](const QString &p) { return p.endsWith('n') && !has.contains(p); });
+                        if (has != needed)
+                            problems << where + form.key() + " has other placeholders than the English";
+                    }
+                }
+            }
+        }
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void windowLoadsAndAnswersTheKeyboard() {
+        // A temp language and theme, so the test never depends on the desktop's.
+        QTemporaryDir dir;
+        Translator translator(dir.path() + "/language");
+        QCoreApplication::installTranslator(&translator);
+        Theme theme(dir.path());
+        TaskStore store(":memory:");
+        Backend backend(&store);
+
+        QQmlApplicationEngine engine;
+        QStringList warnings;
+        connect(&engine, &QQmlEngine::warnings, this, [&](const QList<QQmlError> &errors) {
+            for (const auto &error : errors)
+                warnings << error.toString();
+        });
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.load(QUrl("qrc:/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        // N takes the keyboard to the capture bar, and Return files the task.
+        auto *capture = item(window->contentItem(), "capture");
+        auto *landing = item(window->contentItem(), "captureQuadrant");
+        QVERIFY(capture && landing);
+        QCOMPARE(landing->property("text").toString(), QString("Auto"));
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(capture->property("activeFocus").toBool());
+        type(window, "Ship the deck !!");
+        QCOMPARE(landing->property("text").toString(), QString("Do First"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.taskCount(), 1);
+        QCOMPARE(capture->property("text").toString(), QString());
+        // The field keeps the keyboard, so a letter is text and not a shortcut.
+        type(window, "Quiet day");
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(backend.taskCount(), 2);
+
+        auto *doFirst = item(window->contentItem(), "pane0");
+        QVERIFY(doFirst);
+        QCOMPARE(item(doFirst, "list")->property("count").toInt(), 1);
+        QCOMPARE(item(doFirst, "count")->property("text").toString(), QString("1"));
+        QCOMPARE(item(item(window->contentItem(), "pane3"), "list")->property("count").toInt(), 1);
+
+        // Escape hands the keyboard back to the matrix.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!capture->property("activeFocus").toBool());
+        backend.select(QString());
+        QTest::keyClick(window, Qt::Key_Down);
+        const QString id = backend.selectedId();
+        QCOMPARE(store.task(id)->title, QString("Ship the deck"));
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(store.task(id)->completed);
+        QCOMPARE(item(doFirst, "count")->property("text").toString(), QString("0"));
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!store.task(id)->completed);
+        QTest::keyClick(window, Qt::Key_2);
+        QCOMPARE(store.task(id)->quadrant(), Quadrant::Schedule);
+
+        // Enter opens the editor on the task; Ctrl+Return saves it.
+        auto *editor = window->findChild<QObject *>("editor");
+        QVERIFY(editor);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *title = editor->findChild<QObject *>("editorTitle");
+        QVERIFY(title);
+        QCOMPARE(title->property("text").toString(), QString("Ship the deck"));
+        QTRY_VERIFY(title->property("activeFocus").toBool());
+        type(window, " now");
+        // While the editor is open a D is a letter, never a delete.
+        QTest::keyClick(window, Qt::Key_D);
+        QCOMPARE(backend.taskCount(), 2);
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(store.task(id)->title, QString("Ship the deck nowd"));
+
+        // Delete says what went, and Ctrl+Z brings it back.
+        auto *notice = item(window->contentItem(), "notice");
+        QVERIFY(notice);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QCOMPARE(backend.taskCount(), 1);
+        QVERIFY(notice->property("text").toString().contains("Ship the deck nowd"));
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(backend.taskCount(), 2);
+
+        // The Save caption reads on the accent: black on the fallback yellow.
+        auto *button = editor->findChild<QObject *>("editorSave");
+        QVERIFY(button);
+        QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
+                 theme.accentForeground());
+
+        auto *help = window->findChild<QObject *>("help");
+        QTest::keyClick(window, '?');
+        QTRY_VERIFY(help->property("opened").toBool());
+        // A Material popup animates out: `opened` drops at once, `visible` after.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!help->property("visible").toBool());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+        QCoreApplication::removeTranslator(&translator);
+    }
+};
+
+QTEST_MAIN(GSDTests)
+#include "gsd_tests.moc"
