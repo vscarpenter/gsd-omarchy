@@ -1,5 +1,9 @@
 #include "tasklistmodel.h"
 
+#include <algorithm>
+
+#include "duedate.h"
+
 int TaskListModel::rowCount(const QModelIndex &parent) const {
     return parent.isValid() ? 0 : m_tasks.size();
 }
@@ -19,13 +23,29 @@ QVariant TaskListModel::data(const QModelIndex &index, int role) const {
         return task.completed;
     case TagsRole:
         return task.tags;
+    case HasDueRole:
+        return task.dueDate.isValid();
+    case DueDaysRole:
+        return task.dueDate.isValid() ? static_cast<int>(m_today.daysTo(DueTime::dateOf(task.dueDate, m_zone))) : 0;
+    case DueMinutesRole: {
+        const auto time = task.dueDate.isValid() ? DueTime::timeOf(task.dueDate, m_zone) : std::nullopt;
+        return time ? time->hour() * 60 + time->minute() : -1;
+    }
+    case RepeatRole:
+        return task.recurrence;
+    case SubtasksDoneRole:
+        return static_cast<int>(std::count_if(task.subtasks.begin(), task.subtasks.end(),
+                                              [](const Subtask &subtask) { return subtask.completed; }));
+    case SubtaskCountRole:
+        return static_cast<int>(task.subtasks.size());
     }
     return {};
 }
 
 QHash<int, QByteArray> TaskListModel::roleNames() const {
     return {{TaskIdRole, "taskId"}, {TitleRole, "title"}, {NoteRole, "note"}, {CompletedRole, "completed"},
-            {TagsRole, "tags"}};
+            {TagsRole, "tags"}, {HasDueRole, "hasDue"}, {DueDaysRole, "dueDays"}, {DueMinutesRole, "dueMinutes"},
+            {RepeatRole, "repeat"}, {SubtasksDoneRole, "subtasksDone"}, {SubtaskCountRole, "subtaskCount"}};
 }
 
 int TaskListModel::activeCount() const {
@@ -42,9 +62,11 @@ int TaskListModel::indexOf(const QString &id) const {
     return -1;
 }
 
-void TaskListModel::setTasks(const QList<Task> &tasks) {
+void TaskListModel::setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone) {
     beginResetModel();
     m_tasks = tasks;
+    m_today = today;
+    m_zone = zone;
     endResetModel();
     emit countsChanged();
 }

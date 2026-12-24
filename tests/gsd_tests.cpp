@@ -19,7 +19,9 @@
 #include "backend.h"
 #include "backup.h"
 #include "captureparser.h"
+#include "duedate.h"
 #include "filepicker.h"
+#include "recurrence.h"
 #include "task.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
@@ -87,6 +89,25 @@ QStringList titlesOf(const QList<Task> &tasks) {
         titles << task.title;
     titles.sort();
     return titles;
+}
+
+// Saves a task as the editor would, with some of what it loaded changed.
+QString saveWith(Backend &backend, const QString &id, const QVariantMap &changes) {
+    QVariantMap draft = backend.task(id);
+    for (auto change = changes.cbegin(); change != changes.cend(); ++change)
+        draft.insert(change.key(), change.value());
+    return backend.save(id, draft);
+}
+
+// With GSD_LOOK_DIR set, saves what the window shows at this point of a
+// test, for looking at a state that only typing reaches.
+void snap(QQuickWindow *window, const QString &name) {
+    const QString dir = qEnvironmentVariable("GSD_LOOK_DIR");
+    if (dir.isEmpty())
+        return;
+    // Long enough for a label that floats or a button that fades in to settle.
+    QTest::qWait(400);
+    window->grabWindow().save(dir + QLatin1Char('/') + name + QStringLiteral(".png"));
 }
 
 // A file picker that answers at once with the file a test chose, as the
@@ -392,7 +413,9 @@ private slots:
         QCOMPARE(loaded.value("title").toString(), QString("Draft"));
         QVERIFY(backend.task("nope").isEmpty());
 
-        QCOMPARE(backend.save(id, "  Final draft ", "Two pages", true, true, "#Work, home  work"), QString());
+        QCOMPARE(saveWith(backend, id, {{"title", "  Final draft "}, {"note", "Two pages"}, {"urgent", true},
+                                        {"important", true}, {"tags", "#Work, home  work"}}),
+                 QString());
         const Task saved = *store.task(id);
         QCOMPARE(saved.title, QString("Final draft"));
         QCOMPARE(saved.description, QString("Two pages"));
@@ -400,15 +423,208 @@ private slots:
         QCOMPARE(saved.tags, QStringList({"work", "home"}));
         QCOMPARE(backend.task(id).value("tags").toString(), QString("work, home"));
 
-        QVERIFY(!backend.save(id, "", "", false, false, "").isEmpty());
-        QVERIFY(!backend.save(id, QString(81, 'x'), "", false, false, "").isEmpty());
-        QVERIFY(!backend.save(id, "Fine", QString(601, 'x'), false, false, "").isEmpty());
-        QVERIFY(!backend.save(id, "Fine", "", false, false, QString(31, 't')).isEmpty());
-        QVERIFY(!backend.save("nope", "Fine", "", false, false, "").isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"title", ""}}).isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"title", QString(81, 'x')}}).isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"note", QString(601, 'x')}}).isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"tags", QString(31, 't')}}).isEmpty());
+        QVERIFY(!backend.save("nope", backend.task(id)).isEmpty());
         QCOMPARE(store.task(id)->title, QString("Final draft"));
 
         backend.undo();
         QCOMPARE(store.task(id)->title, QString("Draft"));
+    }
+
+    void editorSetsDueDatesRepeatsAndSubtasks() {
+        // Ten in the morning on Thursday the 24th, in Chicago.
+        TaskStore store(":memory:", [] { return QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs); });
+        store.setTimeZone(QTimeZone("America/Chicago"));
+        Backend backend(&store);
+        QCOMPARE(backend.duePresets(), QStringList({"2026-12-24", "2026-12-25", "2026-12-28"}));
+        QCOMPARE(backend.capture("Renew the lease"), QString());
+        const QString id = backend.selectedId();
+        auto due = [&] { return isoDate(store.task(id)->dueDate); };
+        QCOMPARE(backend.task(id).value("dueDate").toString(), QString());
+        QCOMPARE(backend.task(id).value("recurrence").toString(), QString("none"));
+
+        // A date alone is all day: local midnight, as the other apps write it.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-31"}}), QString());
+        QCOMPARE(due(), QString("2026-12-31T06:00:00.000Z"));
+        QCOMPARE(backend.task(id).value("dueDate").toString(), QString("2026-12-31"));
+        QCOMPARE(backend.task(id).value("dueTime").toString(), QString());
+        // A time rides the same instant; a new date keeps it; clearing it is all day again.
+        QCOMPARE(saveWith(backend, id, {{"dueTime", "14:30"}}), QString());
+        QCOMPARE(due(), QString("2026-12-31T20:30:00.000Z"));
+        QCOMPARE(backend.task(id).value("dueTime").toString(), QString("14:30"));
+        QCOMPARE(saveWith(backend, id, {{"dueDate", " 2027-01-04 "}}), QString());
+        QCOMPARE(due(), QString("2027-01-04T20:30:00.000Z"));
+        QCOMPARE(saveWith(backend, id, {{"dueTime", "9:05"}}), QString());
+        QCOMPARE(due(), QString("2027-01-04T15:05:00.000Z"));
+        QCOMPARE(saveWith(backend, id, {{"dueTime", ""}}), QString());
+        QCOMPARE(due(), QString("2027-01-04T06:00:00.000Z"));
+
+        // What is not a date or a time is said, and nothing is saved.
+        QVERIFY(!saveWith(backend, id, {{"dueDate", "31/12/2026"}}).isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"dueDate", "2026-02-30"}}).isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"dueTime", "25:00"}}).isEmpty());
+        QVERIFY(!saveWith(backend, id, {{"dueDate", ""}, {"dueTime", "14:30"}}).isEmpty());
+        QCOMPARE(due(), QString("2027-01-04T06:00:00.000Z"));
+        QCOMPARE(saveWith(backend, id, {{"dueDate", ""}}), QString());
+        QVERIFY(!store.task(id)->dueDate.isValid());
+
+        // How often it repeats; a word that is not one of the four changes nothing.
+        QCOMPARE(saveWith(backend, id, {{"recurrence", "weekly"}}), QString());
+        QCOMPARE(store.task(id)->recurrence, QString("weekly"));
+        QCOMPARE(saveWith(backend, id, {{"recurrence", "yearly"}}), QString());
+        QCOMPARE(store.task(id)->recurrence, QString("weekly"));
+
+        // Subtasks in the order given: blank ones dropped, a known one kept
+        // as it is, and one still being typed added at the end.
+        const QVariantList rows{QVariantMap{{"id", ""}, {"title", "  Find the form "}, {"completed", false}},
+                                QVariantMap{{"id", ""}, {"title", "   "}, {"completed", false}},
+                                QVariantMap{{"id", "keep-me"}, {"title", "Sign it"}, {"completed", true}}};
+        QCOMPARE(saveWith(backend, id, {{"subtasks", rows}, {"typedSubtask", " Post it "}}), QString());
+        const QList<Subtask> subtasks = store.task(id)->subtasks;
+        QCOMPARE(subtasks.size(), 3);
+        QCOMPARE(subtasks[0].title, QString("Find the form"));
+        QVERIFY(!subtasks[0].id.isEmpty() && !subtasks[0].completed);
+        QCOMPARE(subtasks[1].id, QString("keep-me"));
+        QVERIFY(subtasks[1].completed);
+        QCOMPARE(subtasks[2].title, QString("Post it"));
+        QCOMPARE(backend.task(id).value("subtasks").toList().size(), 3);
+        // Saved again untouched, they keep their ids.
+        QCOMPARE(saveWith(backend, id, {}), QString());
+        QCOMPARE(store.task(id)->subtasks[0].id, subtasks[0].id);
+
+        QVariantList many;
+        for (int i = 0; i < 51; ++i)
+            many << QVariantMap{{"id", ""}, {"title", QString("Step %1").arg(i)}, {"completed", false}};
+        QVERIFY(!saveWith(backend, id, {{"subtasks", many}}).isEmpty());
+        many.removeLast();
+        // At fifty there is no room for the one still being typed, and it is not an error.
+        QCOMPARE(saveWith(backend, id, {{"subtasks", many}, {"typedSubtask", "One more"}}), QString());
+        QCOMPARE(store.task(id)->subtasks.size(), 50);
+        QVERIFY(!saveWith(backend, id, {{"subtasks", QVariantList{QVariantMap{{"title", QString(101, 'x')}}}}}).isEmpty());
+
+        // How the editor reads a date back, and steps one.
+        QVERIFY(backend.describeDue("2026-12-31", "", "en").contains("2026"));
+        QVERIFY(backend.describeDue("2026-12-31", "14:30", "en").size() > backend.describeDue("2026-12-31", "", "en").size());
+        QCOMPARE(backend.describeDue("2026-12-31", "late", "en"), backend.describeDue("2026-12-31", "", "en"));
+        QCOMPARE(backend.describeDue("soon", "", "en"), QString());
+        QCOMPARE(backend.shiftDate("2026-12-31", 1), QString("2027-01-01"));
+        QCOMPARE(backend.shiftDate("2026-03-01", -1), QString("2026-02-28"));
+        QCOMPARE(backend.shiftDate("", 1), QString("2026-12-24"));
+    }
+
+    void aDueDateLeftAloneIsKeptToTheMillisecond() {
+        TaskStore store(":memory:", [] { return importTime; });
+        store.setTimeZone(QTimeZone("America/Chicago"));
+        Backend backend(&store);
+        // As another app might have left it: seconds on the due date, a
+        // reminder already sent and a snooze running.
+        bool applied = false;
+        store.importBackup(backupOf({{"tasks", QJsonArray{row("bank-1", "Call the bank", {{"dueDate", "2026-12-30T20:30:45.123Z"},
+                                                                                     {"notificationSent", true},
+                                                                                     {"snoozedUntil", "2026-12-30T21:00:00.000Z"}})}}}),
+                           false, &applied);
+        QVERIFY(applied);
+        QCOMPARE(backend.task("bank-1").value("dueTime").toString(), QString("14:30"));
+
+        QCOMPARE(saveWith(backend, "bank-1", {{"title", "Call the bank back"}}), QString());
+        QCOMPARE(isoDate(store.task("bank-1")->dueDate), QString("2026-12-30T20:30:45.123Z"));
+        QVERIFY(store.task("bank-1")->notificationSent);
+        QVERIFY(store.task("bank-1")->snoozedUntil.isValid());
+
+        // Moved to another day it keeps its time of day, and it is one to be
+        // reminded of again.
+        QCOMPARE(saveWith(backend, "bank-1", {{"dueDate", "2026-12-31"}}), QString());
+        QCOMPARE(isoDate(store.task("bank-1")->dueDate), QString("2026-12-31T20:30:45.123Z"));
+        QVERIFY(!store.task("bank-1")->notificationSent);
+        QVERIFY(!store.task("bank-1")->snoozedUntil.isValid());
+    }
+
+    void completingARepeatIsOneStepToUndo() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        store.setTimeZone(QTimeZone("America/Chicago"));
+        Backend backend(&store);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        QCOMPARE(backend.capture("Water the plants *"), QString());
+        const QString id = backend.selectedId();
+        const QVariantList steps{QVariantMap{{"id", ""}, {"title", "Fill the can"}, {"completed", true}},
+                                 QVariantMap{{"id", ""}, {"title", "Balcony too"}, {"completed", false}}};
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-24"}, {"dueTime", "18:00"}, {"recurrence", "weekly"},
+                                        {"subtasks", steps}}),
+                 QString());
+
+        // What the pane shows of it: due today at six, weekly, one of two done.
+        auto *schedule = qobject_cast<TaskListModel *>(backend.quadrants().at(1));
+        QVERIFY(schedule);
+        auto shown = [&](int line, int role) { return schedule->data(schedule->index(line), role); };
+        QCOMPARE(schedule->count(), 1);
+        QVERIFY(shown(0, TaskListModel::HasDueRole).toBool());
+        QCOMPARE(shown(0, TaskListModel::DueDaysRole).toInt(), 0);
+        QCOMPARE(shown(0, TaskListModel::DueMinutesRole).toInt(), 18 * 60);
+        QCOMPARE(shown(0, TaskListModel::RepeatRole).toString(), QString("weekly"));
+        QCOMPARE(shown(0, TaskListModel::SubtasksDoneRole).toInt(), 1);
+        QCOMPARE(shown(0, TaskListModel::SubtaskCountRole).toInt(), 2);
+
+        backend.toggleCompleted(id);
+        QCOMPARE(backend.taskCount(), 2);
+        QVERIFY(store.task(id)->completed);
+        QCOMPARE(notices.size(), 1);
+        QVERIFY(notices.first().contains("Water the plants"));
+        // The next one is on top, still to do, a week on, with nothing ticked.
+        const QString following = shown(0, TaskListModel::TaskIdRole).toString();
+        QVERIFY(following != id);
+        QCOMPARE(shown(0, TaskListModel::DueDaysRole).toInt(), 7);
+        QCOMPARE(shown(0, TaskListModel::SubtasksDoneRole).toInt(), 0);
+
+        // One undo takes back both the tick and the task it made; one redo
+        // returns both, and makes no third.
+        backend.undo();
+        QCOMPARE(backend.taskCount(), 1);
+        QVERIFY(!store.task(id)->completed);
+        QCOMPARE(backend.selectedId(), id);
+        backend.redo();
+        QCOMPARE(backend.taskCount(), 2);
+        QVERIFY(store.task(id)->completed);
+        QVERIFY(store.task(following).has_value());
+        QVERIFY(!backend.canRedo());
+
+        // Bringing a finished one back by hand leaves the next in place.
+        backend.toggleCompleted(id);
+        QCOMPARE(backend.taskCount(), 2);
+        QCOMPARE(notices.size(), 1);
+    }
+
+    void whatIsDueIsCountedFromToday() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T22:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        Backend backend(&store);
+        QSignalSpy turned(&backend, &Backend::todayChanged);
+        QCOMPARE(backend.capture("File the report"), QString());
+        const QString id = backend.selectedId();
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-25"}}), QString());
+        auto *eliminate = qobject_cast<TaskListModel *>(backend.quadrants().at(3));
+        auto days = [&] { return eliminate->data(eliminate->index(0), TaskListModel::DueDaysRole).toInt(); };
+        QCOMPARE(days(), 1);
+
+        // Still the same day: nothing is worked out again.
+        clock = clock.addSecs(3600);
+        backend.checkDay();
+        QCOMPARE(turned.count(), 0);
+        // Past midnight it is due today, then overdue, and the quick dates move on.
+        clock = clock.addSecs(2 * 3600);
+        backend.checkDay();
+        QCOMPARE(turned.count(), 1);
+        QCOMPARE(days(), 0);
+        QCOMPARE(backend.duePresets().first(), QString("2026-12-25"));
+        clock = clock.addDays(1);
+        backend.checkDay();
+        QCOMPARE(days(), -1);
     }
 
     void searchFindsWhatIsStillToDo() {
@@ -865,6 +1081,161 @@ private slots:
         QCOMPARE(picks.version, QString("2.2.0"));
         QCOMPARE(picks.backup.tasks.size(), 3);
         QCOMPARE(picks.skippedRows, 0);
+    }
+
+    void dueTimesFollowTheSharedCorpus() {
+        const QJsonArray cases = QJsonDocument::fromJson(read(QFINDTESTDATA("fixtures/cross-platform/due-time-corpus.json")))
+                                     .object().value("cases").toArray();
+        int ran = 0;
+        for (const QJsonValue &value : cases) {
+            const QJsonObject c = value.toObject();
+            const QByteArray name = c.value("name").toString().toUtf8();
+            const QString op = c.value("op").toString();
+            const QTimeZone zone(c.value("zone").toString().toLatin1());
+            QVERIFY2(zone.isValid(), name);
+            const QJsonObject expect = c.value("expect").toObject();
+            const QDateTime due = parseIsoDate(c.value("due").toString());
+            if (op == "classify") {
+                const auto time = DueTime::timeOf(due, zone);
+                QVERIFY2(expect.value("allDay").toBool() == !time.has_value(), name);
+                QVERIFY2(DueTime::dateOf(due, zone).toString(Qt::ISODate) == expect.value("localDate").toString(), name);
+                QVERIFY2((time ? time->toString("HH:mm") : QString()) == expect.value("displayTime").toString(), name);
+            } else if (op == "onDate") {
+                const QDate date = QDate::fromString(c.value("date").toString(), Qt::ISODate);
+                QVERIFY2(date.isValid(), name);
+                const QString moved = isoDate(DueTime::onDate(due, date, zone));
+                QVERIFY2(moved == expect.value("due").toString(), name + " gave " + moved.toUtf8());
+            } else if (op == "atTime") {
+                std::optional<QTime> time;
+                if (!c.value("time").isNull())
+                    time = QTime::fromString(c.value("time").toString(), "HH:mm");
+                QVERIFY2(!time || time->isValid(), name);
+                const QString set = isoDate(DueTime::atTime(due, time, zone));
+                QVERIFY2(set == expect.value("due").toString(), name + " gave " + set.toUtf8());
+            } else {
+                // Reminders are the rest of the corpus, and this app has none
+                // yet. A new kind of case must be run or named here.
+                QVERIFY2(op == "timedReminderFire" || op == "allDayReminderFire", name);
+                continue;
+            }
+            ++ran;
+        }
+        QCOMPARE(ran, 66);
+    }
+
+    void duePresetsResolveOnTheLocalWeek() {
+        const QDate wednesday(2026, 12, 23);
+        QCOMPARE(DuePreset::today(wednesday), wednesday);
+        QCOMPARE(DuePreset::thisWeek(wednesday), QDate(2026, 12, 25));
+        QCOMPARE(DuePreset::thisWeek(QDate(2026, 12, 21)), QDate(2026, 12, 25));
+        QCOMPARE(DuePreset::thisWeek(QDate(2026, 12, 25)), QDate(2026, 12, 25));
+        // A weekend looks to the Friday after.
+        QCOMPARE(DuePreset::thisWeek(QDate(2026, 12, 26)), QDate(2027, 1, 1));
+        QCOMPARE(DuePreset::thisWeek(QDate(2026, 12, 27)), QDate(2027, 1, 1));
+        // Next week is the Monday strictly after today.
+        QCOMPARE(DuePreset::nextWeek(wednesday), QDate(2026, 12, 28));
+        QCOMPARE(DuePreset::nextWeek(QDate(2026, 12, 21)), QDate(2026, 12, 28));
+        QCOMPARE(DuePreset::nextWeek(QDate(2026, 12, 27)), QDate(2026, 12, 28));
+        QCOMPARE(DuePreset::nextWeek(QDate(2026, 12, 26)), QDate(2026, 12, 28));
+    }
+
+    void repeatsCountOnTheLocalCalendar() {
+        const QTimeZone chicago("America/Chicago");
+        auto next = [&](const QString &due, const QString &recurrence) {
+            return isoDate(Recurrence::nextDueDate(parseIsoDate(due), recurrence, chicago));
+        };
+        QCOMPARE(next("2026-09-24T05:00:00.000Z", "daily"), QString("2026-09-25T05:00:00.000Z"));
+        QCOMPARE(next("2026-09-24T20:30:00.000Z", "weekly"), QString("2026-10-01T20:30:00.000Z"));
+        QCOMPARE(next("2026-09-24T05:00:00.000Z", "monthly"), QString("2026-10-24T05:00:00.000Z"));
+        // The end of a long month lands on the end of a short one.
+        QCOMPARE(next("2027-01-31T06:00:00.000Z", "monthly"), QString("2027-02-28T06:00:00.000Z"));
+        QCOMPARE(next("2028-01-31T06:00:00.000Z", "monthly"), QString("2028-02-29T06:00:00.000Z"));
+        // Local midnight stays local midnight when the clocks go back, and
+        // when they go forward.
+        QCOMPARE(next("2026-11-01T05:00:00.000Z", "daily"), QString("2026-11-02T06:00:00.000Z"));
+        QCOMPARE(next("2026-10-28T05:00:00.000Z", "weekly"), QString("2026-11-04T06:00:00.000Z"));
+        QCOMPARE(next("2027-03-13T06:00:00.000Z", "daily"), QString("2027-03-14T06:00:00.000Z"));
+        QCOMPARE(next("2027-03-14T06:00:00.000Z", "daily"), QString("2027-03-15T05:00:00.000Z"));
+        QVERIFY(!Recurrence::nextDueDate(parseIsoDate("2026-09-24T05:00:00.000Z"), "none", chicago).isValid());
+        QVERIFY(!Recurrence::nextDueDate({}, "daily", chicago).isValid());
+    }
+
+    void completingARepeatingTaskAddsTheNext() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(60); });
+        store.setTimeZone(QTimeZone("America/Chicago"));
+        QCOMPARE(store.today(), QDate(2026, 12, 24));
+
+        Task draft;
+        draft.title = "Water the plants";
+        draft.important = true;
+        draft.recurrence = "weekly";
+        draft.dueDate = parseIsoDate("2026-12-24T06:00:00.000Z");
+        draft.tags = {"home"};
+        draft.subtasks = {{"s1", "Fill the can", true}, {"s2", "Balcony too", false}};
+        draft.notificationSent = true;
+        draft.snoozedUntil = parseIsoDate("2026-12-24T09:00:00.000Z");
+        draft.focusDate = "2026-12-24";
+        draft.focusRank = 1;
+        draft.timeEntries = {{"t1", parseIsoDate("2026-12-23T10:00:00.000Z"), parseIsoDate("2026-12-23T10:05:00.000Z"), {}}};
+        const Task first = *store.add(draft);
+
+        std::optional<Task> next;
+        const Task done = *store.setCompleted(first.id, true, &next);
+        QVERIFY(done.completed);
+        QVERIFY(next.has_value());
+        QCOMPARE(store.tasks().size(), 2);
+        // A new task, due a week on, with everything to do again.
+        QVERIFY(next->id != first.id);
+        QCOMPARE(next->title, QString("Water the plants"));
+        QCOMPARE(next->recurrence, QString("weekly"));
+        QCOMPARE(isoDate(next->dueDate), QString("2026-12-31T06:00:00.000Z"));
+        QVERIFY(!next->completed && !next->completedAt.isValid());
+        QCOMPARE(next->createdAt, done.completedAt);
+        QCOMPARE(next->updatedAt, done.completedAt);
+        QCOMPARE(next->parentTaskId, std::optional<QString>(first.id));
+        QCOMPARE(next->subtasks.size(), 2);
+        QVERIFY(!next->subtasks[0].completed && !next->subtasks[1].completed);
+        QVERIFY(next->timeEntries.isEmpty());
+        QVERIFY(!next->notificationSent && !next->snoozedUntil.isValid());
+        QVERIFY(!next->focusDate && !next->focusRank);
+        // The one that was completed keeps what it had, as history.
+        QVERIFY(done.subtasks[0].completed);
+        QCOMPARE(done.timeEntries.size(), 1);
+
+        // Asked again for the state it has, nothing is written and nothing follows.
+        const QDateTime stamped = store.task(first.id)->updatedAt;
+        store.setCompleted(first.id, true, &next);
+        QVERIFY(!next.has_value());
+        QCOMPARE(store.tasks().size(), 2);
+        QCOMPARE(store.task(first.id)->updatedAt, stamped);
+        // Bringing it back makes no task either, and removes none.
+        store.setCompleted(first.id, false, &next);
+        QVERIFY(!next.has_value());
+        QCOMPARE(store.tasks().size(), 2);
+
+        // The lineage stays one level deep: every instance names the first.
+        const QString second = store.tasks().last().id;
+        store.setCompleted(second, true, &next);
+        QVERIFY(next.has_value());
+        QCOMPARE(next->parentTaskId, std::optional<QString>(first.id));
+        QCOMPARE(isoDate(next->dueDate), QString("2027-01-07T06:00:00.000Z"));
+
+        // With no due date the next one has none, and a task that does not
+        // repeat is only completed.
+        Task undated;
+        undated.title = "Stretch";
+        undated.recurrence = "daily";
+        const Task stretch = *store.add(undated);
+        store.setCompleted(stretch.id, true, &next);
+        QVERIFY(next.has_value() && !next->dueDate.isValid());
+        Task once;
+        once.title = "Renew the passport";
+        const Task passport = *store.add(once);
+        const qsizetype had = store.tasks().size();
+        store.setCompleted(passport.id, true, &next);
+        QVERIFY(!next.has_value());
+        QCOMPARE(store.tasks().size(), had);
     }
 
     void anExportReadsBackTheSame() {
@@ -1396,6 +1767,105 @@ private slots:
         QTRY_VERIFY(!editor->property("visible").toBool());
         QCOMPARE(store.task(id)->title, QString("Ship the deck nowd"));
 
+        // In the editor again: a due date from the quick choices, a repeat,
+        // and a subtask typed and entered, which adds it and saves nothing.
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *date = editor->findChild<QObject *>("editorDate");
+        auto *today = editor->findChild<QObject *>("dueToday");
+        // The repeat choices come from a repeater, so they are found by
+        // where they are drawn rather than by who made them.
+        auto *form = editor->property("contentItem").value<QQuickItem *>();
+        QVERIFY(form);
+        auto *weekly = item(form, "repeat-weekly");
+        auto *subtask = editor->findChild<QObject *>("editorSubtask");
+        auto *confirm = editor->findChild<QObject *>("editorConfirm");
+        QVERIFY(date && today && weekly && subtask && confirm);
+        QVERIFY(editor->findChild<QObject *>("dueNone")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(today, "clicked"));
+        QCOMPARE(date->property("text").toString(), store.today().toString(Qt::ISODate));
+        QVERIFY(today->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(weekly, "clicked"));
+        QVERIFY(weekly->property("on").toBool());
+        QVERIFY(!item(form, "repeat-none")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(subtask, "forceActiveFocus"));
+        QTRY_VERIFY(subtask->property("activeFocus").toBool());
+        type(window, "Print it");
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(editor->property("opened").toBool());
+        QCOMPARE(subtask->property("text").toString(), QString());
+        QVERIFY(store.task(id)->subtasks.isEmpty());
+        // One more is left typed and never entered: Save adds it too.
+        type(window, "Bind it");
+
+        // Escape with changes to lose asks first, and Escape again keeps editing.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QVERIFY(editor->property("opened").toBool());
+        snap(window, "editor-confirm");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirm->property("visible").toBool());
+        QVERIFY(editor->property("opened").toBool());
+        QTRY_VERIFY(subtask->property("activeFocus").toBool());
+        // Ctrl+S saves from wherever the keyboard is.
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QCOMPARE(editor->findChild<QObject *>("editorProblem")->property("text").toString(), QString());
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        const Task planned = *store.task(id);
+        QCOMPARE(DueTime::dateOf(planned.dueDate, store.timeZone()), store.today());
+        QVERIFY(!DueTime::timeOf(planned.dueDate, store.timeZone()).has_value());
+        QCOMPARE(planned.recurrence, QString("weekly"));
+        QCOMPARE(planned.subtasks.size(), 2);
+        QCOMPARE(planned.subtasks[1].title, QString("Bind it"));
+        // Its row in the matrix says all three.
+        auto *schedule = item(window->contentItem(), "pane1");
+        QVERIFY(schedule);
+        QTRY_VERIFY(item(schedule, "due"));
+        QCOMPARE(item(schedule, "due")->property("text").toString(), QString("Due today"));
+        QCOMPARE(item(schedule, "repeats")->property("text").toString(), QString("Weekly"));
+        QCOMPARE(item(schedule, "progress")->property("text").toString(), QString("0/2"));
+
+        // Asked the same after another change, Discard closes with nothing saved.
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QTRY_VERIFY(title->property("activeFocus").toBool());
+        // In the note Return is a new line, and Ctrl+Return would still save.
+        QVERIFY(QMetaObject::invokeMethod(editor->findChild<QObject *>("editorNote"), "forceActiveFocus"));
+        type(window, "x");
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(editor->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(confirm->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(editor->findChild<QObject *>("editorDiscard"), "clicked"));
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(store.task(id)->title, QString("Ship the deck nowd"));
+        QCOMPARE(store.task(id)->description, QString());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *note = editor->findChild<QObject *>("editorNote");
+        QVERIFY(QMetaObject::invokeMethod(note, "forceActiveFocus"));
+        // Tab moves on from the note and back, rather than writing a tab.
+        QTest::keyClick(window, Qt::Key_Tab);
+        QVERIFY(editor->findChild<QObject *>("editorUrgent")->property("activeFocus").toBool());
+        QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QVERIFY(note->property("activeFocus").toBool());
+        type(window, "Bring copies");
+        // Subtasks answer the keyboard: back from the new-subtask field to
+        // the last one, Alt+Up moves it first, and Delete on the other
+        // removes it.
+        QVERIFY(QMetaObject::invokeMethod(subtask, "forceActiveFocus"));
+        QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QTest::keyClick(window, Qt::Key_Up, Qt::AltModifier);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QTRY_VERIFY(subtask->property("activeFocus").toBool());
+        QCOMPARE(backend.taskCount(), 2);
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(store.task(id)->description, QString("Bring copies"));
+        QCOMPARE(store.task(id)->subtasks.size(), 1);
+        QCOMPARE(store.task(id)->subtasks.first().title, QString("Bind it"));
+
         // Delete says what went, and Ctrl+Z brings it back.
         auto *notice = item(window->contentItem(), "notice");
         QVERIFY(notice);
@@ -1476,6 +1946,16 @@ private slots:
         // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
+        // The key that opens a popup closes it too: ? for this one, and
+        // Ctrl+K for the palette.
+        QTest::keyClick(window, '?');
+        QTRY_VERIFY(help->property("opened").toBool());
+        QTest::keyClick(window, '?');
+        QTRY_VERIFY(!help->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(!palette->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

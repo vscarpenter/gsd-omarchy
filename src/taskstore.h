@@ -4,6 +4,7 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QTimeZone>
 #include <functional>
 #include <optional>
 
@@ -41,7 +42,11 @@ public:
     // unknown id, a broken limit (see problem()), or a write that failed.
     std::optional<Task> add(Task task);
     std::optional<Task> update(Task task);
-    std::optional<Task> setCompleted(const QString &id, bool completed);
+    // Completing a task that repeats also adds the one that follows it, in
+    // the same write, and hands it back as next. Asking for the state the
+    // task already has writes nothing: only the change from open to done
+    // makes a next one.
+    std::optional<Task> setCompleted(const QString &id, bool completed, std::optional<Task> *next = nullptr);
     std::optional<Task> setQuadrant(const QString &id, Quadrant quadrant);
 
     bool remove(const QString &id);
@@ -53,6 +58,12 @@ public:
 
     // The time every write is stamped with: the clock's, to the millisecond.
     QDateTime currentTime() const;
+    // The zone the calendar is read in: which day is today, when a day
+    // starts, what a month on from a date is. The desktop's own, and it
+    // follows a change to it; a test sets one so it reads the same anywhere.
+    QTimeZone timeZone() const { return m_zone; }
+    void setTimeZone(const QTimeZone &zone) { m_zone = zone; }
+    QDate today() const { return currentTime().toTimeZone(m_zone).date(); }
 
     StoreContents contents() const { return {m_tasks, m_archive, m_trash}; }
     // What an export writes. The archive is left out while it is empty: this
@@ -82,6 +93,7 @@ private:
 
     QString m_connection;
     Clock m_clock;
+    QTimeZone m_zone{QTimeZone::LocalTime};
     bool m_open = false;
     QString m_error;
     QList<Task> m_tasks;

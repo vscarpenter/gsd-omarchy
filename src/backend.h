@@ -3,6 +3,8 @@
 #include <QList>
 #include <QObject>
 #include <QString>
+#include <QStringList>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
@@ -33,6 +35,9 @@ class Backend : public QObject {
     // merging and replacing: its file name, what it holds, and what a
     // Replace would remove. Empty when there is none.
     Q_PROPERTY(QVariantMap pendingImport READ pendingImport NOTIFY pendingImportChanged)
+    // The days the editor's quick choices stand for, as year-month-day:
+    // today, this week's Friday, next week's Monday. They move at midnight.
+    Q_PROPERTY(QStringList duePresets READ duePresets NOTIFY todayChanged)
 
 public:
     // Tests pass a picker that answers for the user. Without one there are
@@ -50,6 +55,11 @@ public:
     QString storeProblem() const;
     bool busy() const { return m_busy; }
     QVariantMap pendingImport() const;
+    QStringList duePresets() const;
+    // Due dates are counted from today, so the lists are worked out again
+    // when the day has changed: at midnight, and when the window comes back
+    // to the front after the machine has slept through one.
+    Q_INVOKABLE void checkDay();
 
     // Each asks for a file first. An import then waits, as pendingImport,
     // for applyImport or cancelImport; nothing changes until then.
@@ -84,11 +94,22 @@ public:
     // most limit of them, as {id, title, detail, quadrant}.
     Q_INVOKABLE QVariantList find(const QString &query, int limit = 50) const;
 
-    // The editor reads a task once, when it opens, and saves it whole.
+    // The editor reads a task once, when it opens: its title, note, urgent,
+    // important and tags (as one text), its due date as dueDate (year-month-
+    // day, or empty) and dueTime (hours:minutes, or empty for all day), its
+    // recurrence, and its subtasks as a list of {id, title, completed}.
     Q_INVOKABLE QVariantMap task(const QString &id) const;
-    // An empty string when saved, and otherwise why not.
-    Q_INVOKABLE QString save(const QString &id, const QString &title, const QString &note, bool urgent,
-                             bool important, const QString &tags);
+    // Saves a draft of the same shape. typedSubtask is text still sitting in
+    // the editor's new-subtask field, which is added as if it had been. An
+    // empty string when saved, and otherwise why not.
+    Q_INVOKABLE QString save(const QString &id, const QVariantMap &draft);
+
+    // How the editor reads a date and time back to the user as they type:
+    // the date in full, and the time when there is one. Empty until the date
+    // is one. The language is named so that a binding follows a switch.
+    Q_INVOKABLE QString describeDue(const QString &date, const QString &time, const QString &language) const;
+    // The day so many days from the one written, or from today when none is.
+    Q_INVOKABLE QString shiftDate(const QString &date, int days) const;
 
 signals:
     void selectedIdChanged();
@@ -101,15 +122,20 @@ signals:
     void problem(const QString &text);
     void busyChanged();
     void pendingImportChanged();
+    void todayChanged();
 
 private:
-    // One step the user can take back: the task before and after it. A step
-    // with no before made the task, and one with no after deleted it.
-    struct Step {
+    // One change to one task: how it was and how it is. With no before the
+    // change made the task, and with no after it deleted it.
+    struct Change {
         std::optional<Task> before;
         std::optional<Task> after;
     };
-    void record(const std::optional<Task> &before, const std::optional<Task> &after);
+    // What one keypress did, taken back and redone as one: completing a task
+    // that repeats both completes it and adds the next.
+    using Step = QList<Change>;
+    void record(const Step &step);
+    void record(const std::optional<Task> &before, const std::optional<Task> &after) { record(Step{{before, after}}); }
     void apply(const std::optional<Task> &from, const std::optional<Task> &to);
     void refresh();
     void setBusy(bool busy);
@@ -128,4 +154,6 @@ private:
     QList<Step> m_history;
     // How many steps from the end of m_history are currently undone.
     qsizetype m_undone = 0;
+    QDate m_today;
+    QTimer m_midnight;
 };

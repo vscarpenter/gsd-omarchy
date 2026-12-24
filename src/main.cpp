@@ -2,6 +2,7 @@
 
 #include <QCommandLineParser>
 #include <QFileInfo>
+#include <QKeyEvent>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
@@ -72,7 +73,9 @@ int main(int argc, char *argv[]) {
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
     // press the keys in OMARCHY_LOOK_KEYS through the window's Shortcuts,
-    // save it once it has settled, and quit.
+    // save it once it has settled, and quit. A key no Shortcut answers is
+    // typed into the window instead, which reaches a dialog's fields and its
+    // Escape.
     if (const QString shot = qEnvironmentVariable("OMARCHY_LOOK_SCREENSHOT"); !shot.isEmpty()) {
         const QStringList size = qEnvironmentVariable("OMARCHY_LOOK_SIZE").split('x');
         if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst()); window && size.size() == 2)
@@ -80,6 +83,7 @@ int main(int argc, char *argv[]) {
         const QStringList keys = qEnvironmentVariable("OMARCHY_LOOK_KEYS").split(' ', Qt::SkipEmptyParts);
         for (int i = 0; i < keys.size(); ++i) {
             QTimer::singleShot(800 + i * 300, &app, [&engine, key = QKeySequence(keys[i])] {
+                bool answered = false;
                 for (QObject *shortcut : engine.rootObjects().constFirst()->findChildren<QObject *>()) {
                     if (qstrcmp(shortcut->metaObject()->className(), "QQuickShortcut") != 0
                         || !shortcut->property("enabled").toBool())
@@ -93,9 +97,23 @@ int main(int argc, char *argv[]) {
                     });
                     if (matches) {
                         QMetaObject::invokeMethod(shortcut, "activated");
+                        answered = true;
                         break;
                     }
                 }
+                auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+                if (answered || !window || key.count() != 1)
+                    return;
+                const Qt::Key code = key[0].key();
+                const Qt::KeyboardModifiers modifiers = key[0].keyboardModifiers();
+                QString text;
+                if (code >= Qt::Key_Space && code <= Qt::Key_AsciiTilde && !(modifiers & ~Qt::ShiftModifier))
+                    text = modifiers & Qt::ShiftModifier ? QString(QChar(static_cast<char16_t>(code)))
+                                                         : QString(QChar(static_cast<char16_t>(code))).toLower();
+                QKeyEvent press(QEvent::KeyPress, code, modifiers, text);
+                QKeyEvent release(QEvent::KeyRelease, code, modifiers, text);
+                QCoreApplication::sendEvent(window, &press);
+                QCoreApplication::sendEvent(window, &release);
             });
         }
         const int delay = qEnvironmentVariableIsSet("OMARCHY_LOOK_DELAY_MS") ? qEnvironmentVariableIntValue("OMARCHY_LOOK_DELAY_MS") : 1500;

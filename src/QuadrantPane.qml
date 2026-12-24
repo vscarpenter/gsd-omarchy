@@ -21,6 +21,20 @@ Rectangle {
         return count.toLocaleString(Qt.locale(), 'f', 0)
     }
 
+    readonly property var repeatNames: ({ daily: qsTr("Daily"), weekly: qsTr("Weekly"), monthly: qsTr("Monthly") })
+
+    // How far off a due date is, with its time of day when it has one. What
+    // is overdue only says so. Takes the language as digits() does.
+    function dueText(days, minutes, language) {
+        if (days < 0)
+            return qsTr("Overdue")
+        const day = days === 0 ? qsTr("Due today") : days === 1 ? qsTr("Due tomorrow") : qsTr("Due in %Ln days", "", days)
+        if (minutes < 0)
+            return day
+        const clock = new Date(2000, 0, 1, Math.floor(minutes / 60), minutes % 60)
+        return qsTr("%1 at %2").arg(day).arg(clock.toLocaleTimeString(Qt.locale(), Locale.ShortFormat))
+    }
+
     readonly property color muted: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
 
     color: Qt.tint(theme.background, Qt.rgba(ink.r, ink.g, ink.b, 0.06))
@@ -85,6 +99,12 @@ Rectangle {
                 required property string note
                 required property bool completed
                 required property var tags
+                required property bool hasDue
+                required property int dueDays
+                required property int dueMinutes
+                required property string repeat
+                required property int subtasksDone
+                required property int subtaskCount
                 readonly property bool selected: taskId === backend.selectedId
 
                 width: ListView.view.width
@@ -163,16 +183,70 @@ Rectangle {
                             font.strikeout: row.completed
                             opacity: row.completed ? 0.5 : 1
                         }
-                        Label {
+                        // When it is due, whether it repeats, how far its
+                        // subtasks are, then its tags and the note's first line.
+                        RowLayout {
                             Layout.fillWidth: true
-                            visible: text !== ""
-                            // Tags first, then the first line of the note.
-                            text: [row.tags.map(tag => "#" + tag).join(" "), row.note.split("\n")[0]]
-                                      .filter(part => part !== "").join("  ·  ")
-                            color: pane.muted
-                            font.pixelSize: 12
-                            elide: Text.ElideRight
+                            spacing: 8
+                            visible: due.visible || repeats.visible || progress.visible || detail.text !== ""
                             opacity: row.completed ? 0.6 : 1
+
+                            Label {
+                                id: due
+                                objectName: "due"
+                                // A finished task is no longer due.
+                                visible: row.hasDue && !row.completed
+                                text: pane.dueText(row.dueDays, row.dueMinutes, translator.language)
+                                color: row.dueDays < 0 ? (theme.colors.red || theme.accent)
+                                                       : row.dueDays === 0 ? theme.foreground : pane.muted
+                                font.pixelSize: 12
+                                font.bold: row.dueDays <= 0
+                            }
+                            Label {
+                                id: repeats
+                                objectName: "repeats"
+                                visible: row.repeat !== "none"
+                                text: pane.repeatNames[row.repeat] || ""
+                                color: pane.muted
+                                font.pixelSize: 12
+                            }
+                            RowLayout {
+                                id: progress
+                                visible: row.subtaskCount > 0
+                                spacing: 5
+
+                                Rectangle {
+                                    Layout.preferredWidth: 36
+                                    Layout.preferredHeight: 4
+                                    radius: Math.min(2, theme.radius)
+                                    color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.16)
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.top: parent.top
+                                        anchors.bottom: parent.bottom
+                                        width: parent.width * row.subtasksDone / Math.max(1, row.subtaskCount)
+                                        radius: parent.radius
+                                        color: pane.ink
+                                    }
+                                }
+                                Label {
+                                    objectName: "progress"
+                                    text: pane.digits(row.subtasksDone, translator.language) + "/"
+                                          + pane.digits(row.subtaskCount, translator.language)
+                                    color: pane.muted
+                                    font.pixelSize: 12
+                                }
+                            }
+                            Label {
+                                id: detail
+                                Layout.fillWidth: true
+                                text: [row.tags.map(tag => "#" + tag).join(" "), row.note.split("\n")[0]]
+                                          .filter(part => part !== "").join("  ·  ")
+                                color: pane.muted
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
                         }
                     }
                 }

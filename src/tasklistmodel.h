@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QDate>
+#include <QTimeZone>
 #include <QList>
 
 #include "task.h"
@@ -13,7 +15,24 @@ class TaskListModel : public QAbstractListModel {
     Q_PROPERTY(int activeCount READ activeCount NOTIFY countsChanged)
 
 public:
-    enum Roles { TaskIdRole = Qt::UserRole + 1, TitleRole, NoteRole, CompletedRole, TagsRole };
+    enum Roles {
+        TaskIdRole = Qt::UserRole + 1,
+        TitleRole,
+        NoteRole,
+        CompletedRole,
+        TagsRole,
+        // Whether there is a due date; how many local days from today it
+        // falls, negative once it has passed; and its time as minutes into
+        // the day, or -1 when it is all day. The pane words them, so they
+        // follow the language.
+        HasDueRole,
+        DueDaysRole,
+        DueMinutesRole,
+        // "none", "daily", "weekly" or "monthly".
+        RepeatRole,
+        SubtasksDoneRole,
+        SubtaskCountRole
+    };
 
     using QAbstractListModel::QAbstractListModel;
 
@@ -26,11 +45,14 @@ public:
     const QList<Task> &tasks() const { return m_tasks; }
     // The row of a task, or -1; the pane scrolls its list to the selection.
     Q_INVOKABLE int indexOf(const QString &id) const;
-    void setTasks(const QList<Task> &tasks);
+    // The day and zone the due dates are counted against.
+    void setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone);
 
 signals:
     void countsChanged();
 
 private:
     QList<Task> m_tasks;
+    QDate m_today;
+    QTimeZone m_zone{QTimeZone::LocalTime};
 };

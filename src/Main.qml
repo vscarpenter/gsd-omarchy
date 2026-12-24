@@ -11,6 +11,8 @@ ApplicationWindow {
     minimumHeight: 480
     visible: true
     title: "GSD"
+    // Back in front, perhaps on a new day: what is due is counted from today.
+    onActiveChanged: if (active) backend.checkDay()
     color: theme.background
 
     Material.theme: theme.light ? Material.Light : Material.Dark
@@ -45,7 +47,9 @@ ApplicationWindow {
     }
     readonly property bool hasSelection: backend.selectedId !== ""
 
-    Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
+    // A window's shortcuts are not heard while a dialog or popup is up, so
+    // each of those carries the keys that work inside it.
+    Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
     Shortcut { sequence: "N"; enabled: !win.typing; onActivated: captureField.forceActiveFocus() }
     Shortcut { sequence: "Space"; enabled: !win.typing && win.hasSelection; onActivated: backend.toggleCompleted(backend.selectedId) }
@@ -64,8 +68,7 @@ ApplicationWindow {
     // In a text field these two belong to the text.
     Shortcut { sequences: [StandardKey.Undo]; enabled: !win.typing && backend.canUndo; onActivated: backend.undo() }
     Shortcut { sequences: [StandardKey.Redo]; enabled: !win.typing && backend.canRedo; onActivated: backend.redo() }
-    Shortcut { sequences: ["Ctrl+Return", "Ctrl+Enter", "Ctrl+S"]; enabled: editor.opened; onActivated: editor.save() }
-    Shortcut { sequence: "Ctrl+K"; enabled: !win.asking; onActivated: commandPalette.opened ? commandPalette.close() : commandPalette.open() }
+    Shortcut { sequence: "Ctrl+K"; enabled: !win.asking; onActivated: commandPalette.open() }
     Shortcut { sequence: "/"; enabled: !win.typing; onActivated: commandPalette.open() }
     Shortcut { sequence: "Ctrl+O"; enabled: !win.asking && !commandPalette.opened; onActivated: win.startImport() }
     Shortcut { sequence: "Ctrl+E"; enabled: !win.asking && !commandPalette.opened; onActivated: win.startExport() }
@@ -225,7 +228,12 @@ ApplicationWindow {
         id: editor
         objectName: "editor"
         anchors.centerIn: Overlay.overlay
+        // Two columns where there is room, and one that scrolls where not.
+        width: Math.min(880, win.width - 48)
+        height: Math.min(implicitHeight, win.height - 48)
         modal: true
+        // Leaving goes through dismiss(), which asks before changes are lost.
+        closePolicy: Popup.NoAutoClose
         title: qsTr("Edit task")
         Material.roundedScale: theme.radius
         // Material's own dialog background leaves the content see-through
@@ -236,7 +244,25 @@ ApplicationWindow {
             radius: theme.radius
         }
         property string taskId: ""
+        property string recurrence: "none"
+        // The draft as the editor opened on it, to tell whether it changed.
+        property string loaded: ""
+        // The question asked before changes are thrown away.
+        property bool confirming: false
+        property Item focusBefore: null
+        readonly property bool wide: width >= 720
 
+        function draft() {
+            const rows = []
+            for (let i = 0; i < subtasks.count; ++i) {
+                const row = subtasks.get(i)
+                rows.push({ id: row.subtaskId, title: row.title, completed: row.completed })
+            }
+            return { title: titleField.text, note: noteField.text, urgent: urgentBox.checked,
+                     important: importantBox.checked, tags: tagsField.text, dueDate: dateField.text,
+                     dueTime: timeField.text, recurrence: recurrence, subtasks: rows,
+                     typedSubtask: subtaskField.text }
+        }
         function openFor(id) {
             const task = backend.task(id)
             if (task.id === undefined)
@@ -247,101 +273,455 @@ ApplicationWindow {
             urgentBox.checked = task.urgent
             importantBox.checked = task.important
             tagsField.text = task.tags
+            dateField.text = task.dueDate
+            timeField.text = task.dueTime
+            recurrence = task.recurrence
+            subtasks.clear()
+            for (const subtask of task.subtasks)
+                subtasks.append({ subtaskId: subtask.id, title: subtask.title, completed: subtask.completed })
+            subtaskField.text = ""
             editorProblem.text = ""
+            confirming = false
+            loaded = JSON.stringify(draft())
+            scroller.contentY = 0
             open()
         }
         function save() {
-            editorProblem.text = backend.save(taskId, titleField.text, noteField.text, urgentBox.checked,
-                                              importantBox.checked, tagsField.text)
+            confirming = false
+            editorProblem.text = backend.save(taskId, draft())
             if (editorProblem.text === "")
                 close()
+        }
+        // Escape asks before it loses changes, and Escape again keeps editing.
+        function leave() {
+            if (confirming)
+                keepEditing()
+            else
+                dismiss()
+        }
+        function dismiss() {
+            if (JSON.stringify(draft()) === loaded) {
+                close()
+                return
+            }
+            focusBefore = win.activeFocusItem
+            confirming = true
+            keepButton.forceActiveFocus()
+        }
+        function keepEditing() {
+            confirming = false
+            if (focusBefore)
+                focusBefore.forceActiveFocus()
+        }
+        function addSubtask() {
+            const title = subtaskField.text.trim()
+            if (title === "" || subtasks.count >= 50)
+                return
+            subtasks.append({ subtaskId: "", title: title, completed: false })
+            subtaskField.text = ""
+        }
+        // The row goes, and its keys with it, so the keyboard is handed on
+        // first: to the field a new subtask is typed in.
+        function removeSubtask(row) {
+            subtaskField.forceActiveFocus()
+            subtasks.remove(row)
+        }
+        function moveSubtask(from, to) {
+            if (to >= 0 && to < subtasks.count)
+                subtasks.move(from, to, 1)
         }
         onOpened: titleField.forceActiveFocus()
         onClosed: matrix.forceActiveFocus()
 
-        ColumnLayout {
-            implicitWidth: 460
-            spacing: 12
-            // A popup is not an Item and doesn't inherit the window's
-            // mirroring, so its content opts in.
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
+        ListModel { id: subtasks }
 
-            TextField {
-                id: titleField
-                objectName: "editorTitle"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Title")
-                maximumLength: 80
-                Material.roundedScale: theme.radius
-                onAccepted: editor.save()
+        // In a window too short for the whole form, the field the keyboard
+        // moves to is scrolled into view.
+        Connections {
+            target: win
+            function onActiveFocusItemChanged() {
+                const field = win.activeFocusItem
+                let ancestor = field
+                while (ancestor && ancestor !== form)
+                    ancestor = ancestor.parent
+                if (!editor.opened || !ancestor)
+                    return
+                const top = field.mapToItem(form, 0, 0).y
+                if (top < scroller.contentY)
+                    scroller.contentY = Math.max(0, top - 8)
+                else if (top + field.height > scroller.contentY + scroller.height)
+                    scroller.contentY = top + field.height - scroller.height + 8
             }
-            TextArea {
-                id: noteField
-                objectName: "editorNote"
-                Layout.fillWidth: true
-                Layout.preferredHeight: 110
-                placeholderText: qsTr("Note")
-                wrapMode: TextEdit.Wrap
-                Material.roundedScale: theme.radius
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 16
+        }
 
-                CheckBox { id: urgentBox; objectName: "editorUrgent"; text: qsTr("Urgent") }
-                CheckBox { id: importantBox; objectName: "editorImportant"; text: qsTr("Important") }
-                Item { Layout.fillWidth: true }
-                Label {
-                    readonly property int quadrant: urgentBox.checked ? (importantBox.checked ? 0 : 2)
-                                                                      : (importantBox.checked ? 1 : 3)
-                    text: win.quadrantNames[quadrant]
-                    color: win.quadrantInks[quadrant]
-                    font.bold: true
+        contentItem: Flickable {
+            id: scroller
+            implicitHeight: form.implicitHeight
+            contentHeight: form.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            Keys.onEscapePressed: editor.leave()
+
+            Shortcut {
+                sequences: ["Ctrl+Return", "Ctrl+Enter", "Ctrl+S"]
+                enabled: editor.opened
+                onActivated: editor.save()
+            }
+            ScrollBar.vertical: ScrollBar {
+                parent: scroller.parent
+                anchors.top: scroller.top
+                anchors.bottom: scroller.bottom
+                anchors.left: scroller.right
+                anchors.leftMargin: 6
+                policy: scroller.contentHeight > scroller.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            }
+
+            GridLayout {
+                id: form
+                width: scroller.width
+                columns: editor.wide ? 2 : 1
+                columnSpacing: 28
+                rowSpacing: 16
+                uniformCellWidths: true
+                // A popup is not an Item and doesn't inherit the window's
+                // mirroring, so its content opts in.
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignTop
+                    // Room for the title's label, which sits on its top edge.
+                    Layout.topMargin: 6
+                    spacing: 12
+
+                    TextField {
+                        id: titleField
+                        objectName: "editorTitle"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Title")
+                        maximumLength: 80
+                        Material.roundedScale: theme.radius
+                        onAccepted: editor.save()
+                    }
+                    TextArea {
+                        id: noteField
+                        objectName: "editorNote"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 132
+                        placeholderText: qsTr("Note")
+                        wrapMode: TextEdit.Wrap
+                        Material.roundedScale: theme.radius
+                        // Tab moves on, as in every other field, rather
+                        // than writing a tab into the note.
+                        KeyNavigation.priority: KeyNavigation.BeforeItem
+                        KeyNavigation.tab: urgentBox
+                        KeyNavigation.backtab: titleField
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 16
+
+                        CheckBox { id: urgentBox; objectName: "editorUrgent"; text: qsTr("Urgent") }
+                        CheckBox { id: importantBox; objectName: "editorImportant"; text: qsTr("Important") }
+                        Item { Layout.fillWidth: true }
+                        Label {
+                            readonly property int quadrant: urgentBox.checked ? (importantBox.checked ? 0 : 2)
+                                                                              : (importantBox.checked ? 1 : 3)
+                            text: win.quadrantNames[quadrant]
+                            color: win.quadrantInks[quadrant]
+                            font.bold: true
+                        }
+                    }
+                    TextField {
+                        id: tagsField
+                        objectName: "editorTags"
+                        Layout.fillWidth: true
+                        placeholderText: qsTr("Tags, separated by commas")
+                        Material.roundedScale: theme.radius
+                        onAccepted: editor.save()
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignTop
+                    Layout.topMargin: 6
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+
+                        // Typed, as everything here is: year-month-day reads
+                        // the same in every language. Up and Down step a day.
+                        TextField {
+                            id: dateField
+                            objectName: "editorDate"
+                            Layout.fillWidth: true
+                            placeholderText: qsTr("Due date")
+                            maximumLength: 10
+                            Material.roundedScale: theme.radius
+                            onAccepted: editor.save()
+                            Keys.onUpPressed: text = backend.shiftDate(text, 1)
+                            Keys.onDownPressed: text = backend.shiftDate(text, -1)
+                        }
+                        TextField {
+                            id: timeField
+                            objectName: "editorTime"
+                            Layout.preferredWidth: 120
+                            placeholderText: qsTr("Time")
+                            maximumLength: 5
+                            Material.roundedScale: theme.radius
+                            onAccepted: editor.save()
+                        }
+                    }
+                    // The date read back in full, or how to write one.
+                    Label {
+                        objectName: "editorDueHint"
+                        Layout.fillWidth: true
+                        readonly property string described: backend.describeDue(dateField.text, timeField.text,
+                                                                                translator.language)
+                        text: described !== "" ? described
+                                               : qsTr("Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.")
+                        color: described !== "" ? theme.foreground : win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Chip {
+                            objectName: "dueNone"
+                            text: qsTr("No date")
+                            on: dateField.text.trim() === ""
+                            onClicked: {
+                                dateField.text = ""
+                                timeField.text = ""
+                            }
+                        }
+                        Chip {
+                            objectName: "dueToday"
+                            text: qsTr("Today")
+                            on: dateField.text.trim() === backend.duePresets[0]
+                            onClicked: dateField.text = backend.duePresets[0]
+                        }
+                        Chip {
+                            objectName: "dueThisWeek"
+                            text: qsTr("This week")
+                            on: dateField.text.trim() === backend.duePresets[1]
+                            onClicked: dateField.text = backend.duePresets[1]
+                        }
+                        Chip {
+                            objectName: "dueNextWeek"
+                            text: qsTr("Next week")
+                            on: dateField.text.trim() === backend.duePresets[2]
+                            onClicked: dateField.text = backend.duePresets[2]
+                        }
+                    }
+
+                    Label {
+                        Layout.topMargin: 8
+                        text: qsTr("Repeats")
+                        font.bold: true
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Repeater {
+                            model: [
+                                { key: "none", label: qsTr("Never") },
+                                { key: "daily", label: qsTr("Daily") },
+                                { key: "weekly", label: qsTr("Weekly") },
+                                { key: "monthly", label: qsTr("Monthly") }
+                            ]
+                            delegate: Chip {
+                                required property var modelData
+                                objectName: "repeat-" + modelData.key
+                                text: modelData.label
+                                on: editor.recurrence === modelData.key
+                                onClicked: editor.recurrence = modelData.key
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.topMargin: 8
+                        text: qsTr("Subtasks")
+                        font.bold: true
+                    }
+                    // The buttons on each row are for the pointer; the
+                    // keyboard works a row from its checkbox.
+                    Repeater {
+                        objectName: "editorSubtasks"
+                        model: subtasks
+                        delegate: RowLayout {
+                            id: subtaskRow
+                            required property int index
+                            required property string title
+                            required property bool completed
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            CheckBox {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 36
+                                text: subtaskRow.title
+                                checked: subtaskRow.completed
+                                onToggled: subtasks.setProperty(subtaskRow.index, "completed", checked)
+                                Keys.onPressed: event => {
+                                    if (event.key === Qt.Key_Delete) {
+                                        editor.removeSubtask(subtaskRow.index)
+                                    } else if ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Up) {
+                                        editor.moveSubtask(subtaskRow.index, subtaskRow.index - 1)
+                                    } else if ((event.modifiers & Qt.AltModifier) && event.key === Qt.Key_Down) {
+                                        editor.moveSubtask(subtaskRow.index, subtaskRow.index + 1)
+                                    } else {
+                                        return
+                                    }
+                                    event.accepted = true
+                                }
+                            }
+                            ToolButton {
+                                Layout.preferredWidth: 32
+                                Layout.preferredHeight: 36
+                                text: "↑"
+                                focusPolicy: Qt.NoFocus
+                                enabled: subtaskRow.index > 0
+                                Accessible.name: qsTr("Move up")
+                                onClicked: editor.moveSubtask(subtaskRow.index, subtaskRow.index - 1)
+                            }
+                            ToolButton {
+                                Layout.preferredWidth: 32
+                                Layout.preferredHeight: 36
+                                text: "↓"
+                                focusPolicy: Qt.NoFocus
+                                enabled: subtaskRow.index < subtasks.count - 1
+                                Accessible.name: qsTr("Move down")
+                                onClicked: editor.moveSubtask(subtaskRow.index, subtaskRow.index + 1)
+                            }
+                            ToolButton {
+                                Layout.preferredWidth: 32
+                                Layout.preferredHeight: 36
+                                text: "×"
+                                focusPolicy: Qt.NoFocus
+                                Accessible.name: qsTr("Remove")
+                                onClicked: subtasks.remove(subtaskRow.index)
+                            }
+                        }
+                    }
+                    TextField {
+                        id: subtaskField
+                        objectName: "editorSubtask"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        visible: subtasks.count < 50
+                        placeholderText: qsTr("Add a subtask")
+                        maximumLength: 100
+                        Material.roundedScale: theme.radius
+                        onAccepted: editor.addSubtask()
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: subtasks.count >= 50 ? qsTr("A task can have 50 subtasks at most")
+                                                   : qsTr("Enter adds it. On a subtask, Alt+Up and Alt+Down move it and Delete removes it.")
+                        color: win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
                 }
             }
-            TextField {
-                id: tagsField
-                objectName: "editorTags"
-                Layout.fillWidth: true
-                placeholderText: qsTr("Tags, separated by commas")
-                Material.roundedScale: theme.radius
-                onAccepted: editor.save()
-            }
-            Label {
-                id: editorProblem
-                objectName: "editorProblem"
-                Layout.fillWidth: true
-                visible: text !== ""
-                color: theme.colors.red || theme.accent
-                wrapMode: Text.Wrap
-            }
-            RowLayout {
-                Layout.fillWidth: true
+        }
+
+        footer: Item {
+            implicitHeight: closing.implicitHeight + 20
+            Keys.onEscapePressed: editor.leave()
+
+            ColumnLayout {
+                id: closing
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 24
+                anchors.rightMargin: 24
                 spacing: 8
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
 
-                Item { Layout.fillWidth: true }
-                Button {
-                    text: qsTr("Cancel")
-                    flat: true
-                    Material.roundedScale: theme.radius
-                    onClicked: editor.close()
+                Label {
+                    id: editorProblem
+                    objectName: "editorProblem"
+                    Layout.fillWidth: true
+                    visible: text !== ""
+                    color: theme.colors.red || theme.accent
+                    wrapMode: Text.Wrap
                 }
-                Button {
-                    id: saveButton
-                    objectName: "editorSave"
-                    text: qsTr("Save")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    onClicked: editor.save()
-                    // A highlighted button colors its caption by Material's own
-                    // rule, not Material.foreground, so it can't read on every accent.
-                    contentItem: Label {
-                        text: saveButton.text
-                        font: saveButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: !editor.confirming
+                    spacing: 8
+
+                    Item { Layout.fillWidth: true }
+                    Button {
+                        text: qsTr("Cancel")
+                        flat: true
+                        Material.roundedScale: theme.radius
+                        onClicked: editor.dismiss()
+                    }
+                    Button {
+                        id: saveButton
+                        objectName: "editorSave"
+                        text: qsTr("Save")
+                        highlighted: true
+                        Material.roundedScale: theme.radius
+                        onClicked: editor.save()
+                        // A highlighted button colors its caption by Material's own
+                        // rule, not Material.foreground, so it can't read on every accent.
+                        contentItem: Label {
+                            text: saveButton.text
+                            font: saveButton.font
+                            color: theme.accentForeground
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                }
+                // Leaving with changes asks first. Keeping them is the answer
+                // the keyboard starts on, and the one Escape gives.
+                RowLayout {
+                    objectName: "editorConfirm"
+                    Layout.fillWidth: true
+                    visible: editor.confirming
+                    spacing: 8
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Discard your changes to this task?")
+                        wrapMode: Text.Wrap
+                    }
+                    Button {
+                        objectName: "editorDiscard"
+                        text: qsTr("Discard")
+                        flat: true
+                        Material.roundedScale: theme.radius
+                        onClicked: editor.close()
+                    }
+                    Button {
+                        id: keepButton
+                        objectName: "editorKeep"
+                        text: qsTr("Keep editing")
+                        highlighted: true
+                        Material.roundedScale: theme.radius
+                        onClicked: editor.keepEditing()
+                        contentItem: Label {
+                            text: keepButton.text
+                            font: keepButton.font
+                            color: theme.accentForeground
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
                 }
             }
@@ -541,6 +921,9 @@ ApplicationWindow {
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
+            // The key that opened the palette closes it again.
+            Shortcut { sequence: "Ctrl+K"; enabled: commandPalette.opened; onActivated: commandPalette.close() }
+
             TextField {
                 id: paletteField
                 objectName: "paletteField"
@@ -651,12 +1034,15 @@ ApplicationWindow {
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
+            Shortcut { sequence: "?"; enabled: help.opened; onActivated: help.close() }
+
             Repeater {
                 model: [
                     { keys: "N", action: qsTr("Capture a new task") },
                     { keys: "↑ ↓ ← →", action: qsTr("Move between tasks and quadrants") },
                     { keys: "Space", action: qsTr("Complete the task, or bring it back") },
                     { keys: "Enter", action: qsTr("Edit the task") },
+                    { keys: "Ctrl+S", action: qsTr("Save the task being edited") },
                     { keys: "1 2 3 4", action: qsTr("Move the task to a quadrant") },
                     { keys: "Delete", action: qsTr("Delete the task") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },

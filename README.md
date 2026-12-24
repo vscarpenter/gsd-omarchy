@@ -39,11 +39,19 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Ctrl+O` | Import a backup |
 | `Ctrl+E` | Export a backup |
 | `Esc` | Leave the capture bar |
-| `Ctrl+Enter` | Save in the editor |
+| `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
 
 A deleted task goes to the trash, where it is kept for 30 days.
+
+## The editor
+
+`Enter` on a task opens it: title, note, quadrant and tags on one side; due date, repeat and subtasks on the other. `Ctrl+S` saves, and `Esc` asks before it throws changes away.
+
+- **Due date.** Type it as `2026-12-31`, step it a day with `Up` and `Down`, or pick Today, This week (its Friday) or Next week (its Monday). Add a time as `14:30`, or leave it empty for all day. The task's row then says Overdue, Due today, Due tomorrow or Due in so many days.
+- **Repeats.** Daily, weekly or monthly. Completing a task that repeats adds the next one, due a day, a week or a month on, with its subtasks to do again. The finished one stays as history, and one `Ctrl+Z` takes back both.
+- **Subtasks.** Type one and press `Enter`. On a subtask, `Space` ticks it, `Alt+Up` and `Alt+Down` move it, and `Delete` removes it. The task's row shows how many are done.
 
 ## Backups
 
@@ -58,13 +66,13 @@ A row that cannot be read is left out and counted; it never costs the rest of th
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags), complete, move, delete, undo and redo, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the command palette, and import and export.
 
-Not here yet: due dates, recurrence, subtasks, views of the archive and the trash, smart views, and sync with the other GSD apps.
+Not here yet: reminders, dependencies, time tracking, views of the archive and the trash, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 
-The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus and three backup files, which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
+The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus, the due-time corpus (its 66 date and time cases; the reminder cases wait for reminders), and three backup files, which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
 
 ## Building
 

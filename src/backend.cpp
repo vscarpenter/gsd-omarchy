@@ -5,6 +5,7 @@
 #include <QEventLoopLocker>
 #include <QFile>
 #include <QFileInfo>
+#include <QLocale>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -14,6 +15,7 @@
 #include <memory>
 
 #include "captureparser.h"
+#include "duedate.h"
 
 namespace {
 
@@ -44,7 +46,29 @@ Backend::Backend(TaskStore *store, FilePicker *picker, QObject *parent)
     }
     m_showCompleted = m_store->setting(QStringLiteral("showCompleted"), QStringLiteral("1")) != QLatin1String("0");
     connect(m_store, &TaskStore::changed, this, &Backend::refresh);
+    m_today = m_store->today();
     refresh();
+
+    // One wake a day, just after midnight, rather than a clock that is polled.
+    m_midnight.setSingleShot(true);
+    connect(&m_midnight, &QTimer::timeout, this, &Backend::checkDay);
+    checkDay();
+}
+
+QStringList Backend::duePresets() const {
+    return {DuePreset::today(m_today).toString(Qt::ISODate), DuePreset::thisWeek(m_today).toString(Qt::ISODate),
+            DuePreset::nextWeek(m_today).toString(Qt::ISODate)};
+}
+
+void Backend::checkDay() {
+    const QDate today = m_store->today();
+    if (today != m_today) {
+        m_today = today;
+        emit todayChanged();
+        refresh();
+    }
+    const QDateTime midnight = DueTime::at(today.addDays(1), QTime(0, 0), m_store->timeZone());
+    m_midnight.start(std::max<qint64>(1000, m_store->currentTime().msecsTo(midnight) + 1000));
 }
 
 QList<QObject *> Backend::quadrants() const {
@@ -73,7 +97,7 @@ void Backend::refresh() {
 
     for (int i = 0; i < 4; ++i) {
         std::sort(sorted[i].begin(), sorted[i].end(), before);
-        m_lists[i].setTasks(sorted[i]);
+        m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone());
     }
     emit tasksChanged();
 
@@ -143,8 +167,16 @@ void Backend::toggleCompleted(const QString &id) {
     const auto current = m_store->task(id);
     if (!current)
         return;
-    if (const auto changed = m_store->setCompleted(id, !current->completed))
-        record(current, changed);
+    std::optional<Task> next;
+    const auto changed = m_store->setCompleted(id, !current->completed, &next);
+    if (!changed)
+        return;
+    Step step{{current, changed}};
+    if (next) {
+        step << Change{std::nullopt, next};
+        emit notice(tr("Done. \"%1\" repeats, so the next one was added.").arg(current->title));
+    }
+    record(step);
 }
 
 void Backend::moveToQuadrant(const QString &id, int quadrant) {
@@ -163,11 +195,11 @@ void Backend::remove(const QString &id) {
     emit notice(tr("Deleted \"%1\". Ctrl+Z brings it back.").arg(current->title));
 }
 
-void Backend::record(const std::optional<Task> &before, const std::optional<Task> &after) {
+void Backend::record(const Step &step) {
     // A new step drops whatever was undone: there is no redoing past it.
     m_history.resize(m_history.size() - m_undone);
     m_undone = 0;
-    m_history << Step{before, after};
+    m_history << step;
     // Plenty for a session, and it keeps a long one from growing without end.
     if (m_history.size() > 200)
         m_history.removeFirst();
@@ -193,7 +225,9 @@ void Backend::undo() {
         return;
     const Step step = m_history[m_history.size() - 1 - m_undone];
     ++m_undone;
-    apply(step.after, step.before);
+    // Backwards, so the selection ends on the task the step began with.
+    for (auto change = step.crbegin(); change != step.crend(); ++change)
+        apply(change->after, change->before);
     emit historyChanged();
 }
 
@@ -202,7 +236,8 @@ void Backend::redo() {
         return;
     --m_undone;
     const Step step = m_history[m_history.size() - 1 - m_undone];
-    apply(step.before, step.after);
+    for (const Change &change : step)
+        apply(change.before, change.after);
     emit historyChanged();
 }
 
@@ -279,27 +314,40 @@ QVariantMap Backend::task(const QString &id) const {
     const auto current = m_store->task(id);
     if (!current)
         return {};
+    const QTimeZone zone = m_store->timeZone();
+    QString dueDate, dueTime;
+    if (current->dueDate.isValid()) {
+        dueDate = DueTime::dateOf(current->dueDate, zone).toString(Qt::ISODate);
+        if (const auto time = DueTime::timeOf(current->dueDate, zone))
+            dueTime = time->toString(QStringLiteral("HH:mm"));
+    }
+    QVariantList subtasks;
+    for (const Subtask &subtask : current->subtasks)
+        subtasks << QVariantMap{{"id", subtask.id}, {"title", subtask.title}, {"completed", subtask.completed}};
     return {{"id", current->id},
             {"title", current->title},
             {"note", current->description},
             {"urgent", current->urgent},
             {"important", current->important},
-            {"tags", current->tags.join(QStringLiteral(", "))}};
+            {"tags", current->tags.join(QStringLiteral(", "))},
+            {"dueDate", dueDate},
+            {"dueTime", dueTime},
+            {"recurrence", current->recurrence},
+            {"subtasks", subtasks}};
 }
 
-QString Backend::save(const QString &id, const QString &title, const QString &note, bool urgent, bool important,
-                      const QString &tags) {
+QString Backend::save(const QString &id, const QVariantMap &draft) {
     const auto current = m_store->task(id);
     if (!current)
         return tr("This task is no longer here");
     Task edited = *current;
-    edited.title = title.trimmed();
-    edited.description = note.trimmed();
-    edited.urgent = urgent;
-    edited.important = important;
+    edited.title = draft.value("title").toString().trimmed();
+    edited.description = draft.value("note").toString().trimmed();
+    edited.urgent = draft.value("urgent").toBool();
+    edited.important = draft.value("important").toBool();
     // Tags are typed apart by commas or spaces, with or without the hash.
     static const QRegularExpression separators(QStringLiteral("[,\\s]+"));
-    QStringList typed = tags.split(separators, Qt::SkipEmptyParts);
+    QStringList typed = draft.value("tags").toString().split(separators, Qt::SkipEmptyParts);
     for (QString &tag : typed)
         if (tag.startsWith(QLatin1Char('#')))
             tag.remove(0, 1);
@@ -317,11 +365,89 @@ QString Backend::save(const QString &id, const QString &title, const QString &no
         if (tag.size() > 30)
             return tr("A tag can be 30 characters at most");
 
+    // The due date moves only as far as it was changed: a date typed over
+    // keeps the time of day, and one left alone keeps the very instant
+    // another app gave it, seconds and all.
+    const QTimeZone zone = m_store->timeZone();
+    const QString dateText = draft.value("dueDate").toString().trimmed();
+    const QString timeText = draft.value("dueTime").toString().trimmed();
+    if (dateText.isEmpty()) {
+        if (!timeText.isEmpty())
+            return tr("A time needs a date to go with it");
+        edited.dueDate = {};
+    } else {
+        const QDate date = QDate::fromString(dateText, Qt::ISODate);
+        if (!date.isValid())
+            return tr("Write the date as year-month-day, like 2026-12-31");
+        std::optional<QTime> time;
+        if (!timeText.isEmpty()) {
+            time = QTime::fromString(timeText, QStringLiteral("H:mm"));
+            if (!time->isValid())
+                return tr("Write the time on the 24-hour clock, like 14:30");
+        }
+        if (!edited.dueDate.isValid() || DueTime::dateOf(edited.dueDate, zone) != date)
+            edited.dueDate = DueTime::onDate(edited.dueDate, date, zone);
+        const auto had = DueTime::timeOf(edited.dueDate, zone);
+        const bool sameTime = had && time ? had->hour() == time->hour() && had->minute() == time->minute()
+                                          : had.has_value() == time.has_value();
+        if (!sameTime)
+            edited.dueDate = DueTime::atTime(edited.dueDate, time, zone);
+    }
+    // A due date that moved is one to be reminded of again.
+    if (edited.dueDate != current->dueDate) {
+        edited.notificationSent = false;
+        edited.lastNotificationAt = {};
+        edited.snoozedUntil = {};
+    }
+
+    static const QStringList repeats{QStringLiteral("none"), QStringLiteral("daily"), QStringLiteral("weekly"),
+                                     QStringLiteral("monthly")};
+    const QString recurrence = draft.value("recurrence").toString();
+    if (repeats.contains(recurrence))
+        edited.recurrence = recurrence;
+
+    QList<Subtask> subtasks;
+    for (const QVariant &row : draft.value("subtasks").toList()) {
+        const QVariantMap subtask = row.toMap();
+        const QString title = subtask.value("title").toString().trimmed();
+        if (title.isEmpty())
+            continue;
+        const QString subtaskId = subtask.value("id").toString();
+        subtasks << Subtask{subtaskId.isEmpty() ? newId() : subtaskId, title, subtask.value("completed").toBool()};
+    }
+    // A subtask typed and never added is added, rather than lost at Save.
+    const QString typedSubtask = draft.value("typedSubtask").toString().trimmed();
+    if (!typedSubtask.isEmpty() && subtasks.size() < 50)
+        subtasks << Subtask{newId(), typedSubtask, false};
+    if (subtasks.size() > 50)
+        return tr("A task can have 50 subtasks at most");
+    for (const Subtask &subtask : subtasks)
+        if (subtask.title.size() > 100)
+            return tr("A subtask can be 100 characters at most");
+    edited.subtasks = subtasks;
+
     const auto stored = m_store->update(edited);
     if (!stored)
         return tr("This task could not be saved");
     record(current, stored);
     return {};
+}
+
+QString Backend::describeDue(const QString &date, const QString &time, const QString &) const {
+    const QDate day = QDate::fromString(date.trimmed(), Qt::ISODate);
+    if (!day.isValid())
+        return {};
+    const QLocale locale;
+    const QString written = locale.toString(day, QLocale::LongFormat);
+    const QTime clock = QTime::fromString(time.trimmed(), QStringLiteral("H:mm"));
+    if (!clock.isValid())
+        return written;
+    return tr("%1 at %2").arg(written, locale.toString(clock, QLocale::ShortFormat));
+}
+
+QString Backend::shiftDate(const QString &date, int days) const {
+    const QDate day = QDate::fromString(date.trimmed(), Qt::ISODate);
+    return (day.isValid() ? day.addDays(days) : m_today).toString(Qt::ISODate);
 }
 
 void Backend::setBusy(bool busy) {

@@ -1,5 +1,7 @@
 #include "taskstore.h"
 
+#include "recurrence.h"
+
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -192,22 +194,39 @@ std::optional<Task> TaskStore::update(Task task) {
     return std::nullopt;
 }
 
-std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed) {
+std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed, std::optional<Task> *next) {
+    if (next)
+        next->reset();
     auto current = task(id);
     if (!m_open || !current)
         return std::nullopt;
     if (current->completed == completed)
         return current;
+    const QDateTime now = currentTime();
     current->completed = completed;
-    current->completedAt = completed ? currentTime() : QDateTime();
-    current->updatedAt = current->completedAt.isValid() ? current->completedAt : currentTime();
+    current->completedAt = completed ? now : QDateTime();
+    current->updatedAt = now;
+    const std::optional<Task> following = completed ? Recurrence::next(*current, now, m_zone) : std::nullopt;
+
     // A state change never refuses a task for a limit it already broke
-    // somewhere else: completing it must still work.
-    if (!write(*current))
+    // somewhere else: completing it must still work. The completed task and
+    // the one that follows land together, or neither does.
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.transaction()) {
+        fail(db.lastError().text());
         return std::nullopt;
+    }
+    if (!write(*current) || (following && !write(*following)) || !db.commit()) {
+        db.rollback();
+        return std::nullopt;
+    }
     for (Task &existing : m_tasks)
         if (existing.id == id)
             existing = *current;
+    if (following)
+        m_tasks << *following;
+    if (next)
+        *next = following;
     emit changed();
     return current;
 }
@@ -282,7 +301,7 @@ int TaskStore::purgeTrash() {
         return 0;
     // The start of the local day 30 days back, as iOS and Android count it.
     // A record deleted exactly then is kept.
-    const QDateTime cutoff = currentTime().toLocalTime().date().addDays(-30).startOfDay();
+    const QDateTime cutoff = today().addDays(-30).startOfDay(m_zone);
     const qint64 before = cutoff.toMSecsSinceEpoch();
     if (!run(QStringLiteral("DELETE FROM deleted_tasks WHERE deleted_at < ?"), {before}))
         return 0;
