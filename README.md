@@ -32,18 +32,29 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Enter` or `E` | Edit the task |
 | `1` `2` `3` `4` | Move the task to a quadrant |
 | `Delete` or `D` | Delete the task |
+| `A` | Archive the completed task |
+| `Shift+A` | Show the archive |
+| `T` | Show the trash |
+| `R` | In the archive or the trash, restore the task |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z` | Redo |
 | `C` | Show or hide completed tasks |
 | `Ctrl+K` or `/` | Search tasks and commands |
 | `Ctrl+O` | Import a backup |
 | `Ctrl+E` | Export a backup |
-| `Esc` | Leave the capture bar |
+| `Esc` or `M` | Back to the matrix from the archive or the trash; `Esc` also leaves the capture bar |
 | `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
 
-A deleted task goes to the trash, where it is kept for 30 days.
+## The archive and the trash
+
+Two places hold what is out of the matrix, and the foot of the window counts both.
+
+- **The archive** is for finished work. `A` puts the selected completed task there, and "Archive the completed tasks" in the command palette puts all of them there at once. `Ctrl+Z` takes either back.
+- **The trash** is where a deleted task goes. It stays 30 days, and its row counts them down; on the last one it says so.
+
+In either, `Up` and `Down` move along the list, `R` restores the task as it was, and `Delete` removes it for good after asking. "Empty the trash" does that for everything in it. What is deleted for good cannot be undone.
 
 ## The editor
 
@@ -66,9 +77,9 @@ A row that cannot be read is left out and counted; it never costs the rest of th
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, the command palette, and import and export.
 
-Not here yet: reminders, dependencies, time tracking, views of the archive and the trash, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: reminders, dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 

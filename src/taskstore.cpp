@@ -1,5 +1,7 @@
 #include "taskstore.h"
 
+#include <algorithm>
+
 #include "recurrence.h"
 
 #include <QDir>
@@ -307,7 +309,96 @@ int TaskStore::purgeTrash() {
         return 0;
     const qsizetype had = m_trash.size();
     m_trash.removeIf([&](const DeletedTask &trashed) { return trashed.deletedAt.toMSecsSinceEpoch() < before; });
+    if (had != m_trash.size())
+        emit changed();
     return static_cast<int>(had - m_trash.size());
+}
+
+QStringList TaskStore::archive(const QStringList &ids) {
+    if (!m_open)
+        return {};
+    const QDateTime archivedAt = currentTime();
+    QList<Task> going;
+    for (const QString &id : ids)
+        if (const auto current = task(id); current && current->completed)
+            going << *current;
+    if (going.isEmpty())
+        return {};
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.transaction()) {
+        fail(db.lastError().text());
+        return {};
+    }
+    bool ok = true;
+    for (const Task &task : going)
+        ok = ok && run(QStringLiteral("INSERT INTO archived_tasks (id, body, archived_at) VALUES (?, ?, ?)"),
+                       {task.id, QString::fromUtf8(encode(task)), archivedAt.toMSecsSinceEpoch()})
+             && run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {task.id});
+    if (!ok || !db.commit()) {
+        db.rollback();
+        return {};
+    }
+    QStringList gone;
+    for (const Task &task : going) {
+        m_tasks.removeIf([&](const Task &existing) { return existing.id == task.id; });
+        m_archive << ArchivedTask{task, archivedAt};
+        gone << task.id;
+    }
+    emit changed();
+    return gone;
+}
+
+bool TaskStore::unarchive(const QString &id) {
+    if (!m_open)
+        return false;
+    for (qsizetype i = 0; i < m_archive.size(); ++i) {
+        if (m_archive[i].task.id != id)
+            continue;
+        const Task task = m_archive[i].task;
+        QSqlDatabase db = QSqlDatabase::database(m_connection);
+        if (!db.transaction()) {
+            fail(db.lastError().text());
+            return false;
+        }
+        if (!write(task) || !run(QStringLiteral("DELETE FROM archived_tasks WHERE id = ?"), {id}) || !db.commit()) {
+            db.rollback();
+            return false;
+        }
+        m_archive.removeAt(i);
+        m_tasks << task;
+        emit changed();
+        return true;
+    }
+    return false;
+}
+
+bool TaskStore::deleteArchived(const QString &id) {
+    const bool there = std::any_of(m_archive.cbegin(), m_archive.cend(),
+                                   [&](const ArchivedTask &archived) { return archived.task.id == id; });
+    if (!m_open || !there || !run(QStringLiteral("DELETE FROM archived_tasks WHERE id = ?"), {id}))
+        return false;
+    m_archive.removeIf([&](const ArchivedTask &archived) { return archived.task.id == id; });
+    emit changed();
+    return true;
+}
+
+bool TaskStore::deleteTrashed(const QString &id) {
+    const bool there = std::any_of(m_trash.cbegin(), m_trash.cend(),
+                                   [&](const DeletedTask &trashed) { return trashed.task.id == id; });
+    if (!m_open || !there || !run(QStringLiteral("DELETE FROM deleted_tasks WHERE id = ?"), {id}))
+        return false;
+    m_trash.removeIf([&](const DeletedTask &trashed) { return trashed.task.id == id; });
+    emit changed();
+    return true;
+}
+
+int TaskStore::emptyTrash() {
+    if (!m_open || m_trash.isEmpty() || !run(QStringLiteral("DELETE FROM deleted_tasks")))
+        return 0;
+    const int emptied = static_cast<int>(m_trash.size());
+    m_trash.clear();
+    emit changed();
+    return emptied;
 }
 
 Backup TaskStore::backup() const {

@@ -22,6 +22,7 @@
 #include "duedate.h"
 #include "filepicker.h"
 #include "recurrence.h"
+#include "shelfmodel.h"
 #include "task.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
@@ -781,6 +782,202 @@ private slots:
         bare.chooseImport();
         bare.chooseExport();
         QCOMPARE(bareProblems.size(), 2);
+    }
+
+    void theArchiveAndTheTrashHoldWhatIsPutAway() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        QDateTime clock = QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs);
+        QString done, open, gone;
+        {
+            TaskStore store(path, [&] { return clock = clock.addSecs(1); });
+            done = store.add(taskOf("", "Finished"))->id;
+            open = store.add(taskOf("", "Still to do"))->id;
+            gone = store.add(taskOf("", "Deleted"))->id;
+            store.setCompleted(done, true);
+            const Task finished = *store.task(done);
+
+            // Only what is finished can be put away; the rest is passed over.
+            QCOMPARE(store.archive({open, done, "nope"}), QStringList{done});
+            QCOMPARE(store.tasks().size(), 2);
+            QCOMPARE(store.archived().size(), 1);
+            QCOMPARE(store.archived().first().archivedAt, clock);
+            QVERIFY(!store.task(done).has_value());
+            QVERIFY(store.archive({open}).isEmpty());
+            // An id is in one place only: the archived one cannot be added again.
+            QVERIFY(!store.add(taskOf(done, "Again")).has_value());
+
+            // Back as it was, to the timestamp.
+            QVERIFY(store.unarchive(done));
+            QCOMPARE(store.task(done)->updatedAt, finished.updatedAt);
+            QCOMPARE(store.task(done)->completedAt, finished.completedAt);
+            QVERIFY(store.archived().isEmpty());
+            QVERIFY(!store.unarchive(done));
+            QCOMPARE(store.archive({done}), QStringList{done});
+
+            QVERIFY(store.remove(gone));
+            QCOMPARE(store.trashed().size(), 1);
+        }
+        {
+            // Both are still there after a restart, and an export carries them.
+            TaskStore store(path, [&] { return clock; });
+            QCOMPARE(store.tasks().size(), 1);
+            QCOMPARE(store.archived().size(), 1);
+            QCOMPARE(store.trashed().size(), 1);
+            const Backup backup = store.backup();
+            QVERIFY(backup.archivedTasks.has_value());
+            QCOMPARE(backup.archivedTasks->first().task.id, done);
+
+            // Deleted for good, there is nothing to bring back.
+            QVERIFY(!store.deleteArchived(gone));
+            QVERIFY(store.deleteArchived(done));
+            QVERIFY(!store.unarchive(done));
+            QVERIFY(!store.deleteTrashed(done));
+            QVERIFY(store.deleteTrashed(gone));
+            QVERIFY(!store.restore(gone));
+            QCOMPARE(store.emptyTrash(), 0);
+            QVERIFY(store.remove(open));
+            QCOMPARE(store.emptyTrash(), 1);
+            QVERIFY(store.trashed().isEmpty() && store.tasks().isEmpty());
+        }
+        TaskStore store(path, [&] { return clock; });
+        QVERIFY(store.tasks().isEmpty() && store.archived().isEmpty() && store.trashed().isEmpty());
+    }
+
+    void archivingCanBeTakenBack() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        store.setTimeZone(QTimeZone::UTC);
+        Backend backend(&store);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        auto *archive = qobject_cast<ShelfModel *>(backend.archived());
+        auto *trash = qobject_cast<ShelfModel *>(backend.trashed());
+        QVERIFY(archive && trash);
+
+        QStringList ids;
+        for (const QString &title : {QString("One !!"), QString("Two *"), QString("Three")}) {
+            QCOMPARE(backend.capture(title), QString());
+            ids << backend.selectedId();
+        }
+        // A task still to do stays where it is, and the window says why.
+        backend.archive(ids[0]);
+        QCOMPARE(archive->count(), 0);
+        QCOMPARE(notices.size(), 1);
+
+        backend.toggleCompleted(ids[0]);
+        backend.archive(ids[0]);
+        QCOMPARE(archive->count(), 1);
+        QCOMPARE(backend.taskCount(), 2);
+        QCOMPARE(archive->idAt(0), ids[0]);
+        QCOMPARE(archive->titleAt(0), QString("One"));
+        QCOMPARE(archive->data(archive->index(0), ShelfModel::QuadrantRole).toInt(), 0);
+        QCOMPARE(archive->data(archive->index(0), ShelfModel::DayRole).toString(), QString("2026-12-24"));
+        QVERIFY(notices.last().contains("One"));
+        backend.undo();
+        QCOMPARE(archive->count(), 0);
+        QVERIFY(store.task(ids[0])->completed);
+        backend.redo();
+        QCOMPARE(archive->count(), 1);
+
+        // Every completed task at once is one step, and says how many went.
+        backend.archiveCompleted();
+        QVERIFY(notices.last().contains("no completed tasks"));
+        backend.toggleCompleted(ids[1]);
+        backend.toggleCompleted(ids[2]);
+        backend.archiveCompleted();
+        QCOMPARE(archive->count(), 3);
+        QCOMPARE(backend.taskCount(), 0);
+        QVERIFY(notices.last().startsWith("2 completed tasks archived."));
+        backend.undo();
+        QCOMPARE(archive->count(), 1);
+        QCOMPARE(backend.taskCount(), 2);
+        backend.redo();
+        QCOMPARE(archive->count(), 3);
+
+        // Restored from the archive it is a task again, and that undoes too.
+        backend.restoreArchived(ids[1]);
+        QCOMPARE(backend.taskCount(), 1);
+        QVERIFY(store.task(ids[1])->completed);
+        backend.undo();
+        QCOMPARE(archive->count(), 3);
+        backend.redo();
+        QCOMPARE(backend.taskCount(), 1);
+
+        // The trash counts each task's days: thirty after the day it was
+        // deleted, and the last of them says so.
+        backend.remove(ids[1]);
+        QCOMPARE(trash->count(), 1);
+        auto daysLeft = [&] { return trash->data(trash->index(0), ShelfModel::DaysLeftRole).toInt(); };
+        QCOMPARE(daysLeft(), 30);
+        clock = clock.addDays(29);
+        backend.checkDay();
+        QCOMPARE(daysLeft(), 1);
+        clock = clock.addDays(1);
+        backend.checkDay();
+        QCOMPARE(trash->count(), 1);
+        QCOMPARE(daysLeft(), 0);
+        // The day after, it is gone without being asked.
+        clock = clock.addDays(1);
+        backend.checkDay();
+        QCOMPARE(trash->count(), 0);
+    }
+
+    void whatIsDeletedForGoodIsNotUndone() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        Backend backend(&store);
+        auto *trash = qobject_cast<ShelfModel *>(backend.trashed());
+        QStringList ids;
+        for (const QString &title : {QString("Keep"), QString("Lose"), QString("Shred"), QString("Burn")}) {
+            QCOMPARE(backend.capture(title), QString());
+            ids << backend.selectedId();
+        }
+        backend.remove(ids[1]);
+        backend.remove(ids[2]);
+        QCOMPARE(trash->count(), 2);
+        // The newest deletion is on top.
+        QCOMPARE(trash->idAt(0), ids[2]);
+
+        // Brought back from the trash, with a step that puts it back there.
+        backend.restoreTrashed(ids[1]);
+        QCOMPARE(backend.taskCount(), 3);
+        backend.undo();
+        QCOMPARE(trash->count(), 2);
+
+        // Deleted for good: the steps that made, deleted and restored it go
+        // with it, and the ones about other tasks stay in order.
+        backend.deleteTrashed(ids[1]);
+        QCOMPARE(trash->count(), 1);
+        QVERIFY(!backend.canRedo());
+        backend.undo(); // takes back deleting "Shred"
+        QVERIFY(store.task(ids[2]).has_value());
+        backend.undo(); // takes back capturing "Burn"
+        QVERIFY(!store.task(ids[3]).has_value());
+        backend.redo();
+        QVERIFY(store.task(ids[3]).has_value());
+
+        // Emptying the trash forgets whatever was in it.
+        backend.remove(ids[2]);
+        backend.remove(ids[3]);
+        backend.emptyTrash();
+        QCOMPARE(trash->count(), 0);
+        while (backend.canUndo())
+            backend.undo();
+        // Only "Keep" was ever undoable to nothing: its capture is taken back.
+        QCOMPARE(backend.taskCount(), 0);
+        QCOMPARE(trash->count(), 1);
+        QCOMPARE(trash->idAt(0), ids[0]);
+
+        // The archive's delete is as final.
+        backend.redo();
+        backend.toggleCompleted(ids[0]);
+        backend.archive(ids[0]);
+        backend.deleteArchived(ids[0]);
+        QVERIFY(!backend.canUndo());
+        QCOMPARE(qobject_cast<ShelfModel *>(backend.archived())->count(), 0);
+        QCOMPARE(backend.taskCount(), 0);
     }
 
     void aStoreThatWillNotOpenIsSaid() {
@@ -1888,7 +2085,7 @@ private slots:
         QVERIFY(palette && paletteList);
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
-        QCOMPARE(paletteList->property("count").toInt(), 6);
+        QCOMPARE(paletteList->property("count").toInt(), 11);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -1939,6 +2136,91 @@ private slots:
         QTRY_VERIFY(!importDialog->property("visible").toBool());
         QCOMPARE(backend.taskCount(), 4);
         QVERIFY(notice->property("text").toString().startsWith("2 tasks imported."));
+
+        // Space completes the task and A puts it away; the footer counts it.
+        auto *archive = qobject_cast<ShelfModel *>(backend.archived());
+        auto *trash = qobject_cast<ShelfModel *>(backend.trashed());
+        QTest::keyClick(window, Qt::Key_C);
+        QVERIFY(backend.showCompleted());
+        backend.select(id);
+        // The import above brought its own archive and trash along, so
+        // both are emptied first and counted from nothing.
+        for (const ArchivedTask &archived : QList<ArchivedTask>(store.archived()))
+            store.deleteArchived(archived.task.id);
+        store.emptyTrash();
+        QCOMPARE(archive->count() + trash->count(), 0);
+        // The task may have been completed earlier on: it starts out to do.
+        if (store.task(id)->completed)
+            backend.toggleCompleted(id);
+        QTest::keyClick(window, Qt::Key_A);
+        QCOMPARE(archive->count(), 0); // still to do: it stays
+        QTest::keyClick(window, Qt::Key_Space);
+        QTest::keyClick(window, Qt::Key_A);
+        QCOMPARE(archive->count(), 1);
+        // It may repeat, and then completing it added the next one, so the
+        // task itself is looked for rather than counted.
+        QVERIFY(!store.task(id).has_value());
+        QVERIFY(item(window->contentItem(), "view1"));
+        QCOMPARE(item(window->contentItem(), "view1")->property("text").toString(), QString("Archive 1"));
+
+        // Shift+A shows the archive. There the matrix's keys are not heard,
+        // R brings the task back, and Escape returns to the matrix.
+        QTest::keyClick(window, Qt::Key_A, Qt::ShiftModifier);
+        QCOMPARE(window->property("mode").toInt(), 1);
+        auto *archivePane = item(window->contentItem(), "archive");
+        QVERIFY(archivePane);
+        QVERIFY(item(archivePane, "list"));
+        QCOMPARE(item(archivePane, "list")->property("count").toInt(), 1);
+        // The rows are made once the list is laid out.
+        QTRY_VERIFY(item(archivePane, "when"));
+        QVERIFY(item(archivePane, "when")->property("text").toString().startsWith("Archived "));
+        QTest::keyClick(window, Qt::Key_Space);
+        QTest::keyClick(window, Qt::Key_1);
+        QCOMPARE(archive->count(), 1);
+        QTest::keyClick(window, Qt::Key_R);
+        QCOMPARE(archive->count(), 0);
+        QVERIFY(store.task(id).has_value() && store.task(id)->completed);
+        QVERIFY(item(archivePane, "empty"));
+        QVERIFY(item(archivePane, "empty")->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(window->property("mode").toInt(), 0);
+
+        // Delete sends it to the trash, and T shows that. Deleting it there
+        // is for good, so it asks, and Escape answers no.
+        backend.select(id);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QCOMPARE(trash->count(), 1);
+        QTest::keyClick(window, Qt::Key_T);
+        QCOMPARE(window->property("mode").toInt(), 2);
+        auto *trashPane = item(window->contentItem(), "trash");
+        QVERIFY(trashPane);
+        QTRY_VERIFY(item(trashPane, "when"));
+        QCOMPARE(item(trashPane, "when")->property("text").toString(), QString("30 days left"));
+        auto *confirmDialog = window->findChild<QObject *>("confirm");
+        QVERIFY(confirmDialog);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        QVERIFY(confirmDialog->findChild<QObject *>("confirmQuestion")->property("text").toString().contains("Ship the deck"));
+        QTRY_VERIFY(confirmDialog->findChild<QObject *>("confirmCancel")->property("activeFocus").toBool());
+        snap(window, "trash-confirm");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QCOMPARE(trash->count(), 1);
+        QCOMPARE(window->property("mode").toInt(), 2);
+        // Asked again and told yes, it is gone, and undo cannot bring it back.
+        QTest::keyClick(window, Qt::Key_D);
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(confirmDialog->findChild<QObject *>("confirmGo"), "clicked"));
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QCOMPARE(trash->count(), 0);
+        QVERIFY(!store.task(id).has_value());
+        QVERIFY(item(trashPane, "empty")->property("visible").toBool());
+        // N goes back to the matrix to capture.
+        QTest::keyClick(window, Qt::Key_N);
+        QCOMPARE(window->property("mode").toInt(), 0);
+        QTRY_VERIFY(capture->property("activeFocus").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!capture->property("activeFocus").toBool());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

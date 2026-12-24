@@ -2,6 +2,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -12,6 +13,7 @@
 
 #include "backup.h"
 #include "filepicker.h"
+#include "shelfmodel.h"
 #include "task.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
@@ -22,6 +24,10 @@ class Backend : public QObject {
     Q_OBJECT
     // The four lists in display order: Do First, Schedule, Delegate, Eliminate.
     Q_PROPERTY(QList<QObject *> quadrants READ quadrants CONSTANT)
+    // What is put away: completed tasks that were archived, and deleted
+    // tasks in their 30 days. Each has a count to show beside its name.
+    Q_PROPERTY(QObject *archived READ archived CONSTANT)
+    Q_PROPERTY(QObject *trashed READ trashed CONSTANT)
     Q_PROPERTY(QString selectedId READ selectedId WRITE select NOTIFY selectedIdChanged)
     Q_PROPERTY(bool showCompleted READ showCompleted WRITE setShowCompleted NOTIFY showCompletedChanged)
     Q_PROPERTY(int taskCount READ taskCount NOTIFY tasksChanged)
@@ -45,6 +51,8 @@ public:
     explicit Backend(TaskStore *store, FilePicker *picker = nullptr, QObject *parent = nullptr);
 
     QList<QObject *> quadrants() const;
+    QObject *archived() { return &m_archived; }
+    QObject *trashed() { return &m_trashed; }
     QString selectedId() const { return m_selectedId; }
     void select(const QString &id);
     bool showCompleted() const { return m_showCompleted; }
@@ -82,6 +90,17 @@ public:
     Q_INVOKABLE void toggleCompleted(const QString &id);
     Q_INVOKABLE void moveToQuadrant(const QString &id, int quadrant);
     Q_INVOKABLE void remove(const QString &id);
+    // Puts a completed task away in the archive, or every completed task.
+    // Both can be undone, and both say what they did.
+    Q_INVOKABLE void archive(const QString &id);
+    Q_INVOKABLE void archiveCompleted();
+    // Back among the tasks, from the archive or from the trash.
+    Q_INVOKABLE void restoreArchived(const QString &id);
+    Q_INVOKABLE void restoreTrashed(const QString &id);
+    // Gone for good, with no undo: the window asks before it calls these.
+    Q_INVOKABLE void deleteArchived(const QString &id);
+    Q_INVOKABLE void deleteTrashed(const QString &id);
+    Q_INVOKABLE void emptyTrash();
     Q_INVOKABLE void undo();
     Q_INVOKABLE void redo();
 
@@ -125,18 +144,25 @@ signals:
     void todayChanged();
 
 private:
+    // Where a task is when it is not among the tasks.
+    enum class Shelf { Trash, Archive };
     // One change to one task: how it was and how it is. With no before the
-    // change made the task, and with no after it deleted it.
+    // change brought the task in, new or from a shelf, and with no after it
+    // sent it to one.
     struct Change {
         std::optional<Task> before;
         std::optional<Task> after;
+        Shelf shelf = Shelf::Trash;
     };
     // What one keypress did, taken back and redone as one: completing a task
     // that repeats both completes it and adds the next.
     using Step = QList<Change>;
     void record(const Step &step);
     void record(const std::optional<Task> &before, const std::optional<Task> &after) { record(Step{{before, after}}); }
-    void apply(const std::optional<Task> &from, const std::optional<Task> &to);
+    void apply(const std::optional<Task> &from, const std::optional<Task> &to, Shelf shelf);
+    // Drops the steps that touch tasks which are gone for good: there is
+    // nothing left for them to take back.
+    void forget(const QSet<QString> &ids);
     void refresh();
     void setBusy(bool busy);
     void backupRead(const QString &path, bool readable, const BackupImport &file);
@@ -149,6 +175,8 @@ private:
     std::optional<BackupImport> m_pending;
     QString m_pendingName;
     TaskListModel m_lists[4];
+    ShelfModel m_archived;
+    ShelfModel m_trashed;
     QString m_selectedId;
     bool m_showCompleted = true;
     QList<Step> m_history;

@@ -65,6 +65,8 @@ void Backend::checkDay() {
     if (today != m_today) {
         m_today = today;
         emit todayChanged();
+        // A new day is also the last one for some of the trash.
+        m_store->purgeTrash();
         refresh();
     }
     const QDateTime midnight = DueTime::at(today.addDays(1), QTime(0, 0), m_store->timeZone());
@@ -99,6 +101,13 @@ void Backend::refresh() {
         std::sort(sorted[i].begin(), sorted[i].end(), before);
         m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone());
     }
+    QList<ShelfEntry> archive, trash;
+    for (const ArchivedTask &archived : m_store->archived())
+        archive << ShelfEntry{archived.task, archived.archivedAt};
+    for (const DeletedTask &trashed : m_store->trashed())
+        trash << ShelfEntry{trashed.task, trashed.deletedAt};
+    m_archived.setEntries(archive, m_today, m_store->timeZone());
+    m_trashed.setEntries(trash, m_today, m_store->timeZone());
     emit tasksChanged();
 
     if (!m_selectedId.isEmpty() && quadrantOf(m_selectedId) < 0) {
@@ -206,18 +215,114 @@ void Backend::record(const Step &step) {
     emit historyChanged();
 }
 
-void Backend::apply(const std::optional<Task> &from, const std::optional<Task> &to) {
+void Backend::apply(const std::optional<Task> &from, const std::optional<Task> &to, Shelf shelf) {
     if (!to) {
-        m_store->remove(from->id);
+        if (shelf == Shelf::Archive)
+            m_store->archive({from->id});
+        else
+            m_store->remove(from->id);
     } else if (!from) {
-        // The task this step made or deleted is in the trash meanwhile.
-        if (m_store->restore(to->id))
+        // The task this step made or sent away is on its shelf meanwhile.
+        if (shelf == Shelf::Archive ? m_store->unarchive(to->id) : m_store->restore(to->id))
             select(to->id);
     } else {
         Task task = *to;
         if (m_store->update(task))
             select(task.id);
     }
+}
+
+void Backend::forget(const QSet<QString> &ids) {
+    auto touches = [&](const Step &step) {
+        return std::any_of(step.cbegin(), step.cend(), [&](const Change &change) {
+            return ids.contains(change.before ? change.before->id : change.after->id);
+        });
+    };
+    // The undone steps are the last m_undone of the list, so those are
+    // counted as they go.
+    const qsizetype firstUndone = m_history.size() - m_undone;
+    QList<Step> kept;
+    qsizetype undone = 0;
+    for (qsizetype i = 0; i < m_history.size(); ++i) {
+        if (touches(m_history[i]))
+            continue;
+        kept << m_history[i];
+        undone += i >= firstUndone ? 1 : 0;
+    }
+    if (kept.size() == m_history.size())
+        return;
+    m_history = kept;
+    m_undone = undone;
+    emit historyChanged();
+}
+
+void Backend::archive(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current)
+        return;
+    if (!current->completed) {
+        emit notice(tr("Only a completed task can be archived. Space completes this one."));
+        return;
+    }
+    if (m_store->archive({id}).isEmpty())
+        return;
+    record(Step{{current, std::nullopt, Shelf::Archive}});
+    emit notice(tr("Archived \"%1\". Ctrl+Z brings it back.").arg(current->title));
+}
+
+void Backend::archiveCompleted() {
+    QStringList ids;
+    for (const Task &task : m_store->tasks())
+        if (task.completed)
+            ids << task.id;
+    Step step;
+    for (const QString &id : ids)
+        step << Change{m_store->task(id), std::nullopt, Shelf::Archive};
+    if (ids.isEmpty()) {
+        emit notice(tr("There are no completed tasks to archive."));
+        return;
+    }
+    const QStringList gone = m_store->archive(ids);
+    if (gone.isEmpty()) {
+        emit problem(tr("The tasks could not be archived, so nothing was changed"));
+        return;
+    }
+    record(step);
+    emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", static_cast<int>(gone.size())));
+}
+
+void Backend::restoreArchived(const QString &id) {
+    if (!m_store->unarchive(id))
+        return;
+    const auto task = m_store->task(id);
+    record(Step{{std::nullopt, task, Shelf::Archive}});
+    emit notice(tr("Restored \"%1\".").arg(task->title));
+}
+
+void Backend::restoreTrashed(const QString &id) {
+    if (!m_store->restore(id))
+        return;
+    const auto task = m_store->task(id);
+    record(Step{{std::nullopt, task, Shelf::Trash}});
+    emit notice(tr("Restored \"%1\".").arg(task->title));
+}
+
+void Backend::deleteArchived(const QString &id) {
+    if (m_store->deleteArchived(id))
+        forget({id});
+}
+
+void Backend::deleteTrashed(const QString &id) {
+    if (m_store->deleteTrashed(id))
+        forget({id});
+}
+
+void Backend::emptyTrash() {
+    QSet<QString> ids;
+    for (const DeletedTask &trashed : m_store->trashed())
+        ids << trashed.task.id;
+    if (m_store->emptyTrash() > 0)
+        forget(ids);
 }
 
 void Backend::undo() {
@@ -227,7 +332,7 @@ void Backend::undo() {
     ++m_undone;
     // Backwards, so the selection ends on the task the step began with.
     for (auto change = step.crbegin(); change != step.crend(); ++change)
-        apply(change->after, change->before);
+        apply(change->after, change->before, change->shelf);
     emit historyChanged();
 }
 
@@ -237,7 +342,7 @@ void Backend::redo() {
     --m_undone;
     const Step step = m_history[m_history.size() - 1 - m_undone];
     for (const Change &change : step)
-        apply(change.before, change.after);
+        apply(change.before, change.after, change.shelf);
     emit historyChanged();
 }
 

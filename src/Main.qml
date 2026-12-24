@@ -33,10 +33,31 @@ ApplicationWindow {
 
     // Single-key shortcuts are off while a text field has the keyboard, or
     // typing a title would complete and delete tasks.
-    readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened || importDialog.opened
+    readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
+                                   || importDialog.opened || confirmDialog.opened
     // Nothing else opens over a dialog that is waiting for an answer.
-    readonly property bool asking: editor.opened || importDialog.opened
+    readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
 
+    // What the window shows: the matrix (0), the archive (1) or the trash (2).
+    property int mode: 0
+    readonly property bool inMatrix: mode === 0 && !typing
+    readonly property bool inShelf: mode !== 0 && !typing
+    readonly property var shelf: mode === 1 ? archivePane : trashPane
+    function show(view) {
+        mode = view
+        matrix.forceActiveFocus()
+    }
+    function emptyTrash() {
+        if (backend.trashed.count > 0)
+            confirmDialog.ask(qsTr("Empty the trash?"),
+                              qsTr("%Ln tasks will be gone for good. This can't be undone.", "", backend.trashed.count),
+                              qsTr("Empty the trash"), () => backend.emptyTrash())
+    }
+
+    // Takes the language so the digits follow a switch of it.
+    function digits(count, language) {
+        return count.toLocaleString(Qt.locale(), 'f', 0)
+    }
     function startImport() {
         captureProblem.text = ""
         backend.chooseImport()
@@ -51,20 +72,39 @@ ApplicationWindow {
     // each of those carries the keys that work inside it.
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
-    Shortcut { sequence: "N"; enabled: !win.typing; onActivated: captureField.forceActiveFocus() }
-    Shortcut { sequence: "Space"; enabled: !win.typing && win.hasSelection; onActivated: backend.toggleCompleted(backend.selectedId) }
-    Shortcut { sequences: ["Return", "Enter", "E"]; enabled: !win.typing && win.hasSelection; onActivated: editor.openFor(backend.selectedId) }
-    Shortcut { sequences: ["Delete", "D"]; enabled: !win.typing && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
+    Shortcut {
+        sequence: "N"
+        enabled: !win.typing
+        onActivated: {
+            win.mode = 0
+            captureField.forceActiveFocus()
+        }
+    }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.showCompleted = !backend.showCompleted }
-    Shortcut { sequences: ["Up", "K"]; enabled: !win.typing; onActivated: backend.moveSelection(0, -1) }
-    Shortcut { sequences: ["Down", "J"]; enabled: !win.typing; onActivated: backend.moveSelection(0, 1) }
+    // The matrix's keys. Several of them mean something else in the archive
+    // and the trash, so each belongs to one view only.
+    Shortcut { sequence: "Space"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.toggleCompleted(backend.selectedId) }
+    Shortcut { sequences: ["Return", "Enter", "E"]; enabled: win.inMatrix && win.hasSelection; onActivated: editor.openFor(backend.selectedId) }
+    Shortcut { sequences: ["Delete", "D"]; enabled: win.inMatrix && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
+    Shortcut { sequence: "A"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.archive(backend.selectedId) }
+    Shortcut { sequences: ["Up", "K"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, -1) }
+    Shortcut { sequences: ["Down", "J"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, 1) }
     // Left and right follow the screen, so they swap when the window mirrors.
-    Shortcut { sequences: ["Left", "H"]; enabled: !win.typing; onActivated: backend.moveSelection(win.rightToLeft ? 1 : -1, 0) }
-    Shortcut { sequences: ["Right", "L"]; enabled: !win.typing; onActivated: backend.moveSelection(win.rightToLeft ? -1 : 1, 0) }
-    Shortcut { sequence: "1"; enabled: !win.typing && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 0) }
-    Shortcut { sequence: "2"; enabled: !win.typing && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 1) }
-    Shortcut { sequence: "3"; enabled: !win.typing && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 2) }
-    Shortcut { sequence: "4"; enabled: !win.typing && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 3) }
+    Shortcut { sequences: ["Left", "H"]; enabled: win.inMatrix; onActivated: backend.moveSelection(win.rightToLeft ? 1 : -1, 0) }
+    Shortcut { sequences: ["Right", "L"]; enabled: win.inMatrix; onActivated: backend.moveSelection(win.rightToLeft ? -1 : 1, 0) }
+    Shortcut { sequence: "1"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 0) }
+    Shortcut { sequence: "2"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 1) }
+    Shortcut { sequence: "3"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 2) }
+    Shortcut { sequence: "4"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 3) }
+    // Into the archive and the trash, and back out.
+    Shortcut { sequence: "Shift+A"; enabled: !win.typing; onActivated: win.show(1) }
+    Shortcut { sequence: "T"; enabled: !win.typing; onActivated: win.show(2) }
+    Shortcut { sequences: ["Escape", "M"]; enabled: win.inShelf; onActivated: win.show(0) }
+    // Their keys: along the list, bring a task back, or delete it for good.
+    Shortcut { sequences: ["Up", "K"]; enabled: win.inShelf; onActivated: win.shelf.step(-1) }
+    Shortcut { sequences: ["Down", "J"]; enabled: win.inShelf; onActivated: win.shelf.step(1) }
+    Shortcut { sequence: "R"; enabled: win.inShelf; onActivated: win.shelf.restoreCurrent() }
+    Shortcut { sequences: ["Delete", "D"]; enabled: win.inShelf; onActivated: win.shelf.removeCurrent() }
     // In a text field these two belong to the text.
     Shortcut { sequences: [StandardKey.Undo]; enabled: !win.typing && backend.canUndo; onActivated: backend.undo() }
     Shortcut { sequences: [StandardKey.Redo]; enabled: !win.typing && backend.canRedo; onActivated: backend.redo() }
@@ -123,8 +163,11 @@ ApplicationWindow {
                         captureProblem.text = backend.capture(text)
                         // The text stays put when it was refused, and the
                         // field keeps the keyboard for the next task.
-                        if (captureProblem.text === "")
+                        if (captureProblem.text === "") {
                             clear()
+                            // The new task is in the matrix, so that is shown.
+                            win.mode = 0
+                        }
                     }
                     Keys.onEscapePressed: matrix.forceActiveFocus()
                 }
@@ -159,9 +202,12 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
             }
 
-            GridLayout {
+            StackLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                currentIndex: win.mode
+
+            GridLayout {
                 columns: 2
                 rowSpacing: 12
                 columnSpacing: 12
@@ -182,6 +228,39 @@ ApplicationWindow {
                         onEdit: taskId => editor.openFor(taskId)
                     }
                 }
+            }
+
+            ShelfPane {
+                id: archivePane
+                objectName: "archive"
+                entries: backend.archived
+                inks: win.quadrantInks
+                title: qsTr("Archive")
+                hint: qsTr("Completed tasks, put away")
+                emptyTitle: qsTr("Nothing archived yet")
+                emptyBody: qsTr("Completed tasks you archive live here. A archives the one that is selected in the matrix.")
+                onRestore: taskId => backend.restoreArchived(taskId)
+                onRemoveForGood: (taskId, taskTitle) => confirmDialog.ask(
+                    qsTr("Delete \"%1\" permanently?").arg(taskTitle), qsTr("This can't be undone."),
+                    qsTr("Delete permanently"), () => backend.deleteArchived(taskId))
+            }
+            ShelfPane {
+                id: trashPane
+                objectName: "trash"
+                entries: backend.trashed
+                inks: win.quadrantInks
+                countsDown: true
+                title: qsTr("Trash")
+                hint: qsTr("Deleted tasks, kept for 30 days")
+                emptyTitle: qsTr("Trash is empty")
+                emptyBody: qsTr("Deleted tasks stay here for 30 days, then they're gone.")
+                actionLabel: qsTr("Empty the trash")
+                onAction: win.emptyTrash()
+                onRestore: taskId => backend.restoreTrashed(taskId)
+                onRemoveForGood: (taskId, taskTitle) => confirmDialog.ask(
+                    qsTr("Delete \"%1\" permanently?").arg(taskTitle), qsTr("This can't be undone."),
+                    qsTr("Delete permanently"), () => backend.deleteTrashed(taskId))
+            }
             }
 
             RowLayout {
@@ -215,6 +294,27 @@ ApplicationWindow {
                     visible: !backend.showCompleted
                     text: qsTr("Completed tasks are hidden")
                     color: win.muted
+                }
+                // The three views, with how much is in the two that put
+                // things away. The one showing is in the foreground color.
+                Repeater {
+                    model: [
+                        { view: 0, label: qsTr("Matrix") },
+                        { view: 1, label: qsTr("Archive %1").arg(win.digits(backend.archived.count, translator.language)) },
+                        { view: 2, label: qsTr("Trash %1").arg(win.digits(backend.trashed.count, translator.language)) }
+                    ]
+                    delegate: Label {
+                        required property var modelData
+                        objectName: "view" + modelData.view
+                        text: modelData.label
+                        color: win.mode === modelData.view ? theme.foreground : win.muted
+                        font.bold: win.mode === modelData.view
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.margins: -4
+                            onClicked: win.show(parent.modelData.view)
+                        }
+                    }
                 }
                 Label {
                     text: qsTr("? for shortcuts")
@@ -834,6 +934,94 @@ ApplicationWindow {
         }
     }
 
+    // Asked before anything is deleted for good. Cancel has the keyboard,
+    // and closing the dialog any other way cancels too.
+    Dialog {
+        id: confirmDialog
+        objectName: "confirm"
+        anchors.centerIn: Overlay.overlay
+        modal: true
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        property string question: ""
+        property string consequence: ""
+        property string actionLabel: ""
+        property var then: null
+
+        function ask(what, cost, label, action) {
+            question = what
+            consequence = cost
+            actionLabel = label
+            then = action
+            open()
+        }
+        function go() {
+            const action = then
+            close()
+            if (action)
+                action()
+        }
+        onOpened: cancelButton.forceActiveFocus()
+        onClosed: {
+            then = null
+            matrix.forceActiveFocus()
+        }
+
+        ColumnLayout {
+            implicitWidth: 440
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                objectName: "confirmQuestion"
+                Layout.fillWidth: true
+                text: confirmDialog.question
+                font.bold: true
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: confirmDialog.consequence
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "confirmGo"
+                    text: confirmDialog.actionLabel
+                    flat: true
+                    Material.foreground: theme.colors.red || theme.accent
+                    Material.roundedScale: theme.radius
+                    onClicked: confirmDialog.go()
+                }
+                Button {
+                    id: cancelButton
+                    objectName: "confirmCancel"
+                    text: qsTr("Cancel")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    onClicked: confirmDialog.close()
+                    contentItem: Label {
+                        text: cancelButton.text
+                        font: cancelButton.font
+                        color: theme.accentForeground
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+    }
+
     // The command palette: every task still to do, and every command.
     Popup {
         id: commandPalette
@@ -857,6 +1045,11 @@ ApplicationWindow {
             { key: "completed", label: backend.showCompleted ? qsTr("Hide completed tasks") : qsTr("Show completed tasks"), keys: "C" },
             { key: "import", label: qsTr("Import a backup"), keys: "Ctrl+O" },
             { key: "export", label: qsTr("Export a backup"), keys: "Ctrl+E" },
+            { key: "archiveDone", label: qsTr("Archive the completed tasks"), keys: "" },
+            { key: "matrix", label: qsTr("Show the matrix"), keys: "M" },
+            { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
+            { key: "trash", label: qsTr("Show the trash"), keys: "T" },
+            { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
             { key: "help", label: qsTr("Show the shortcuts"), keys: "?" },
             { key: "quit", label: qsTr("Quit"), keys: "Q" }
         ]
@@ -881,10 +1074,23 @@ ApplicationWindow {
             const kind = entry.kind, ref = entry.ref
             afterClose = () => {
                 if (kind === "task") {
+                    win.mode = 0
                     backend.selectedId = ref
                     editor.openFor(ref)
                 } else if (ref === "new") {
+                    win.mode = 0
                     captureField.forceActiveFocus()
+                } else if (ref === "archiveDone") {
+                    backend.archiveCompleted()
+                } else if (ref === "matrix") {
+                    win.show(0)
+                } else if (ref === "archive") {
+                    win.show(1)
+                } else if (ref === "trash") {
+                    win.show(2)
+                } else if (ref === "emptyTrash") {
+                    win.show(2)
+                    win.emptyTrash()
                 } else if (ref === "completed") {
                     backend.showCompleted = !backend.showCompleted
                 } else if (ref === "import") {
@@ -943,6 +1149,9 @@ ApplicationWindow {
                 Layout.preferredHeight: Math.min(contentHeight, 380)
                 clip: true
                 model: results
+                // Rows past the edge are not made ahead of time: the list
+                // is rebuilt on every keystroke, under whatever was pending.
+                cacheBuffer: 0
                 boundsBehavior: Flickable.StopAtBounds
                 section.property: "section"
                 section.delegate: Label {
@@ -1020,6 +1229,8 @@ ApplicationWindow {
         id: help
         objectName: "help"
         anchors.centerIn: Overlay.overlay
+        // Taller than a small window, it scrolls.
+        height: Math.min(implicitHeight, win.height - 48)
         modal: true
         focus: true
         padding: 24
@@ -1029,7 +1240,15 @@ ApplicationWindow {
             radius: theme.radius
         }
 
+        contentItem: Flickable {
+            implicitWidth: helpRows.implicitWidth
+            implicitHeight: helpRows.implicitHeight
+            contentHeight: helpRows.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
         ColumnLayout {
+            id: helpRows
             spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
@@ -1045,13 +1264,17 @@ ApplicationWindow {
                     { keys: "Ctrl+S", action: qsTr("Save the task being edited") },
                     { keys: "1 2 3 4", action: qsTr("Move the task to a quadrant") },
                     { keys: "Delete", action: qsTr("Delete the task") },
+                    { keys: "A", action: qsTr("Archive the completed task") },
+                    { keys: "Shift+A", action: qsTr("Show the archive") },
+                    { keys: "T", action: qsTr("Show the trash") },
+                    { keys: "R", action: qsTr("Restore from the archive or the trash") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo") },
                     { keys: "C", action: qsTr("Show or hide completed tasks") },
                     { keys: "Ctrl+K", action: qsTr("Search tasks and commands") },
                     { keys: "Ctrl+O", action: qsTr("Import a backup") },
                     { keys: "Ctrl+E", action: qsTr("Export a backup") },
-                    { keys: "Esc", action: qsTr("Leave the capture bar") },
+                    { keys: "Esc", action: qsTr("Leave the capture bar, the archive or the trash") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
                 ]
@@ -1068,6 +1291,7 @@ ApplicationWindow {
                     Label { text: modelData.action }
                 }
             }
+        }
         }
     }
 }

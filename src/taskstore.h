@@ -53,8 +53,22 @@ public:
     // Back from the trash with its timestamps as they were: a faithful undo.
     bool restore(const QString &id);
     // Drops what has been in the trash since before the start of the day 30
-    // days ago. Runs on open.
+    // days ago. Runs on open, and again when the day turns over.
     int purgeTrash();
+
+    // An id is in exactly one of three places: the tasks, the archive (what
+    // is finished and put away) or the trash (what was deleted, for 30 days).
+    const QList<ArchivedTask> &archived() const { return m_archive; }
+    const QList<DeletedTask> &trashed() const { return m_trash; }
+    // Puts completed tasks away, all together or not at all. One that is
+    // still to do is passed over. Returns the ids that went.
+    QStringList archive(const QStringList &ids);
+    // Back among the tasks, as it was when it was put away.
+    bool unarchive(const QString &id);
+    // Gone for good: there is no bringing these back.
+    bool deleteArchived(const QString &id);
+    bool deleteTrashed(const QString &id);
+    int emptyTrash();
 
     // The time every write is stamped with: the clock's, to the millisecond.
     QDateTime currentTime() const;
