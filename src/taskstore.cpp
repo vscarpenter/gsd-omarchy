@@ -427,6 +427,23 @@ Backup TaskStore::backup() const {
     if (!m_archive.isEmpty())
         backup.archivedTasks = m_archive;
     backup.deletedTasks = m_trash;
+    // The record as it is kept, with what the other apps expect of one
+    // filled in where this app has never written it.
+    QJsonObject settings = QJsonDocument::fromJson(setting(QStringLiteral("notificationSettings")).toUtf8()).object();
+    settings[QStringLiteral("id")] = QStringLiteral("settings");
+    settings[QStringLiteral("enabled")] = m_reminders.enabled;
+    settings[QStringLiteral("defaultReminder")] = m_reminders.defaultReminder;
+    if (!settings.value(QStringLiteral("soundEnabled")).isBool())
+        settings[QStringLiteral("soundEnabled")] = true;
+    if (!settings.value(QStringLiteral("permissionAsked")).isBool())
+        settings[QStringLiteral("permissionAsked")] = false;
+    if (!settings.value(QStringLiteral("updatedAt")).isString())
+        settings[QStringLiteral("updatedAt")] = isoDate(currentTime());
+    if (!m_reminders.quietStart.isValid()) {
+        settings.remove(QStringLiteral("quietHoursStart"));
+        settings.remove(QStringLiteral("quietHoursEnd"));
+    }
+    backup.notificationSettings = settings;
     return backup;
 }
 
@@ -441,6 +458,14 @@ ImportPlan TaskStore::importBackup(const BackupImport &file, bool replace, bool 
     const bool written = replaceContents(plan.contents);
     if (applied)
         *applied = written;
+    // A Replace makes this app match the file, how it reminds included.
+    // A Merge only adds tasks, and leaves this device's settings be.
+    if (written && replace && file.backup.notificationSettings) {
+        setSetting(QStringLiteral("notificationSettings"),
+                   QString::fromUtf8(QJsonDocument(*file.backup.notificationSettings).toJson(QJsonDocument::Compact)));
+        loadReminderSettings();
+        emit changed();
+    }
     return plan;
 }
 
@@ -509,12 +534,18 @@ void TaskStore::loadReminderSettings() {
 }
 
 void TaskStore::setReminderSettings(const ReminderSettings &settings) {
-    QJsonObject stored{{QStringLiteral("enabled"), settings.enabled},
-                       {QStringLiteral("defaultReminder"), settings.defaultReminder}};
+    // Kept as the record a backup carries. What it holds besides, such as
+    // another app's switch for sound, stays as it came.
+    QJsonObject stored = QJsonDocument::fromJson(setting(QStringLiteral("notificationSettings")).toUtf8()).object();
+    stored[QStringLiteral("enabled")] = settings.enabled;
+    stored[QStringLiteral("defaultReminder")] = settings.defaultReminder;
+    stored.remove(QStringLiteral("quietHoursStart"));
+    stored.remove(QStringLiteral("quietHoursEnd"));
     if (settings.quietStart.isValid() && settings.quietEnd.isValid()) {
         stored[QStringLiteral("quietHoursStart")] = settings.quietStart.toString(QStringLiteral("HH:mm"));
         stored[QStringLiteral("quietHoursEnd")] = settings.quietEnd.toString(QStringLiteral("HH:mm"));
     }
+    stored[QStringLiteral("updatedAt")] = isoDate(currentTime());
     setSetting(QStringLiteral("notificationSettings"), QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)));
     loadReminderSettings();
     emit changed();

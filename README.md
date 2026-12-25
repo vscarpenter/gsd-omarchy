@@ -43,6 +43,7 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Ctrl+K` or `/` | Search tasks and commands |
 | `Ctrl+O` | Import a backup |
 | `Ctrl+E` | Export a backup |
+| `Ctrl+,` | Reminder settings |
 | `Esc` or `M` | Back to the matrix from the archive or the trash; `Esc` also leaves the capture bar |
 | `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
@@ -62,7 +63,7 @@ In either, `Up` and `Down` move along the list, `R` restores the task as it was,
 `Enter` on a task opens it: title, note, quadrant and tags on one side; due date, repeat and subtasks on the other. `Ctrl+S` saves, and `Esc` asks before it throws changes away.
 
 - **Due date.** Type it as `2026-12-31`, step it a day with `Up` and `Down`, or pick Today, This week (its Friday) or Next week (its Monday). Add a time as `14:30`, or leave it empty for all day. The task's row then says Overdue, Due today, Due tomorrow or Due in so many days.
-- **Reminder.** Once there is a date: none, at the due time, or 5, 15 or 30 minutes, 1 or 2 hours, or a day before. A new task starts at 15 minutes.
+- **Reminder.** Once there is a date: none, at the due time, or 5, 15 or 30 minutes, 1 or 2 hours, or a day before. A new task starts at 15 minutes, or at the default you set.
 - **Repeats.** Daily, weekly or monthly. Completing a task that repeats adds the next one, due a day, a week or a month on, with its subtasks to do again. The finished one stays as history, and one `Ctrl+Z` takes back both.
 - **Subtasks.** Type one and press `Enter`. On a subtask, `Space` ticks it, `Alt+Up` and `Alt+Down` move it, and `Delete` removes it. The task's row shows how many are done.
 
@@ -71,6 +72,12 @@ In either, `Up` and `Down` move along the list, `R` restores the task as it was,
 A task with a due date reminds you through the desktop's notifications, with buttons to complete it or snooze it an hour; pressing the reminder brings the task up. A task due at a time reminds that long before it. A task due on a day, with no time, reminds at 9:00 that morning, or 9:00 a day earlier for each whole day of warning. The rules are the ones the other GSD apps follow, checked against the same cases.
 
 `Z` snoozes the selected task: 15 or 30 minutes, 1 or 3 hours, until tomorrow or next week. Its row says until when, and `Z` again can end the snooze. "Turn reminders off" in the command palette silences all of them.
+
+`Ctrl+,` opens the reminder settings, and each choice there takes effect as you make it:
+
+- **Default reminder.** How long before it is due a new task reminds: 15 or 30 minutes, 1 or 2 hours, or a day. A task that already has a reminder keeps it.
+- **Quiet hours.** Two times on the 24-hour clock, 22:00 to 07:00 to begin with. A reminder that falls between them waits until they end. They may run past midnight.
+- Reminders on or off, and whether they come with GSD closed.
 
 Reminders come with GSD closed too. Nothing runs in the background for that: GSD arms a systemd user timer for the time of the next reminder, and the timer runs `gsd remind`, which shows it, arms the one after, and ends once the reminder has left the screen. Because such timers do not outlive a logout, GSD also writes one small unit, `~/.config/systemd/user/gsd-reminders.service`, and enables it, so that each login arms the next reminder again. "Remind only while GSD is open" in the command palette removes the unit and the timer, and so does turning reminders off. This is for the tasks in the usual place; a run with `--data` reminds only while its window is open.
 
@@ -85,13 +92,13 @@ An import shows what the file holds and asks before it changes anything:
 - **Merge** adds the file's tasks beside yours. A task whose id is already taken gets a new one.
 - **Replace** makes this app match the file, and says first how many of your tasks that removes. A file with nothing GSD can restore is refused, so another app's export can never empty your matrix.
 
-A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. Smart views and settings are left out, because this app does not have them yet, and it says so when it does.
+A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. A backup also carries the reminder settings: an export writes them, a Replace takes the file's, and a Merge keeps yours. Smart views and the other apps' preferences are left out, because this app does not have them yet, and it says so when it does.
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, reminders and snooze, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, reminders, their settings and snooze, the command palette, and import and export.
 
-Not here yet: quiet hours and the default reminder as settings, dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 

@@ -37,6 +37,12 @@ class Backend : public QObject {
     // run can arrange that at all.
     Q_PROPERTY(bool remindWhenClosed READ remindWhenClosed WRITE setRemindWhenClosed NOTIFY remindWhenClosedChanged)
     Q_PROPERTY(bool canRemindWhenClosed READ canRemindWhenClosed CONSTANT)
+    // The offset a new task is written with, and the ones offered for it.
+    Q_PROPERTY(int defaultReminder READ defaultReminder WRITE setDefaultReminder NOTIFY reminderSettingsChanged)
+    Q_PROPERTY(QVariantList defaultReminderOffsets READ defaultReminderOffsets NOTIFY reminderSettingsChanged)
+    // The hours no reminder comes in, as "HH:mm", or empty with none.
+    Q_PROPERTY(QString quietStart READ quietStart NOTIFY reminderSettingsChanged)
+    Q_PROPERTY(QString quietEnd READ quietEnd NOTIFY reminderSettingsChanged)
     Q_PROPERTY(QString selectedId READ selectedId WRITE select NOTIFY selectedIdChanged)
     Q_PROPERTY(bool showCompleted READ showCompleted WRITE setShowCompleted NOTIFY showCompletedChanged)
     Q_PROPERTY(int taskCount READ taskCount NOTIFY tasksChanged)
@@ -68,6 +74,11 @@ public:
     QObject *trashed() { return &m_trashed; }
     bool remindersOn() const { return m_store->reminderSettings().enabled; }
     void setRemindersOn(bool on);
+    int defaultReminder() const { return m_store->reminderSettings().defaultReminder; }
+    void setDefaultReminder(int minutes);
+    QVariantList defaultReminderOffsets() const;
+    QString quietStart() const { return m_store->reminderSettings().quietStart.toString(QStringLiteral("HH:mm")); }
+    QString quietEnd() const { return m_store->reminderSettings().quietEnd.toString(QStringLiteral("HH:mm")); }
     bool remindWhenClosed() const;
     void setRemindWhenClosed(bool on);
     bool canRemindWhenClosed() const { return m_wake != nullptr; }
@@ -122,6 +133,13 @@ public:
     // How a reminder's offset is said: -1 is no reminder, 0 at the due
     // time, and the rest so many minutes, hours or days before.
     Q_INVOKABLE QString reminderLabel(int minutes) const;
+    // Sets the quiet hours from two times typed on the 24-hour clock, or
+    // with both empty ends them. Returns what is wrong, or nothing when
+    // they were taken.
+    Q_INVOKABLE QString setQuietHours(const QString &start, const QString &end);
+    // Two such times read back in the user's clock, or nothing when either
+    // does not read. Takes the language so a binding follows a switch.
+    Q_INVOKABLE QString describeQuietHours(const QString &start, const QString &end, const QString &language) const;
     // How long a task can be snoozed, as minutes and what to call them.
     // A task that is snoozed can also be woken, which is 0 minutes.
     Q_INVOKABLE QVariantList snoozeOptions(const QString &id) const;
@@ -180,6 +198,7 @@ signals:
     void todayChanged();
     void remindersOnChanged();
     void remindWhenClosedChanged();
+    void reminderSettingsChanged();
     // The reminder shown for this task was pressed: the window comes
     // forward with the task selected.
     void reminderOpened(const QString &id);

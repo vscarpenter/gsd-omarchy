@@ -90,6 +90,9 @@ QByteArray BackupFile::write(const Backup &backup, const QDateTime &exportedAt) 
         root["deletedTasks"] = rows;
     }
 
+    if (backup.notificationSettings)
+        root["notificationSettings"] = *backup.notificationSettings;
+
     // Qt sorts the keys and indents by four; the other exporters indent by
     // two. Line breaks inside a string are escaped, so every line's leading
     // spaces are indentation and nothing else.
@@ -132,8 +135,13 @@ BackupImport BackupFile::read(const QByteArray &raw, const QDateTime &now) {
     result.version = version.isString()   ? version.toString()
                      : version.isDouble() ? QString::number(version.toDouble())
                                           : QStringLiteral("1");
-    result.leftOut = root.contains("smartViews") || root.contains("notificationSettings")
-                     || root.contains("archiveSettings") || root.contains("appPreferences");
+    result.leftOut = root.contains("smartViews") || root.contains("archiveSettings") || root.contains("appPreferences");
+    // The reminder settings are taken when they say the two things this
+    // app goes by; a record that does not is passed over, like a bad row.
+    if (const QJsonObject settings = root.value("notificationSettings").toObject();
+        settings.value("enabled").isBool() && settings.value("defaultReminder").isDouble()
+        && settings.value("defaultReminder").toInt(-1) >= 0)
+        result.backup.notificationSettings = settings;
 
     auto skip = [&](const QJsonValue &entry) {
         ++result.skippedRows;

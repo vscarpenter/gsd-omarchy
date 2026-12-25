@@ -1685,6 +1685,156 @@ private slots:
         QTRY_COMPARE(failures.size(), 1);
     }
 
+    void howThisDeviceRemindsIsSet() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        RecordingNotifier notifier;
+        RecordingWakeTimer wake;
+        Backend backend(&store, nullptr, &notifier, &wake);
+        int changes = 0;
+        connect(&backend, &Backend::reminderSettingsChanged, this, [&] { ++changes; });
+        auto at = [](const QString &when) { return QDateTime::fromString(when + ":00.000Z", Qt::ISODateWithMs); };
+
+        // The default is for tasks to come: one that has an offset keeps it.
+        QCOMPARE(backend.defaultReminder(), 15);
+        QCOMPARE(backend.defaultReminderOffsets(), (QVariantList{15, 30, 60, 120, 1440}));
+        QCOMPARE(backend.capture("Before"), QString());
+        const QString before = backend.selectedId();
+        backend.setDefaultReminder(60);
+        QCOMPARE(changes, 1);
+        backend.setDefaultReminder(60);
+        backend.setDefaultReminder(-5);
+        QCOMPARE(changes, 1);
+        QCOMPARE(backend.defaultReminder(), 60);
+        QCOMPARE(backend.capture("After"), QString());
+        const QString after = backend.selectedId();
+        QCOMPARE(store.task(before)->notifyBefore, std::optional<int>(15));
+        QCOMPARE(store.task(after)->notifyBefore, std::optional<int>(60));
+        // A default from elsewhere that is not one of the five is offered too.
+        ReminderSettings odd = store.reminderSettings();
+        odd.defaultReminder = 45;
+        store.setReminderSettings(odd);
+        QCOMPARE(backend.defaultReminderOffsets(), (QVariantList{15, 30, 45, 60, 120, 1440}));
+
+        // Quiet hours are two times that read, and differ. What does not
+        // read is said, and changes nothing.
+        QCOMPARE(backend.quietStart(), QString());
+        QVERIFY(backend.setQuietHours("22:00", "soon").contains("24-hour clock"));
+        QVERIFY(backend.setQuietHours("25:00", "07:00").contains("24-hour clock"));
+        QVERIFY(backend.setQuietHours("22:00", "").contains("24-hour clock"));
+        QVERIFY(backend.setQuietHours("08:00", "8:00").contains("different times"));
+        QVERIFY(!store.reminderSettings().quietStart.isValid());
+        QCOMPARE(backend.setQuietHours(" 22:00", "7:00 "), QString());
+        QCOMPARE(backend.quietStart(), QString("22:00"));
+        QCOMPARE(backend.quietEnd(), QString("07:00"));
+        QCOMPARE(backend.describeQuietHours("22:00", "7:00", "en"),
+                 QString("A reminder that falls between %1 and %2 waits until %2.")
+                     .arg(QLocale().toString(QTime(22, 0), QLocale::ShortFormat),
+                          QLocale().toString(QTime(7, 0), QLocale::ShortFormat)));
+        QCOMPARE(backend.describeQuietHours("22:00", "late", "en"), QString());
+
+        // A reminder that falls in them waits for their end, and the timer
+        // for the closed app is armed for then. With them off again, it is
+        // back at its own time.
+        QCOMPARE(saveWith(backend, before, {{"dueDate", "2026-12-24"}, {"dueTime", "23:30"}, {"reminder", 0}}), QString());
+        QCOMPARE(wake.armed.last(), at("2026-12-25T07:00"));
+        QCOMPARE(backend.setQuietHours("", ""), QString());
+        QCOMPARE(backend.quietStart(), QString());
+        QCOMPARE(wake.armed.last(), at("2026-12-24T23:30"));
+    }
+
+    void aBackupCarriesHowTheDeviceReminds() {
+        English english;
+        QTemporaryDir dir;
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        AnsweringPicker picker;
+        RecordingNotifier notifier;
+        Backend backend(&store, &picker, &notifier);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        auto exported = [&] {
+            const QString path = dir.filePath("out.json");
+            QFile::remove(path);
+            picker.answer = QUrl::fromLocalFile(path);
+            backend.chooseExport();
+            [&] { QTRY_VERIFY(QFile::exists(path) && !backend.busy()); }();
+            return QJsonDocument::fromJson(read(path)).object().value("notificationSettings").toObject();
+        };
+
+        // What this app has never been told, it writes as the others
+        // expect to find it.
+        QCOMPARE(backend.setQuietHours("21:30", "06:15"), QString());
+        backend.setDefaultReminder(30);
+        QJsonObject settings = exported();
+        QCOMPARE(settings.value("id").toString(), QString("settings"));
+        QCOMPARE(settings.value("enabled"), QJsonValue(true));
+        QCOMPARE(settings.value("defaultReminder").toInt(), 30);
+        QCOMPARE(settings.value("quietHoursStart").toString(), QString("21:30"));
+        QCOMPARE(settings.value("quietHoursEnd").toString(), QString("06:15"));
+        QCOMPARE(settings.value("soundEnabled"), QJsonValue(true));
+        QCOMPARE(settings.value("permissionAsked"), QJsonValue(false));
+        QVERIFY(parseIsoDate(settings.value("updatedAt").toString()).isValid());
+
+        // A Merge adds the file's tasks and keeps this device's settings.
+        picker.answer = QUrl::fromLocalFile(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json"));
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        QVERIFY(backend.pendingImport().value("reminderSettings").toBool());
+        backend.applyImport(false);
+        QCOMPARE(backend.defaultReminder(), 30);
+        QCOMPARE(backend.quietStart(), QString("21:30"));
+        QVERIFY(!notices.last().contains("reminder settings"));
+
+        // A Replace takes them: two hours' warning, quiet from ten to seven.
+        backend.chooseImport();
+        QTRY_VERIFY(!backend.pendingImport().isEmpty());
+        int changes = 0;
+        connect(&backend, &Backend::reminderSettingsChanged, this, [&] { ++changes; });
+        backend.applyImport(true);
+        QCOMPARE(changes, 1);
+        QVERIFY(notices.last().contains("Its reminder settings were taken too."));
+        QVERIFY(notices.last().contains("Smart views and preferences were left out"));
+        QCOMPARE(backend.defaultReminder(), 120);
+        QCOMPARE(backend.quietStart(), QString("22:00"));
+        QCOMPARE(backend.quietEnd(), QString("07:00"));
+        QVERIFY(backend.remindersOn());
+        // What the file said that this app has no use for goes back out
+        // as it came, and a change made here goes out with it.
+        backend.setDefaultReminder(60);
+        settings = exported();
+        QCOMPARE(settings.value("soundEnabled"), QJsonValue(false));
+        QCOMPARE(settings.value("permissionAsked"), QJsonValue(true));
+        QCOMPARE(settings.value("defaultReminder").toInt(), 60);
+        QCOMPARE(settings.value("quietHoursStart").toString(), QString("22:00"));
+        // With quiet hours off, the record has none.
+        QCOMPARE(backend.setQuietHours("", ""), QString());
+        QVERIFY(!exported().contains("quietHoursStart"));
+
+        // Settings that do not read are passed over, and the rest of the
+        // file is still a backup.
+        const QDateTime now = clock;
+        for (const QByteArray &bad : {QByteArray("\"yes\""), QByteArray("{\"enabled\":true}"),
+                                      QByteArray("{\"enabled\":true,\"defaultReminder\":-10}"),
+                                      QByteArray("{\"enabled\":\"on\",\"defaultReminder\":15}")}) {
+            const BackupImport file = BackupFile::read("{\"tasks\":[],\"notificationSettings\":" + bad + "}", now);
+            QCOMPARE(file.problem, BackupImport::Problem::None);
+            QVERIFY2(!file.backup.notificationSettings.has_value(), bad.constData());
+            QVERIFY(!file.leftOut);
+        }
+        // Quiet hours that do not read come in as off, as elsewhere.
+        const BackupImport odd = BackupFile::read(
+            "{\"tasks\":[],\"notificationSettings\":{\"enabled\":false,\"defaultReminder\":5,"
+            "\"quietHoursStart\":\"late\",\"quietHoursEnd\":\"07:00\"}}", now);
+        QVERIFY(odd.backup.notificationSettings.has_value());
+        QVERIFY(store.importBackup(odd, true).refused == false);
+        QVERIFY(!store.reminderSettings().enabled);
+        QCOMPARE(store.reminderSettings().defaultReminder, 5);
+        QVERIFY(!store.reminderSettings().quietStart.isValid());
+    }
+
     void aStoreThatWillNotOpenIsSaid() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("gsd.sqlite"), "this is not a database, and it is long enough to be read as one"));
@@ -2877,7 +3027,7 @@ private slots:
         QTRY_VERIFY(palette->property("opened").toBool());
         // Every command, the one about reminding with the app closed among
         // them, since this window has a wake timer.
-        QCOMPARE(paletteList->property("count").toInt(), 13);
+        QCOMPARE(paletteList->property("count").toInt(), 14);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -3075,6 +3225,67 @@ private slots:
         QTRY_VERIFY(capture->property("activeFocus").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!capture->property("activeFocus").toBool());
+
+        // Ctrl+, opens how reminders are set. Each choice there takes
+        // effect as it is made.
+        auto *settings = window->findChild<QObject *>("reminderSettings");
+        QVERIFY(settings);
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        auto *settingsContent = qvariant_cast<QQuickItem *>(settings->property("contentItem"));
+        QVERIFY(settingsContent);
+        auto *remindersBox = item(settingsContent, "settingsReminders");
+        auto *closedBox = item(settingsContent, "settingsClosed");
+        auto *quietBox = item(settingsContent, "settingsQuiet");
+        auto *quietFrom = item(settingsContent, "settingsQuietFrom");
+        auto *quietHint = item(settingsContent, "settingsQuietHint");
+        QVERIFY(remindersBox && closedBox && quietBox && quietFrom && quietHint);
+        QTRY_VERIFY(remindersBox->property("activeFocus").toBool());
+        QVERIFY(remindersBox->property("checked").toBool());
+        QVERIFY(closedBox->property("visible").toBool() && closedBox->property("checked").toBool());
+        snap(window, "reminder-settings");
+        // Space on the first box turns reminders off, and the one about
+        // the closed app has nothing left to say.
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(!backend.remindersOn());
+        QVERIFY(!closedBox->property("enabled").toBool());
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(backend.remindersOn());
+        // A default is picked by its chip.
+        QTRY_VERIFY(item(settingsContent, "default-60"));
+        QVERIFY(item(settingsContent, "default-15")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(settingsContent, "default-60"), "clicked"));
+        QCOMPARE(backend.defaultReminder(), 60);
+        QVERIFY(item(settingsContent, "default-60")->property("on").toBool());
+        // Quiet hours start out as the usual night, and are kept once on.
+        QVERIFY(!quietBox->property("checked").toBool() && !quietFrom->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(quietBox, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(quietBox, "toggled"));
+        QCOMPARE(backend.quietStart(), QString("22:00"));
+        QCOMPARE(backend.quietEnd(), QString("07:00"));
+        QVERIFY(quietHint->property("text").toString().startsWith("A reminder that falls between"));
+        // A time that does not read is said, and the last good one stays.
+        QVERIFY(QMetaObject::invokeMethod(quietFrom, "forceActiveFocus"));
+        QVERIFY(QMetaObject::invokeMethod(quietFrom, "selectAll"));
+        type(window, "9pm");
+        QVERIFY(quietHint->property("text").toString().contains("24-hour clock"));
+        QCOMPARE(backend.quietStart(), QString("22:00"));
+        QVERIFY(QMetaObject::invokeMethod(quietFrom, "selectAll"));
+        type(window, "21:15");
+        QCOMPARE(backend.quietStart(), QString("21:15"));
+        snap(window, "reminder-settings-quiet");
+        // Ctrl+, closes it as it opened it; open again, it shows what is set.
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(!settings->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QVERIFY(quietBox->property("checked").toBool());
+        QCOMPARE(quietFrom->property("text").toString(), QString("21:15"));
+        QVERIFY(QMetaObject::invokeMethod(quietBox, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(quietBox, "toggled"));
+        QCOMPARE(backend.quietStart(), QString());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settings->property("visible").toBool());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

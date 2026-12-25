@@ -35,6 +35,7 @@ ApplicationWindow {
     // typing a title would complete and delete tasks.
     readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
                                    || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
+                                   || reminderSettings.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
 
@@ -120,6 +121,7 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Undo]; enabled: !win.typing && backend.canUndo; onActivated: backend.undo() }
     Shortcut { sequences: [StandardKey.Redo]; enabled: !win.typing && backend.canRedo; onActivated: backend.redo() }
     Shortcut { sequence: "Ctrl+K"; enabled: !win.asking; onActivated: commandPalette.open() }
+    Shortcut { sequence: "Ctrl+,"; enabled: !win.typing; onActivated: reminderSettings.open() }
     Shortcut { sequence: "/"; enabled: !win.typing; onActivated: commandPalette.open() }
     Shortcut { sequence: "Ctrl+O"; enabled: !win.asking && !commandPalette.opened; onActivated: win.startImport() }
     Shortcut { sequence: "Ctrl+E"; enabled: !win.asking && !commandPalette.opened; onActivated: win.startExport() }
@@ -915,13 +917,20 @@ ApplicationWindow {
             Label {
                 Layout.fillWidth: true
                 visible: importDialog.pending.leftOut === true
-                text: qsTr("Its smart views and settings will be left out: this app does not have them yet.")
+                text: qsTr("Its smart views and preferences will be left out: this app does not have them yet.")
                 wrapMode: Text.Wrap
             }
             Label {
                 Layout.fillWidth: true
                 Layout.topMargin: 6
                 text: qsTr("Merge adds them beside the tasks you have.")
+                wrapMode: Text.Wrap
+            }
+            Label {
+                objectName: "importSettingsNote"
+                Layout.fillWidth: true
+                visible: importDialog.pending.reminderSettings === true && importDialog.pending.replaceRefused !== true
+                text: qsTr("Replace also takes its reminder settings; Merge keeps the ones here.")
                 wrapMode: Text.Wrap
             }
             Label {
@@ -1052,6 +1061,165 @@ ApplicationWindow {
                     contentItem: Label {
                         text: cancelButton.text
                         font: cancelButton.font
+                        color: theme.accentForeground
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+    }
+
+    // How this device reminds. Each choice takes effect as it is made, so
+    // there is nothing to save and nothing to lose by closing it.
+    Dialog {
+        id: reminderSettings
+        objectName: "reminderSettings"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, win.width - 48)
+        modal: true
+        focus: true
+        title: qsTr("Reminders")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        property string quietProblem: ""
+        // Takes the language so the label follows a switch of it.
+        function offsetText(minutes, language) { return backend.reminderLabel(minutes) }
+        function applyQuiet() {
+            quietProblem = quietBox.checked ? backend.setQuietHours(quietFrom.text, quietUntil.text)
+                                            : backend.setQuietHours("", "")
+        }
+        onAboutToShow: {
+            // A box that was ticked by hand no longer follows what it shows,
+            // so each is set from it again.
+            remindersBox.checked = backend.remindersOn
+            closedBox.checked = backend.remindWhenClosed
+            // The times as they are kept, or the usual night when none are.
+            quietBox.checked = backend.quietStart !== ""
+            quietFrom.text = backend.quietStart !== "" ? backend.quietStart : "22:00"
+            quietUntil.text = backend.quietEnd !== "" ? backend.quietEnd : "07:00"
+            quietProblem = ""
+        }
+        onOpened: remindersBox.forceActiveFocus()
+        onClosed: matrix.forceActiveFocus()
+
+        contentItem: ColumnLayout {
+            spacing: 6
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Shortcut { sequence: "Ctrl+,"; enabled: reminderSettings.opened; onActivated: reminderSettings.close() }
+
+            CheckBox {
+                id: remindersBox
+                objectName: "settingsReminders"
+                text: qsTr("Remind me of due tasks")
+                checked: backend.remindersOn
+                onToggled: backend.remindersOn = checked
+            }
+            CheckBox {
+                id: closedBox
+                objectName: "settingsClosed"
+                visible: backend.canRemindWhenClosed
+                enabled: backend.remindersOn
+                text: qsTr("Also when GSD is closed")
+                checked: backend.remindWhenClosed
+                onToggled: backend.remindWhenClosed = checked
+            }
+
+            Label {
+                Layout.topMargin: 10
+                text: qsTr("Default reminder")
+                font.bold: true
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("For new tasks. A task that has a reminder keeps it.")
+                color: win.muted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Flow {
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                spacing: 8
+                Repeater {
+                    model: backend.defaultReminderOffsets
+                    delegate: Chip {
+                        required property int modelData
+                        objectName: "default-" + modelData
+                        text: reminderSettings.offsetText(modelData, translator.language)
+                        on: backend.defaultReminder === modelData
+                        onClicked: backend.defaultReminder = modelData
+                    }
+                }
+            }
+
+            CheckBox {
+                id: quietBox
+                objectName: "settingsQuiet"
+                Layout.topMargin: 10
+                text: qsTr("Quiet hours")
+                onToggled: reminderSettings.applyQuiet()
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                enabled: quietBox.checked
+
+                TextField {
+                    id: quietFrom
+                    objectName: "settingsQuietFrom"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Quiet from")
+                    maximumLength: 5
+                    Material.roundedScale: theme.radius
+                    onTextEdited: reminderSettings.applyQuiet()
+                    onAccepted: reminderSettings.close()
+                }
+                TextField {
+                    id: quietUntil
+                    objectName: "settingsQuietUntil"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Quiet until")
+                    maximumLength: 5
+                    Material.roundedScale: theme.radius
+                    onTextEdited: reminderSettings.applyQuiet()
+                    onAccepted: reminderSettings.close()
+                }
+            }
+            // What the hours do, read back in the user's clock, or what is
+            // wrong with them as typed. Wrong, the last good ones stay.
+            Label {
+                objectName: "settingsQuietHint"
+                Layout.fillWidth: true
+                visible: quietBox.checked
+                text: reminderSettings.quietProblem !== ""
+                          ? reminderSettings.quietProblem
+                          : backend.describeQuietHours(quietFrom.text, quietUntil.text, translator.language)
+                color: reminderSettings.quietProblem !== "" ? (theme.colors.red || theme.accent) : win.muted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 10
+                Item { Layout.fillWidth: true }
+                Button {
+                    id: settingsDone
+                    objectName: "settingsDone"
+                    text: qsTr("Done")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    onClicked: reminderSettings.close()
+                    contentItem: Label {
+                        text: settingsDone.text
+                        font: settingsDone.font
                         color: theme.accentForeground
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
@@ -1197,6 +1365,7 @@ ApplicationWindow {
             { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
+            { key: "reminderSettings", label: qsTr("Reminder settings"), keys: "Ctrl+," },
             { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
             { key: "closed", label: backend.remindWhenClosed ? qsTr("Remind only while GSD is open") : qsTr("Remind with GSD closed too"), keys: "" },
             { key: "help", label: qsTr("Show the shortcuts"), keys: "?" },
@@ -1234,6 +1403,8 @@ ApplicationWindow {
                     captureField.forceActiveFocus()
                 } else if (ref === "closed") {
                     backend.remindWhenClosed = !backend.remindWhenClosed
+                } else if (ref === "reminderSettings") {
+                    reminderSettings.open()
                 } else if (ref === "reminders") {
                     backend.remindersOn = !backend.remindersOn
                 } else if (ref === "archiveDone") {
@@ -1431,6 +1602,7 @@ ApplicationWindow {
                     { keys: "Ctrl+K", action: qsTr("Search tasks and commands") },
                     { keys: "Ctrl+O", action: qsTr("Import a backup") },
                     { keys: "Ctrl+E", action: qsTr("Export a backup") },
+                    { keys: "Ctrl+,", action: qsTr("Reminder settings") },
                     { keys: "Esc", action: qsTr("Leave the capture bar, the archive or the trash") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }

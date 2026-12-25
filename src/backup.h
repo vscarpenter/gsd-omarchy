@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QDateTime>
+#include <QJsonObject>
 #include <QList>
 #include <QSet>
 #include <QString>
@@ -31,6 +32,10 @@ struct Backup {
     QList<Task> tasks;
     std::optional<QList<ArchivedTask>> archivedTasks;
     std::optional<QList<DeletedTask>> deletedTasks;
+    // How the device reminds, as the record the apps share: on or off, the
+    // default offset, the quiet hours. Nothing when the file has none, or
+    // one that does not read.
+    std::optional<QJsonObject> notificationSettings;
 };
 
 struct BackupImport {
@@ -44,8 +49,8 @@ struct BackupImport {
     // The ids those rows named. A Replace must not take such a task for one
     // the backup leaves out, and delete it.
     QSet<QString> skippedIds;
-    // The file also carries smart views or settings, which this app does not
-    // have yet and so leaves out.
+    // The file also carries smart views, archive settings or preferences,
+    // which this app does not have and leaves out.
     bool leftOut = false;
 };
 

@@ -74,6 +74,61 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeT
     }
 }
 
+void Backend::setDefaultReminder(int minutes) {
+    ReminderSettings settings = m_store->reminderSettings();
+    if (minutes < 0 || settings.defaultReminder == minutes)
+        return;
+    // For tasks to come: one that has an offset keeps it.
+    settings.defaultReminder = minutes;
+    m_store->setReminderSettings(settings);
+    emit reminderSettingsChanged();
+}
+
+QVariantList Backend::defaultReminderOffsets() const {
+    // The five the other apps offer, and whatever else is set, in order.
+    QList<int> offsets{15, 30, 60, 120, 1440};
+    if (const int current = defaultReminder(); !offsets.contains(current)) {
+        offsets << current;
+        std::sort(offsets.begin(), offsets.end());
+    }
+    QVariantList offered;
+    for (const int minutes : offsets)
+        offered << minutes;
+    return offered;
+}
+
+QString Backend::setQuietHours(const QString &start, const QString &end) {
+    ReminderSettings settings = m_store->reminderSettings();
+    const ReminderSettings before = settings;
+    if (start.trimmed().isEmpty() && end.trimmed().isEmpty()) {
+        settings.quietStart = settings.quietEnd = QTime();
+    } else {
+        const QTime from = QTime::fromString(start.trimmed(), QStringLiteral("H:mm"));
+        const QTime until = QTime::fromString(end.trimmed(), QStringLiteral("H:mm"));
+        if (!from.isValid() || !until.isValid())
+            return tr("Write both times on the 24-hour clock, like 22:00 and 07:00");
+        if (from == until)
+            return tr("Quiet hours need to start and end at different times");
+        settings.quietStart = from;
+        settings.quietEnd = until;
+    }
+    if (settings.quietStart != before.quietStart || settings.quietEnd != before.quietEnd) {
+        m_store->setReminderSettings(settings);
+        emit reminderSettingsChanged();
+    }
+    return {};
+}
+
+QString Backend::describeQuietHours(const QString &start, const QString &end, const QString &) const {
+    const QTime from = QTime::fromString(start.trimmed(), QStringLiteral("H:mm"));
+    const QTime until = QTime::fromString(end.trimmed(), QStringLiteral("H:mm"));
+    if (!from.isValid() || !until.isValid() || from == until)
+        return {};
+    const QLocale locale;
+    return tr("A reminder that falls between %1 and %2 waits until %2.")
+        .arg(locale.toString(from, QLocale::ShortFormat), locale.toString(until, QLocale::ShortFormat));
+}
+
 bool Backend::remindWhenClosed() const {
     return m_store->setting(QStringLiteral("remindWhenClosed"), QStringLiteral("1")) != QLatin1String("0");
 }
@@ -720,6 +775,7 @@ QVariantMap Backend::pendingImport() const {
             {"tasks", static_cast<int>(m_pending->backup.tasks.size())},
             {"skipped", m_pending->skippedRows},
             {"leftOut", m_pending->leftOut},
+            {"reminderSettings", m_pending->backup.notificationSettings.has_value()},
             {"removes", replaced.removed},
             {"replaceRefused", replaced.refused}};
 }
@@ -825,8 +881,15 @@ void Backend::applyImport(bool replace) {
     QStringList said{tr("%Ln tasks imported.", "", plan.imported)};
     if (file.skippedRows > 0)
         said << tr("%Ln rows could not be read and were left out.", "", file.skippedRows);
+    if (replace && file.backup.notificationSettings) {
+        // How this device reminds came with the file.
+        applyWake();
+        emit remindersOnChanged();
+        emit reminderSettingsChanged();
+        said << tr("Its reminder settings were taken too.");
+    }
     if (file.leftOut)
-        said << tr("Smart views and settings were left out: this app does not have them yet.");
+        said << tr("Smart views and preferences were left out: this app does not have them yet.");
     emit notice(said.join(QLatin1Char(' ')));
 }
 
