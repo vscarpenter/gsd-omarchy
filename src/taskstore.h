@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "backup.h"
+#include "reminder.h"
 #include "task.h"
 
 // Where the tasks live: one SQLite file, and the only path by which a task
@@ -90,6 +91,17 @@ public:
     // write failed.
     ImportPlan importBackup(const BackupImport &file, bool replace, bool *applied = nullptr);
 
+    // How this device reminds. A task added or changed with no offset of
+    // its own is written with the default from here.
+    const ReminderSettings &reminderSettings() const { return m_reminders; }
+    void setReminderSettings(const ReminderSettings &settings);
+    // Records that a task's reminder was shown. This is this device's own
+    // bookkeeping, so it is the one write that leaves updatedAt alone.
+    bool markReminderSent(const QString &id);
+    // Holds a task's reminders until then, a year at most. An invalid time
+    // ends the snooze.
+    std::optional<Task> snooze(const QString &id, const QDateTime &until);
+
     // A small setting, kept beside the tasks.
     QString setting(const QString &key, const QString &fallback = {}) const;
     void setSetting(const QString &key, const QString &value);
@@ -107,6 +119,8 @@ private:
 
     QString m_connection;
     Clock m_clock;
+    ReminderSettings m_reminders;
+    void loadReminderSettings();
     QTimeZone m_zone{QTimeZone::LocalTime};
     bool m_open = false;
     QString m_error;

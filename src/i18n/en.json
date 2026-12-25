@@ -1,12 +1,34 @@
 {
+  "\"%1\" is no longer snoozed.": "\"%1\" is no longer snoozed.",
+  "\"%1\" is snoozed until %2. Its reminders wait until then.": "\"%1\" is snoozed until %2. Its reminders wait until then.",
   "%1 at %2": "%1 at %2",
   "%Ln completed tasks archived. Ctrl+Z brings them back.": {
     "one": "%Ln completed task archived. Ctrl+Z brings it back.",
     "other": "%Ln completed tasks archived. Ctrl+Z brings them back."
   },
+  "%Ln days before": {
+    "one": "%Ln day before",
+    "other": "%Ln days before"
+  },
   "%Ln days left": {
     "one": "%Ln day left",
     "other": "%Ln days left"
+  },
+  "%Ln hours": {
+    "one": "%Ln hour",
+    "other": "%Ln hours"
+  },
+  "%Ln hours before": {
+    "one": "%Ln hour before",
+    "other": "%Ln hours before"
+  },
+  "%Ln minutes": {
+    "one": "%Ln minute",
+    "other": "%Ln minutes"
+  },
+  "%Ln minutes before": {
+    "one": "%Ln minute before",
+    "other": "%Ln minutes before"
   },
   "%Ln rows cannot be read and will be left out.": {
     "one": "%Ln row cannot be read and will be left out.",
@@ -34,6 +56,7 @@
   },
   "? for shortcuts": "? for shortcuts",
   "A note can be 600 characters at most": "A note can be 600 characters at most",
+  "A reminder could not be shown: %1": "A reminder could not be shown: %1",
   "A subtask can be 100 characters at most": "A subtask can be 100 characters at most",
   "A tag can be 30 characters at most": "A tag can be 30 characters at most",
   "A task can have 20 tags at most": "A task can have 20 tags at most",
@@ -48,11 +71,13 @@
   "Archive the completed tasks": "Archive the completed tasks",
   "Archived \"%1\". Ctrl+Z brings it back.": "Archived \"%1\". Ctrl+Z brings it back.",
   "Archived %1": "Archived %1",
+  "At the due time": "At the due time",
   "Auto": "Auto",
   "Cancel": "Cancel",
   "Capture a new task": "Capture a new task",
   "Capture a task: !! for urgent and important, ! urgent, * important, #tag": "Capture a task: !! for urgent and important, ! urgent, * important, #tag",
   "Commands": "Commands",
+  "Complete": "Complete",
   "Complete the task, or bring it back": "Complete the task, or bring it back",
   "Completed tasks are hidden": "Completed tasks are hidden",
   "Completed tasks you archive live here. A archives the one that is selected in the matrix.": "Completed tasks you archive live here. A archives the one that is selected in the matrix.",
@@ -70,6 +95,9 @@
   "Discard your changes to this task?": "Discard your changes to this task?",
   "Do First": "Do First",
   "Done. \"%1\" repeats, so the next one was added.": "Done. \"%1\" repeats, so the next one was added.",
+  "Due %1": "Due %1",
+  "Due %1 at %2": "Due %1 at %2",
+  "Due at %1": "Due at %1",
   "Due date": "Due date",
   "Due in %Ln days": {
     "one": "Due in %Ln day",
@@ -82,6 +110,7 @@
   "Eliminate": "Eliminate",
   "Empty the trash": "Empty the trash",
   "Empty the trash?": "Empty the trash?",
+  "End the snooze": "End the snooze",
   "Enter adds it. On a subtask, Alt+Up and Alt+Down move it and Delete removes it.": "Enter adds it. On a subtask, Alt+Up and Alt+Down move it and Delete removes it.",
   "Export": "Export",
   "Export a backup": "Export a backup",
@@ -108,17 +137,23 @@
   "New task": "New task",
   "Next week": "Next week",
   "No date": "No date",
+  "No reminder": "No reminder",
   "Note": "Note",
   "Nothing archived yet": "Nothing archived yet",
   "Nothing here": "Nothing here",
   "Nothing in this file can be restored, so nothing was replaced": "Nothing in this file can be restored, so nothing was replaced",
   "Nothing matches": "Nothing matches",
   "Only a completed task can be archived. Space completes this one.": "Only a completed task can be archived. Space completes this one.",
+  "Open": "Open",
   "Overdue": "Overdue",
   "Press N to capture your first task": "Press N to capture your first task",
   "Quit": "Quit",
   "R restores the task, Delete removes it for good, and Esc goes back to the matrix.": "R restores the task, Delete removes it for good, and Esc goes back to the matrix.",
   "Redo": "Redo",
+  "Reminder: %1": "Reminder: %1",
+  "Reminder: %1 (reminders are off)": "Reminder: %1 (reminders are off)",
+  "Reminders are off. No task will remind you until they are on again.": "Reminders are off. No task will remind you until they are on again.",
+  "Reminders are on.": "Reminders are on.",
   "Remove": "Remove",
   "Repeats": "Repeats",
   "Replace": "Replace",
@@ -142,6 +177,10 @@
   "Show the shortcuts": "Show the shortcuts",
   "Show the trash": "Show the trash",
   "Smart views and settings were left out: this app does not have them yet.": "Smart views and settings were left out: this app does not have them yet.",
+  "Snooze 1 hour": "Snooze 1 hour",
+  "Snooze its reminders": "Snooze its reminders",
+  "Snooze the task's reminders": "Snooze the task's reminders",
+  "Snoozed until %1": "Snoozed until %1",
   "Subtasks": "Subtasks",
   "Tags, separated by commas": "Tags, separated by commas",
   "Tasks": "Tasks",
@@ -165,8 +204,12 @@
   "Trash": "Trash",
   "Trash %1": "Trash %1",
   "Trash is empty": "Trash is empty",
+  "Turn reminders off": "Turn reminders off",
+  "Turn reminders on": "Turn reminders on",
   "Type a title first": "Type a title first",
   "Undo": "Undo",
+  "Until next week": "Until next week",
+  "Until tomorrow": "Until tomorrow",
   "Urgent": "Urgent",
   "Urgent and important": "Urgent and important",
   "Urgent, not important": "Urgent, not important",
@@ -175,5 +218,6 @@
   "Write the date as year-month-day, like 2026-12-31": "Write the date as year-month-day, like 2026-12-31",
   "Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.": "Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.",
   "Write the time on the 24-hour clock, like 14:30": "Write the time on the 24-hour clock, like 14:30",
-  "Your tasks could not be opened: %1": "Your tasks could not be opened: %1"
+  "Your tasks could not be opened: %1": "Your tasks could not be opened: %1",
+  "the desktop's notification service can't be reached": "the desktop's notification service can't be reached"
 }

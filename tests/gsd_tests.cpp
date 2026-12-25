@@ -1,3 +1,6 @@
+#include <QDBusConnection>
+#include <QDBusError>
+#include <QDBusServer>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -20,8 +23,12 @@
 #include "backup.h"
 #include "captureparser.h"
 #include "duedate.h"
+#include "desktopnotifier.h"
 #include "filepicker.h"
+#include "notifier.h"
 #include "recurrence.h"
+#include "reminder.h"
+#include "reminders.h"
 #include "shelfmodel.h"
 #include "task.h"
 #include "tasklistmodel.h"
@@ -129,6 +136,51 @@ public:
     QUrl answer;
     QUrl suggested;
     int asked = 0;
+};
+
+// A notifier that keeps what it was asked to show, and presses a reminder's
+// buttons when a test says so.
+class RecordingNotifier : public Notifier {
+public:
+    struct Shown {
+        QString taskId;
+        QString title;
+        QString body;
+        QStringList actions;
+    };
+    void show(const QString &taskId, const QString &title, const QString &body, const QList<Action> &actions) override {
+        QStringList keys;
+        for (const Action &action : actions)
+            keys << action.key;
+        shown << Shown{taskId, title, body, keys};
+    }
+    void withdraw(const QString &taskId) override { withdrawn << taskId; }
+    QList<Shown> shown;
+    QStringList withdrawn;
+};
+
+// The desktop's notification service as a test sees it: the same methods
+// and signals, on a connection of the test's own.
+class StandInNotifications : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.Notifications")
+
+public:
+    QList<QVariantList> notified;
+    QList<uint> closed;
+
+public slots:
+    uint Notify(const QString &app, uint replaces, const QString &icon, const QString &summary, const QString &body,
+                const QStringList &actions, const QVariantMap &hints, int timeout) {
+        notified << QVariantList{app, replaces, icon, summary, body, actions, hints, timeout};
+        return replaces != 0 ? replaces : 40 + static_cast<uint>(notified.size());
+    }
+    void CloseNotification(uint id) { closed << id; }
+
+signals:
+    void ActionInvoked(uint id, const QString &action);
+    void NotificationClosed(uint id, uint reason);
+    void ActivationToken(uint id, const QString &token);
 };
 
 // The app's own English for as long as it lives: counted strings take their
@@ -980,6 +1032,301 @@ private slots:
         QCOMPARE(backend.taskCount(), 0);
     }
 
+    void theStoreKeepsHowThisDeviceReminds() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        QDateTime clock = QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs);
+        QString id;
+        {
+            TaskStore store(path, [&] { return clock; });
+            QVERIFY(store.reminderSettings().enabled);
+            QCOMPARE(store.reminderSettings().defaultReminder, 15);
+            QVERIFY(!store.reminderSettings().quietStart.isValid());
+            // A new task is written with the default offset, as a number.
+            const Task added = *store.add(taskOf("", "Remind me"));
+            id = added.id;
+            QCOMPARE(added.notifyBefore, std::optional<int>(15));
+            QCOMPARE(added.toJson().value("notifyBefore").toInt(-1), 15);
+
+            ReminderSettings settings;
+            settings.enabled = false;
+            settings.defaultReminder = 60;
+            settings.setQuietHours("22:00", "07:00");
+            store.setReminderSettings(settings);
+            // The task that has an offset keeps it; the next new one takes
+            // the new default.
+            QCOMPARE(store.task(id)->notifyBefore, std::optional<int>(15));
+            QCOMPARE(store.add(taskOf("", "Later"))->notifyBefore, std::optional<int>(60));
+
+            // A reminder that was shown is this device's note to itself:
+            // the task does not count as changed.
+            clock = clock.addSecs(600);
+            QVERIFY(store.markReminderSent(id));
+            QVERIFY(store.task(id)->notificationSent);
+            QCOMPARE(store.task(id)->lastNotificationAt, clock);
+            QCOMPARE(store.task(id)->updatedAt, added.updatedAt);
+            QVERIFY(!store.markReminderSent("nope"));
+
+            // A snooze is a year at most, and an invalid time ends it.
+            QCOMPARE(store.snooze(id, clock.addSecs(3600))->snoozedUntil, clock.addSecs(3600));
+            QCOMPARE(store.snooze(id, clock.addYears(3))->snoozedUntil, clock.addDays(365));
+            QVERIFY(!store.snooze(id, {})->snoozedUntil.isValid());
+            QVERIFY(!store.snooze("nope", clock).has_value());
+        }
+        TaskStore store(path, [&] { return clock; });
+        QVERIFY(!store.reminderSettings().enabled);
+        QCOMPARE(store.reminderSettings().defaultReminder, 60);
+        QCOMPARE(store.reminderSettings().quietStart, QTime(22, 0));
+        QCOMPARE(store.reminderSettings().quietEnd, QTime(7, 0));
+        QVERIFY(store.task(id)->notificationSent);
+    }
+
+    void aReminderIsShownWhenItsTimeComes() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        RecordingNotifier notifier;
+        Backend backend(&store, nullptr, &notifier);
+        QStringList notices, problems, opened;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        connect(&backend, &Backend::problem, this, [&](const QString &text) { problems << text; });
+        connect(&backend, &Backend::reminderOpened, this, [&](const QString &id) { opened << id; });
+
+        QCOMPARE(backend.capture("Call the bank"), QString());
+        const QString id = backend.selectedId();
+        QCOMPARE(backend.capture("Something else"), QString());
+        // Due at 15:00 with half an hour's warning: the reminder is for 14:30.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-24"}, {"dueTime", "15:00"}, {"reminder", 30},
+                                        {"note", "Ask about the fee\nand the card"}}),
+                 QString());
+        const Task planned = *store.task(id);
+        QCOMPARE(planned.notifyBefore, std::optional<int>(30));
+        auto to = [&](const QString &time) {
+            clock = QDateTime::fromString("2026-12-24T" + time + ":00.000Z", Qt::ISODateWithMs);
+            backend.checkDay();
+        };
+        to("14:29");
+        QVERIFY(notifier.shown.isEmpty());
+        to("14:30");
+        QCOMPARE(notifier.shown.size(), 1);
+        QCOMPARE(notifier.shown.first().taskId, id);
+        QCOMPARE(notifier.shown.first().title, QString("Call the bank"));
+        // It says when the task is due, and the first line of its note.
+        QVERIFY2(notifier.shown.first().body.startsWith("Due at "), qPrintable(notifier.shown.first().body));
+        QVERIFY(notifier.shown.first().body.endsWith("\nAsk about the fee"));
+        QCOMPARE(notifier.shown.first().actions, (QStringList{"default", "complete", "snooze"}));
+        QCOMPARE(notices.last(), QString("Reminder: Call the bank"));
+        QVERIFY(store.task(id)->notificationSent);
+        QCOMPARE(store.task(id)->lastNotificationAt, clock);
+        QCOMPARE(store.task(id)->updatedAt, planned.updatedAt);
+        // Shown once: another look, and a later one, show nothing more.
+        to("14:30");
+        to("14:50");
+        QCOMPARE(notifier.shown.size(), 1);
+
+        // Snoozed from the reminder, it comes back in an hour, and the
+        // task's row says so meanwhile.
+        emit notifier.chosen(id, "snooze");
+        QCOMPARE(store.task(id)->snoozedUntil, clock.addSecs(3600));
+        QVERIFY(notices.last().contains("is snoozed until"));
+        auto snoozedRow = [&] {
+            auto *list = qobject_cast<TaskListModel *>(backend.quadrants().at(3));
+            return list->data(list->index(list->indexOf(id)), TaskListModel::SnoozedUntilRole).toDouble();
+        };
+        QCOMPARE(snoozedRow(), double(clock.addSecs(3600).toMSecsSinceEpoch()));
+        QCOMPARE(backend.snoozeOptions(id).size(), 7);
+        QCOMPARE(backend.snoozeOptions(id).last().toMap().value("minutes").toInt(), 0);
+        to("15:49");
+        QCOMPARE(notifier.shown.size(), 1);
+        to("15:50");
+        QCOMPARE(notifier.shown.size(), 2);
+        QCOMPARE(snoozedRow(), 0.0);
+        QCOMPARE(backend.snoozeOptions(id).size(), 6);
+
+        // Pressed, it brings the task up in the window.
+        emit notifier.chosen(id, "default");
+        QCOMPARE(opened, QStringList{id});
+        QCOMPARE(backend.selectedId(), id);
+        // Completed from the reminder, the task is done, and that undoes.
+        QVERIFY(notifier.withdrawn.isEmpty());
+        emit notifier.chosen(id, "complete");
+        QVERIFY(store.task(id)->completed);
+        QCOMPARE(notifier.withdrawn, QStringList{id});
+        backend.undo();
+        QVERIFY(!store.task(id)->completed);
+        // A button for a task that is gone does nothing.
+        emit notifier.chosen("nope", "complete");
+
+        // What goes wrong showing one is said in the window.
+        QVERIFY(problems.isEmpty());
+        emit notifier.failed("nobody answered");
+        QCOMPARE(problems.last(), QString("A reminder could not be shown: nobody answered"));
+    }
+
+    void aChangedTaskIsRemindedOfAfresh() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        RecordingNotifier notifier;
+        Backend backend(&store, nullptr, &notifier);
+        auto to = [&](const QString &when) {
+            clock = QDateTime::fromString(when + ":00.000Z", Qt::ISODateWithMs);
+            backend.checkDay();
+        };
+        QCOMPARE(backend.capture("Pay the rent"), QString());
+        const QString id = backend.selectedId();
+
+        // A day with no time reminds at nine that morning, whatever the
+        // offset under a day.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-25"}}), QString());
+        QCOMPARE(backend.task(id).value("reminder").toInt(), 15);
+        to("2026-12-25T08:59");
+        QVERIFY(notifier.shown.isEmpty());
+        to("2026-12-25T09:00");
+        QCOMPARE(notifier.shown.size(), 1);
+        QCOMPARE(notifier.shown.last().body, QString("Due today"));
+
+        // Moved to another day, it is reminded of again; saved with nothing
+        // moved, it is not.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-26"}, {"dueTime", "10:00"}}), QString());
+        QVERIFY(!store.task(id)->notificationSent);
+        to("2026-12-26T09:45");
+        QCOMPARE(notifier.shown.size(), 2);
+        QCOMPARE(saveWith(backend, id, {{"title", "Pay the rent today"}}), QString());
+        QVERIFY(store.task(id)->notificationSent);
+        // A new offset asks again as well.
+        QCOMPARE(saveWith(backend, id, {{"reminder", 5}}), QString());
+        QVERIFY(!store.task(id)->notificationSent);
+        to("2026-12-26T09:55");
+        QCOMPARE(notifier.shown.size(), 3);
+
+        // No reminder switches the task's off and keeps the offset for the
+        // day it is switched back on.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-27"}, {"reminder", -1}}), QString());
+        QVERIFY(!store.task(id)->notificationEnabled);
+        QCOMPARE(store.task(id)->notifyBefore, std::optional<int>(5));
+        QCOMPARE(backend.task(id).value("reminder").toInt(), -1);
+        to("2026-12-27T11:00");
+        QCOMPARE(notifier.shown.size(), 3);
+
+        // An offset from another app is offered as it is, between the others.
+        Task odd = *store.task(id);
+        odd.notifyBefore = 45;
+        odd.notificationEnabled = true;
+        QVERIFY(store.update(odd).has_value());
+        QStringList offered;
+        for (const QVariant &option : backend.task(id).value("reminderOptions").toList())
+            offered << option.toMap().value("minutes").toString();
+        QCOMPARE(offered, (QStringList{"-1", "0", "5", "15", "30", "45", "60", "120", "1440"}));
+        QCOMPARE(backend.reminderLabel(-1), QString("No reminder"));
+        QCOMPARE(backend.reminderLabel(0), QString("At the due time"));
+        QCOMPARE(backend.reminderLabel(1), QString("1 minute before"));
+        QCOMPARE(backend.reminderLabel(45), QString("45 minutes before"));
+        QCOMPARE(backend.reminderLabel(60), QString("1 hour before"));
+        QCOMPARE(backend.reminderLabel(2880), QString("2 days before"));
+
+        // With reminders off for the device, nothing is shown, and a task
+        // that comes due meanwhile is not shown late when they come back.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-28"}, {"dueTime", "10:00"}, {"reminder", 0}}), QString());
+        backend.setRemindersOn(false);
+        QVERIFY(!backend.remindersOn());
+        to("2026-12-28T10:00");
+        QCOMPARE(notifier.shown.size(), 3);
+        to("2026-12-28T13:00");
+        backend.setRemindersOn(true);
+        QCOMPARE(notifier.shown.size(), 3);
+
+        // A snooze is undone like any other change, and ended on request.
+        backend.snooze(id, 180);
+        QCOMPARE(store.task(id)->snoozedUntil, clock.addSecs(3 * 3600));
+        backend.snooze(id, 0);
+        QVERIFY(!store.task(id)->snoozedUntil.isValid());
+        backend.undo();
+        QCOMPARE(store.task(id)->snoozedUntil, clock.addSecs(3 * 3600));
+    }
+
+    void remindersGoToTheDesktopsNotificationService() {
+        // A connection between the two ends alone, with no bus in between,
+        // so this runs wherever the tests do.
+        QTemporaryDir dir;
+        QDBusServer server("unix:tmpdir=" + dir.path());
+        QVERIFY2(server.isConnected(), qPrintable(server.lastError().message()));
+        StandInNotifications desktop;
+        std::optional<QDBusConnection> serverSide;
+        connect(&server, &QDBusServer::newConnection, this, [&](const QDBusConnection &connection) {
+            serverSide = connection;
+            QVERIFY(serverSide->registerObject("/org/freedesktop/Notifications", &desktop,
+                                               QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
+        });
+        QDBusConnection client = QDBusConnection::connectToPeer(server.address(), "gsd-test-notifications");
+        QVERIFY2(client.isConnected(), qPrintable(client.lastError().message()));
+        QTRY_VERIFY(serverSide.has_value());
+
+        DesktopNotifier notifier(client, QString());
+        QList<QStringList> chosen;
+        QStringList failures;
+        connect(&notifier, &Notifier::chosen, this,
+                [&](const QString &id, const QString &action) { chosen << QStringList{id, action}; });
+        connect(&notifier, &Notifier::failed, this, [&](const QString &reason) { failures << reason; });
+
+        notifier.show("task-one", "Call the bank", "Due at 3:00 PM",
+                      {{"default", "Open"}, {"complete", "Complete"}, {"snooze", "Snooze 1 hour"}});
+        QTRY_COMPARE(desktop.notified.size(), 1);
+        const QVariantList first = desktop.notified.first();
+        QCOMPARE(first[0].toString(), QString("GSD"));
+        QCOMPARE(first[1].toUInt(), 0u);
+        QCOMPARE(first[2].toString(), QString("gsd"));
+        QCOMPARE(first[3].toString(), QString("Call the bank"));
+        QCOMPARE(first[4].toString(), QString("Due at 3:00 PM"));
+        QCOMPARE(first[5].toStringList(),
+                 (QStringList{"default", "Open", "complete", "Complete", "snooze", "Snooze 1 hour"}));
+        QCOMPARE(first[6].toMap().value("desktop-entry").toString(), QString("gsd"));
+        QCOMPARE(first[7].toInt(), -1);
+
+        // Only our own reminders' buttons are heard, and each is matched
+        // back to its task.
+        emit desktop.ActionInvoked(7, "complete");
+        emit desktop.ActionInvoked(41, "snooze");
+        QTRY_COMPARE(chosen.size(), 1);
+        QCOMPARE(chosen.first(), (QStringList{"task-one", "snooze"}));
+
+        // Shown again, it takes the place of the one that is up.
+        notifier.show("task-one", "Call the bank", "Due at 3:00 PM", {});
+        QTRY_COMPARE(desktop.notified.size(), 2);
+        QCOMPARE(desktop.notified.last()[1].toUInt(), 41u);
+
+        // The token that comes with a press lets the window come forward.
+        qunsetenv("XDG_ACTIVATION_TOKEN");
+        emit desktop.ActivationToken(41, "token-for-us");
+        emit desktop.ActionInvoked(41, "default");
+        QTRY_COMPARE(chosen.size(), 2);
+        QCOMPARE(qgetenv("XDG_ACTIVATION_TOKEN"), QByteArray("token-for-us"));
+        qunsetenv("XDG_ACTIVATION_TOKEN");
+
+        // Withdrawn, it is closed there; closed there, it is forgotten here.
+        notifier.withdraw("task-one");
+        QTRY_COMPARE(desktop.closed, QList<uint>{41});
+        notifier.withdraw("task-one");
+        notifier.show("task-two", "Pay the rent", "Due today", {});
+        QTRY_COMPARE(desktop.notified.size(), 3);
+        const uint second = 43;
+        emit desktop.NotificationClosed(second, 2);
+        emit desktop.ActionInvoked(second, "complete");
+        QTest::qWait(100);
+        QCOMPARE(chosen.size(), 2);
+        QCOMPARE(desktop.closed.size(), 1);
+        QVERIFY(failures.isEmpty());
+
+        // With nobody there to show it, the reminder says so.
+        QDBusConnection::disconnectFromPeer("gsd-test-notifications");
+        DesktopNotifier alone(QDBusConnection("gsd-test-nobody"), QString());
+        connect(&alone, &Notifier::failed, this, [&](const QString &reason) { failures << reason; });
+        alone.show("task-one", "Call the bank", "", {});
+        QTRY_COMPARE(failures.size(), 1);
+    }
+
     void aStoreThatWillNotOpenIsSaid() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("gsd.sqlite"), "this is not a database, and it is long enough to be read as one"));
@@ -1310,14 +1657,97 @@ private slots:
                 const QString set = isoDate(DueTime::atTime(due, time, zone));
                 QVERIFY2(set == expect.value("due").toString(), name + " gave " + set.toUtf8());
             } else {
-                // Reminders are the rest of the corpus, and this app has none
-                // yet. A new kind of case must be run or named here.
+                // Reminders are the rest of the corpus. A new kind of case
+                // fails here until it is run.
                 QVERIFY2(op == "timedReminderFire" || op == "allDayReminderFire", name);
-                continue;
+                // Each kind says which sort of due date it is about.
+                QVERIFY2(DueTime::timeOf(due, zone).has_value() == (op == "timedReminderFire"), name);
+                Task task = taskOf("remind-1", "Remind me");
+                task.dueDate = due;
+                if (!c.value("notifyBefore").isNull())
+                    task.notifyBefore = c.value("notifyBefore").toInt();
+                if (!c.value("snoozedUntil").isNull() && !c.value("snoozedUntil").isUndefined())
+                    task.snoozedUntil = parseIsoDate(c.value("snoozedUntil").toString());
+                ReminderSettings settings;
+                settings.defaultReminder = c.value("defaultReminder").toInt();
+                settings.setQuietHours(c.value("quietHoursStart").toString(), c.value("quietHoursEnd").toString());
+                const auto fire = ReminderPlanner::fireTime(task, settings, parseIsoDate(c.value("now").toString()), zone);
+                const QString got = fire ? isoDate(*fire) : QString();
+                QVERIFY2(got == expect.value("fire").toString(), name + " gave " + got.toUtf8());
             }
             ++ran;
         }
-        QCOMPARE(ran, 66);
+        QCOMPARE(ran, 118);
+    }
+
+    void remindersAreForTasksThatStillWantOne() {
+        const QTimeZone zone("America/Chicago");
+        const QDateTime now = parseIsoDate("2026-09-24T12:00:00.000Z");
+        ReminderSettings settings;
+        Task task = taskOf("remind-1", "Remind me");
+        task.dueDate = parseIsoDate("2026-09-24T20:30:00.000Z");
+        task.notifyBefore = 30;
+        const QDateTime planned = parseIsoDate("2026-09-24T20:00:00.000Z");
+        QCOMPARE(ReminderPlanner::fireTime(task, settings, now, zone), std::optional<QDateTime>(planned));
+
+        // No due date, finished, saved for later, switched off for the task
+        // or for the device: none of these is reminded of.
+        for (const auto &change : std::initializer_list<std::function<void(Task &, ReminderSettings &)>>{
+                 [](Task &t, ReminderSettings &) { t.dueDate = {}; },
+                 [](Task &t, ReminderSettings &) { t.completed = true; },
+                 [&](Task &t, ReminderSettings &) { t.savedAt = now; },
+                 [](Task &t, ReminderSettings &) { t.notificationEnabled = false; },
+                 [](Task &, ReminderSettings &s) { s.enabled = false; }}) {
+            Task changed = task;
+            ReminderSettings changedSettings = settings;
+            change(changed, changedSettings);
+            QVERIFY(!ReminderPlanner::fireTime(changed, changedSettings, now, zone).has_value());
+        }
+
+        // Once reminded, that is it, unless a snooze asks again: one that
+        // outlasts the reminder's own time is then the time.
+        task.notificationSent = true;
+        QVERIFY(!ReminderPlanner::fireTime(task, settings, now, zone).has_value());
+        const QDateTime later = parseIsoDate("2026-09-24T20:10:00.000Z");
+        task.snoozedUntil = later.addSecs(3600);
+        QCOMPARE(ReminderPlanner::fireTime(task, settings, later, zone), std::optional<QDateTime>(task.snoozedUntil));
+        // A snooze that has run out asks for nothing.
+        QVERIFY(!ReminderPlanner::fireTime(task, settings, task.snoozedUntil, zone).has_value());
+
+        // Quiet hours put off a timed reminder too, over midnight as well.
+        Task night = taskOf("remind-2", "Night");
+        night.dueDate = parseIsoDate("2026-09-25T04:30:00.000Z"); // 23:30 in Chicago
+        night.notifyBefore = 0;
+        settings.setQuietHours("22:00", "07:00");
+        QCOMPARE(ReminderPlanner::fireTime(night, settings, now, zone),
+                 std::optional<QDateTime>(parseIsoDate("2026-09-25T12:00:00.000Z")));
+        // Quiet hours that do not read are off.
+        settings.setQuietHours("22:00", "late");
+        QVERIFY(!settings.quietStart.isValid());
+        QCOMPARE(ReminderPlanner::fireTime(night, settings, now, zone), std::optional<QDateTime>(night.dueDate));
+    }
+
+    void reminderOffsetsAreSaidAndOfferedAsElsewhere() {
+        auto label = [](int minutes) {
+            const ReminderLabel shape = ReminderLabel::of(minutes);
+            return QString("%1:%2").arg(shape.unit).arg(shape.count);
+        };
+        QCOMPARE(label(0), QString("%1:0").arg(ReminderLabel::AtTime));
+        QCOMPARE(label(1), QString("%1:1").arg(ReminderLabel::Minutes));
+        QCOMPARE(label(45), QString("%1:45").arg(ReminderLabel::Minutes));
+        QCOMPARE(label(60), QString("%1:1").arg(ReminderLabel::Hours));
+        QCOMPARE(label(90), QString("%1:90").arg(ReminderLabel::Minutes));
+        QCOMPARE(label(120), QString("%1:2").arg(ReminderLabel::Hours));
+        QCOMPARE(label(1440), QString("%1:1").arg(ReminderLabel::Days));
+        QCOMPARE(label(2160), QString("%1:36").arg(ReminderLabel::Hours));
+        QCOMPARE(label(2880), QString("%1:2").arg(ReminderLabel::Days));
+
+        const QList<int> presets{0, 5, 15, 30, 60, 120, 1440};
+        QCOMPARE(ReminderOptions::including(std::nullopt), presets);
+        QCOMPARE(ReminderOptions::including(30), presets);
+        // An offset from another app is offered as itself, in its place.
+        QCOMPARE(ReminderOptions::including(45), (QList<int>{0, 5, 15, 30, 45, 60, 120, 1440}));
+        QCOMPARE(Snooze::presets(), (QList<int>{15, 30, 60, 180, 1440, 10080}));
     }
 
     void duePresetsResolveOnTheLocalWeek() {
@@ -1890,7 +2320,8 @@ private slots:
         Theme theme(dir.path());
         TaskStore store(":memory:");
         AnsweringPicker picker;
-        Backend backend(&store, &picker);
+        RecordingNotifier notifier;
+        Backend backend(&store, &picker, &notifier);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -2085,7 +2516,7 @@ private slots:
         QVERIFY(palette && paletteList);
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
-        QCOMPARE(paletteList->property("count").toInt(), 11);
+        QCOMPARE(paletteList->property("count").toInt(), 12);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -2136,6 +2567,68 @@ private slots:
         QTRY_VERIFY(!importDialog->property("visible").toBool());
         QCOMPARE(backend.taskCount(), 4);
         QVERIFY(notice->property("text").toString().startsWith("2 tasks imported."));
+
+        // The editor offers a reminder once the task has a date, and Down
+        // on it picks the next one along.
+        if (store.task(id)->completed)
+            backend.toggleCompleted(id);
+        backend.select(id);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *reminder = editor->findChild<QObject *>("editorReminder");
+        QVERIFY(reminder);
+        date->setProperty("text", "");
+        QTRY_VERIFY(!reminder->property("visible").toBool());
+        date->setProperty("text", "2031-05-06");
+        QTRY_VERIFY(reminder->property("visible").toBool());
+        QCOMPARE(reminder->property("currentValue").toInt(), 15);
+        QCOMPARE(reminder->property("displayText").toString(), QString("Reminder: 15 minutes before"));
+        QVERIFY(QMetaObject::invokeMethod(reminder, "forceActiveFocus"));
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(reminder->property("currentValue").toInt(), 30);
+        snap(window, "editor-reminder");
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(store.task(id)->notifyBefore, std::optional<int>(30));
+        QVERIFY(store.task(id)->notificationEnabled);
+
+        // Z asks how long to snooze, and a number answers: 3 is an hour.
+        auto *snoozeMenu = window->findChild<QObject *>("snooze");
+        QVERIFY(snoozeMenu);
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(snoozeMenu->property("opened").toBool());
+        auto *snoozeList = snoozeMenu->findChild<QObject *>("snoozeList");
+        QCOMPARE(snoozeList->property("count").toInt(), 6);
+        QTRY_VERIFY(snoozeList->property("activeFocus").toBool());
+        snap(window, "snooze");
+        const QDateTime before = store.currentTime();
+        QTest::keyClick(window, Qt::Key_3);
+        QTRY_VERIFY(!snoozeMenu->property("visible").toBool());
+        const QDateTime until = store.task(id)->snoozedUntil;
+        QVERIFY(until >= before.addSecs(3600) && until <= store.currentTime().addSecs(3600));
+        // Snoozed, it can be woken: the last row, reached with the arrows.
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(snoozeMenu->property("opened").toBool());
+        QCOMPARE(snoozeList->property("count").toInt(), 7);
+        QTRY_VERIFY(snoozeList->property("activeFocus").toBool());
+        for (int i = 0; i < 6; ++i)
+            QTest::keyClick(window, i % 2 ? Qt::Key_J : Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!snoozeMenu->property("visible").toBool());
+        QVERIFY(!store.task(id)->snoozedUntil.isValid());
+        // Escape leaves it alone.
+        QTest::keyClick(window, Qt::Key_Z);
+        QTRY_VERIFY(snoozeMenu->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!snoozeMenu->property("visible").toBool());
+        QVERIFY(!store.task(id)->snoozedUntil.isValid());
+
+        // A reminder that is pressed brings its task up in the matrix.
+        QTest::keyClick(window, Qt::Key_T);
+        QCOMPARE(window->property("mode").toInt(), 2);
+        emit notifier.chosen(id, "default");
+        QCOMPARE(window->property("mode").toInt(), 0);
+        QCOMPARE(backend.selectedId(), id);
 
         // Space completes the task and A puts it away; the footer counts it.
         auto *archive = qobject_cast<ShelfModel *>(backend.archived());

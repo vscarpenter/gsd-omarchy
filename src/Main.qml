@@ -34,7 +34,7 @@ ApplicationWindow {
     // Single-key shortcuts are off while a text field has the keyboard, or
     // typing a title would complete and delete tasks.
     readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
-                                   || importDialog.opened || confirmDialog.opened
+                                   || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
 
@@ -57,6 +57,16 @@ ApplicationWindow {
     // Takes the language so the digits follow a switch of it.
     function digits(count, language) {
         return count.toLocaleString(Qt.locale(), 'f', 0)
+    }
+    Connections {
+        target: backend
+        // The reminder for a task was pressed: the task is selected by
+        // now, and the window comes forward with the matrix showing.
+        function onReminderOpened(id) {
+            if (!win.asking)
+                win.show(0)
+            win.requestActivate()
+        }
     }
     function startImport() {
         captureProblem.text = ""
@@ -87,6 +97,7 @@ ApplicationWindow {
     Shortcut { sequences: ["Return", "Enter", "E"]; enabled: win.inMatrix && win.hasSelection; onActivated: editor.openFor(backend.selectedId) }
     Shortcut { sequences: ["Delete", "D"]; enabled: win.inMatrix && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
     Shortcut { sequence: "A"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.archive(backend.selectedId) }
+    Shortcut { sequence: "Z"; enabled: win.inMatrix && win.hasSelection; onActivated: snoozeMenu.openFor(backend.selectedId) }
     Shortcut { sequences: ["Up", "K"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, -1) }
     Shortcut { sequences: ["Down", "J"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, 1) }
     // Left and right follow the screen, so they swap when the window mirrors.
@@ -352,6 +363,9 @@ ApplicationWindow {
         property Item focusBefore: null
         readonly property bool wide: width >= 720
 
+        // The reminder: minutes before the due time, or -1 for none.
+        property int reminder: -1
+        property var reminderOptions: []
         function draft() {
             const rows = []
             for (let i = 0; i < subtasks.count; ++i) {
@@ -360,7 +374,7 @@ ApplicationWindow {
             }
             return { title: titleField.text, note: noteField.text, urgent: urgentBox.checked,
                      important: importantBox.checked, tags: tagsField.text, dueDate: dateField.text,
-                     dueTime: timeField.text, recurrence: recurrence, subtasks: rows,
+                     dueTime: timeField.text, reminder: reminder, recurrence: recurrence, subtasks: rows,
                      typedSubtask: subtaskField.text }
         }
         function openFor(id) {
@@ -376,6 +390,8 @@ ApplicationWindow {
             dateField.text = task.dueDate
             timeField.text = task.dueTime
             recurrence = task.recurrence
+            reminderOptions = task.reminderOptions
+            reminder = task.reminder
             subtasks.clear()
             for (const subtask of task.subtasks)
                 subtasks.append({ subtaskId: subtask.id, title: subtask.title, completed: subtask.completed })
@@ -619,6 +635,29 @@ ApplicationWindow {
                             on: dateField.text.trim() === backend.duePresets[2]
                             onClicked: dateField.text = backend.duePresets[2]
                         }
+                    }
+
+                    // A reminder needs a time to count back from, so it is
+                    // offered once there is a date.
+                    ComboBox {
+                        id: reminderBox
+                        objectName: "editorReminder"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        visible: dateField.text.trim() !== ""
+                        model: editor.reminderOptions
+                        textRole: "label"
+                        valueRole: "minutes"
+                        displayText: backend.remindersOn ? qsTr("Reminder: %1").arg(currentText)
+                                                         : qsTr("Reminder: %1 (reminders are off)").arg(currentText)
+                        Material.roundedScale: theme.radius
+                        // Follows the task when it is opened, and is the
+                        // one to say when a choice is made.
+                        readonly property int wanted: editor.reminder
+                        function follow() { currentIndex = indexOfValue(editor.reminder) }
+                        onWantedChanged: follow()
+                        onModelChanged: follow()
+                        onActivated: editor.reminder = currentValue
                     }
 
                     Label {
@@ -1022,6 +1061,114 @@ ApplicationWindow {
         }
     }
 
+    // How long to hold a task's reminders: a short list, picked with the
+    // arrows and Enter, or by its number.
+    Popup {
+        id: snoozeMenu
+        objectName: "snooze"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(360, win.width - 64)
+        modal: true
+        focus: true
+        padding: 12
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        property string taskId: ""
+        property var options: []
+
+        function openFor(id) {
+            taskId = id
+            options = backend.snoozeOptions(id)
+            snoozeList.currentIndex = 0
+            open()
+        }
+        function pick(row) {
+            if (row < 0 || row >= options.length)
+                return
+            const minutes = options[row].minutes
+            close()
+            backend.snooze(taskId, minutes)
+        }
+        onOpened: snoozeList.forceActiveFocus()
+        onClosed: matrix.forceActiveFocus()
+
+        contentItem: ColumnLayout {
+            spacing: 6
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                text: qsTr("Snooze its reminders")
+                font.bold: true
+            }
+            ListView {
+                id: snoozeList
+                objectName: "snoozeList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: contentHeight
+                model: snoozeMenu.options
+                focus: true
+                interactive: false
+                keyNavigationEnabled: true
+                Keys.onReturnPressed: snoozeMenu.pick(currentIndex)
+                Keys.onEnterPressed: snoozeMenu.pick(currentIndex)
+                Keys.onSpacePressed: snoozeMenu.pick(currentIndex)
+                // J and K move as the arrows do, and a number picks its row.
+                Keys.onPressed: event => {
+                    if (event.key === Qt.Key_J) {
+                        incrementCurrentIndex()
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_K) {
+                        decrementCurrentIndex()
+                        event.accepted = true
+                    } else if (event.key >= Qt.Key_1 && event.key <= Qt.Key_9) {
+                        snoozeMenu.pick(event.key - Qt.Key_1)
+                        event.accepted = true
+                    }
+                }
+                delegate: Rectangle {
+                    id: snoozeRow
+                    required property int index
+                    required property var modelData
+                    width: ListView.view.width
+                    height: 38
+                    radius: Math.min(4, theme.radius)
+                    color: ListView.isCurrentItem ? Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g,
+                                                                                    theme.foreground.b, 0.12))
+                                                  : "transparent"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 12
+                        Label {
+                            // One width for every digit, so the names line up.
+                            Layout.preferredWidth: 14
+                            text: win.digits(snoozeRow.index + 1, translator.language)
+                            color: theme.accent
+                            font.bold: true
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: snoozeRow.modelData.label
+                            elide: Text.ElideRight
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: snoozeMenu.pick(snoozeRow.index)
+                    }
+                }
+            }
+        }
+    }
+
     // The command palette: every task still to do, and every command.
     Popup {
         id: commandPalette
@@ -1050,6 +1197,7 @@ ApplicationWindow {
             { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
+            { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
             { key: "help", label: qsTr("Show the shortcuts"), keys: "?" },
             { key: "quit", label: qsTr("Quit"), keys: "Q" }
         ]
@@ -1080,6 +1228,8 @@ ApplicationWindow {
                 } else if (ref === "new") {
                     win.mode = 0
                     captureField.forceActiveFocus()
+                } else if (ref === "reminders") {
+                    backend.remindersOn = !backend.remindersOn
                 } else if (ref === "archiveDone") {
                     backend.archiveCompleted()
                 } else if (ref === "matrix") {
@@ -1264,6 +1414,7 @@ ApplicationWindow {
                     { keys: "Ctrl+S", action: qsTr("Save the task being edited") },
                     { keys: "1 2 3 4", action: qsTr("Move the task to a quadrant") },
                     { keys: "Delete", action: qsTr("Delete the task") },
+                    { keys: "Z", action: qsTr("Snooze the task's reminders") },
                     { keys: "A", action: qsTr("Archive the completed task") },
                     { keys: "Shift+A", action: qsTr("Show the archive") },
                     { keys: "T", action: qsTr("Show the trash") },

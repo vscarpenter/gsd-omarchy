@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -40,8 +41,10 @@ TaskStore::TaskStore(const QString &path, Clock clock, QObject *parent)
         return;
     }
     m_open = migrate() && load();
-    if (m_open)
+    if (m_open) {
+        loadReminderSettings();
         purgeTrash();
+    }
 }
 
 TaskStore::~TaskStore() {
@@ -161,6 +164,8 @@ std::optional<Task> TaskStore::add(Task task) {
     if (task.id.isEmpty())
         task.id = newId();
     task.tags = TaskValidator::normalizeTags(task.tags);
+    if (!task.notifyBefore)
+        task.notifyBefore = m_reminders.defaultReminder;
     task.createdAt = task.updatedAt = currentTime();
     for (const Task &existing : m_tasks)
         if (existing.id == task.id)
@@ -185,6 +190,10 @@ std::optional<Task> TaskStore::update(Task task) {
         if (existing.id != task.id)
             continue;
         task.tags = TaskValidator::normalizeTags(task.tags);
+        // Every write stores an offset: with none, another app would read
+        // the task as reminding at the due time.
+        if (!task.notifyBefore)
+            task.notifyBefore = m_reminders.defaultReminder;
         task.createdAt = existing.createdAt;
         task.updatedAt = currentTime();
         if (!TaskValidator::problem(task).isEmpty() || !write(task))
@@ -476,6 +485,55 @@ bool TaskStore::replaceContents(const StoreContents &next) {
     m_trash = next.trash;
     emit changed();
     return true;
+}
+
+void TaskStore::loadReminderSettings() {
+    const QJsonObject stored = QJsonDocument::fromJson(setting(QStringLiteral("notificationSettings")).toUtf8()).object();
+    m_reminders = {};
+    m_reminders.enabled = stored.value(QStringLiteral("enabled")).toBool(true);
+    const int minutes = stored.value(QStringLiteral("defaultReminder")).toInt(15);
+    m_reminders.defaultReminder = minutes >= 0 ? minutes : 15;
+    m_reminders.setQuietHours(stored.value(QStringLiteral("quietHoursStart")).toString(),
+                              stored.value(QStringLiteral("quietHoursEnd")).toString());
+}
+
+void TaskStore::setReminderSettings(const ReminderSettings &settings) {
+    QJsonObject stored{{QStringLiteral("enabled"), settings.enabled},
+                       {QStringLiteral("defaultReminder"), settings.defaultReminder}};
+    if (settings.quietStart.isValid() && settings.quietEnd.isValid()) {
+        stored[QStringLiteral("quietHoursStart")] = settings.quietStart.toString(QStringLiteral("HH:mm"));
+        stored[QStringLiteral("quietHoursEnd")] = settings.quietEnd.toString(QStringLiteral("HH:mm"));
+    }
+    setSetting(QStringLiteral("notificationSettings"), QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)));
+    loadReminderSettings();
+    emit changed();
+}
+
+bool TaskStore::markReminderSent(const QString &id) {
+    if (!m_open)
+        return false;
+    for (Task &existing : m_tasks) {
+        if (existing.id != id)
+            continue;
+        Task sent = existing;
+        sent.notificationSent = true;
+        sent.lastNotificationAt = currentTime();
+        if (!write(sent))
+            return false;
+        existing = sent;
+        emit changed();
+        return true;
+    }
+    return false;
+}
+
+std::optional<Task> TaskStore::snooze(const QString &id, const QDateTime &until) {
+    auto current = task(id);
+    if (!current)
+        return std::nullopt;
+    const QDateTime longest = currentTime().addDays(Snooze::maxDays);
+    current->snoozedUntil = until.isValid() ? std::min(until.toUTC(), longest) : QDateTime();
+    return update(*current);
 }
 
 QString TaskStore::setting(const QString &key, const QString &fallback) const {

@@ -32,6 +32,7 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Enter` or `E` | Edit the task |
 | `1` `2` `3` `4` | Move the task to a quadrant |
 | `Delete` or `D` | Delete the task |
+| `Z` | Snooze the task's reminders |
 | `A` | Archive the completed task |
 | `Shift+A` | Show the archive |
 | `T` | Show the trash |
@@ -61,8 +62,17 @@ In either, `Up` and `Down` move along the list, `R` restores the task as it was,
 `Enter` on a task opens it: title, note, quadrant and tags on one side; due date, repeat and subtasks on the other. `Ctrl+S` saves, and `Esc` asks before it throws changes away.
 
 - **Due date.** Type it as `2026-12-31`, step it a day with `Up` and `Down`, or pick Today, This week (its Friday) or Next week (its Monday). Add a time as `14:30`, or leave it empty for all day. The task's row then says Overdue, Due today, Due tomorrow or Due in so many days.
+- **Reminder.** Once there is a date: none, at the due time, or 5, 15 or 30 minutes, 1 or 2 hours, or a day before. A new task starts at 15 minutes.
 - **Repeats.** Daily, weekly or monthly. Completing a task that repeats adds the next one, due a day, a week or a month on, with its subtasks to do again. The finished one stays as history, and one `Ctrl+Z` takes back both.
 - **Subtasks.** Type one and press `Enter`. On a subtask, `Space` ticks it, `Alt+Up` and `Alt+Down` move it, and `Delete` removes it. The task's row shows how many are done.
+
+## Reminders
+
+A task with a due date reminds you through the desktop's notifications, with buttons to complete it or snooze it an hour; pressing the reminder brings the task up. A task due at a time reminds that long before it. A task due on a day, with no time, reminds at 9:00 that morning, or 9:00 a day earlier for each whole day of warning. The rules are the ones the other GSD apps follow, checked against the same cases.
+
+`Z` snoozes the selected task: 15 or 30 minutes, 1 or 3 hours, until tomorrow or next week. Its row says until when, and `Z` again can end the snooze. "Turn reminders off" in the command palette silences all of them.
+
+Reminders are shown while GSD is running. One whose time passes while it is closed is not shown late; the task's row says Overdue or Due today instead.
 
 ## Backups
 
@@ -77,13 +87,13 @@ A row that cannot be read is left out and counted; it never costs the rest of th
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, reminders and snooze, the command palette, and import and export.
 
-Not here yet: reminders, dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: reminders while the app is closed, quiet hours and the default reminder as settings, dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 
-The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus, the due-time corpus (its 66 date and time cases; the reminder cases wait for reminders), and three backup files, which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
+The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus, the due-time corpus (all 118 cases: 66 for dates and times, 52 for when a reminder fires), and three backup files, which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
 
 ## Building
 

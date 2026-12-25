@@ -25,6 +25,16 @@ Rectangle {
 
     // How far off a due date is, with its time of day when it has one. What
     // is overdue only says so. Takes the language as digits() does.
+    // Until when a task's reminders are held: the time when that is today,
+    // and the day otherwise. Takes the language as digits() does.
+    function snoozeText(until, language) {
+        if (until <= 0)
+            return ""
+        const end = new Date(until)
+        const sameDay = end.toDateString() === new Date().toDateString()
+        return qsTr("Snoozed until %1").arg(sameDay ? end.toLocaleTimeString(Qt.locale(), Locale.ShortFormat)
+                                                    : end.toLocaleDateString(Qt.locale(), Locale.ShortFormat))
+    }
     function dueText(days, minutes, language) {
         if (days < 0)
             return qsTr("Overdue")
@@ -105,6 +115,7 @@ Rectangle {
                 required property string repeat
                 required property int subtasksDone
                 required property int subtaskCount
+                required property double snoozedUntil
                 readonly property bool selected: taskId === backend.selectedId
 
                 width: ListView.view.width
@@ -209,6 +220,14 @@ Rectangle {
                                 text: pane.repeatNames[row.repeat] || ""
                                 color: pane.muted
                                 font.pixelSize: 12
+                            }
+                            Label {
+                                objectName: "snoozed"
+                                visible: row.snoozedUntil > 0
+                                text: pane.snoozeText(row.snoozedUntil, translator.language)
+                                color: pane.muted
+                                font.pixelSize: 12
+                                font.italic: true
                             }
                             RowLayout {
                                 id: progress

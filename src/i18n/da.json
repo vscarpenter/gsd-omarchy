@@ -1,12 +1,34 @@
 {
+  "\"%1\" is no longer snoozed.": "\"%1\" er ikke længere udsat.",
+  "\"%1\" is snoozed until %2. Its reminders wait until then.": "\"%1\" er udsat til %2. Dens påmindelser venter til da.",
   "%1 at %2": "%1 kl. %2",
   "%Ln completed tasks archived. Ctrl+Z brings them back.": {
     "one": "%Ln fuldført opgave arkiveret. Ctrl+Z henter den tilbage.",
     "other": "%Ln fuldførte opgaver arkiveret. Ctrl+Z henter dem tilbage."
   },
+  "%Ln days before": {
+    "one": "%Ln dag før",
+    "other": "%Ln dage før"
+  },
   "%Ln days left": {
     "one": "%Ln dag tilbage",
     "other": "%Ln dage tilbage"
+  },
+  "%Ln hours": {
+    "one": "%Ln time",
+    "other": "%Ln timer"
+  },
+  "%Ln hours before": {
+    "one": "%Ln time før",
+    "other": "%Ln timer før"
+  },
+  "%Ln minutes": {
+    "one": "%Ln minut",
+    "other": "%Ln minutter"
+  },
+  "%Ln minutes before": {
+    "one": "%Ln minut før",
+    "other": "%Ln minutter før"
   },
   "%Ln rows cannot be read and will be left out.": {
     "one": "%Ln række kan ikke læses og udelades.",
@@ -34,6 +56,7 @@
   },
   "? for shortcuts": "? for genveje",
   "A note can be 600 characters at most": "En note kan højst være 600 tegn",
+  "A reminder could not be shown: %1": "En påmindelse kunne ikke vises: %1",
   "A subtask can be 100 characters at most": "En delopgave kan højst være på 100 tegn",
   "A tag can be 30 characters at most": "Et mærke kan højst være 30 tegn",
   "A task can have 20 tags at most": "En opgave kan højst have 20 mærker",
@@ -48,11 +71,13 @@
   "Archive the completed tasks": "Arkivér de fuldførte opgaver",
   "Archived \"%1\". Ctrl+Z brings it back.": "Arkiverede \"%1\". Ctrl+Z henter den tilbage.",
   "Archived %1": "Arkiveret %1",
+  "At the due time": "På forfaldstidspunktet",
   "Auto": "Auto",
   "Cancel": "Annuller",
   "Capture a new task": "Opret en ny opgave",
   "Capture a task: !! for urgent and important, ! urgent, * important, #tag": "Opret en opgave: !! for haster og vigtig, ! haster, * vigtig, #mærke",
   "Commands": "Kommandoer",
+  "Complete": "Fuldfør",
   "Complete the task, or bring it back": "Fuldfør opgaven, eller genåbn den",
   "Completed tasks are hidden": "Fuldførte opgaver er skjult",
   "Completed tasks you archive live here. A archives the one that is selected in the matrix.": "Fuldførte opgaver, du arkiverer, ligger her. A arkiverer den, der er valgt i matrixen.",
@@ -70,6 +95,9 @@
   "Discard your changes to this task?": "Vil du kassere dine ændringer i opgaven?",
   "Do First": "Gør først",
   "Done. \"%1\" repeats, so the next one was added.": "Færdig. \"%1\" gentages, så den næste er tilføjet.",
+  "Due %1": "Forfalder %1",
+  "Due %1 at %2": "Forfalder %1 kl. %2",
+  "Due at %1": "Forfalder kl. %1",
   "Due date": "Forfaldsdato",
   "Due in %Ln days": {
     "one": "Forfalder om %Ln dag",
@@ -82,6 +110,7 @@
   "Eliminate": "Fjern",
   "Empty the trash": "Tøm papirkurven",
   "Empty the trash?": "Vil du tømme papirkurven?",
+  "End the snooze": "Afslut udsættelsen",
   "Enter adds it. On a subtask, Alt+Up and Alt+Down move it and Delete removes it.": "Enter tilføjer den. På en delopgave flytter Alt+Op og Alt+Ned den, og Delete fjerner den.",
   "Export": "Eksportér",
   "Export a backup": "Eksportér en sikkerhedskopi",
@@ -108,17 +137,23 @@
   "New task": "Ny opgave",
   "Next week": "Næste uge",
   "No date": "Ingen dato",
+  "No reminder": "Ingen påmindelse",
   "Note": "Note",
   "Nothing archived yet": "Intet er arkiveret endnu",
   "Nothing here": "Intet her",
   "Nothing in this file can be restored, so nothing was replaced": "Intet i filen kan gendannes, så intet blev erstattet",
   "Nothing matches": "Intet matcher",
   "Only a completed task can be archived. Space completes this one.": "Kun en fuldført opgave kan arkiveres. Mellemrum fuldfører denne.",
+  "Open": "Åbn",
   "Overdue": "Overskredet",
   "Press N to capture your first task": "Tryk N for at oprette din første opgave",
   "Quit": "Afslut",
   "R restores the task, Delete removes it for good, and Esc goes back to the matrix.": "R gendanner opgaven, Delete fjerner den for altid, og Esc går tilbage til matrixen.",
   "Redo": "Gentag",
+  "Reminder: %1": "Påmindelse: %1",
+  "Reminder: %1 (reminders are off)": "Påmindelse: %1 (påmindelser er slået fra)",
+  "Reminders are off. No task will remind you until they are on again.": "Påmindelser er slået fra. Ingen opgave minder dig om noget, før de er slået til igen.",
+  "Reminders are on.": "Påmindelser er slået til.",
   "Remove": "Fjern",
   "Repeats": "Gentages",
   "Replace": "Erstat",
@@ -142,6 +177,10 @@
   "Show the shortcuts": "Vis genvejene",
   "Show the trash": "Vis papirkurven",
   "Smart views and settings were left out: this app does not have them yet.": "Smarte visninger og indstillinger blev udeladt: appen har dem ikke endnu.",
+  "Snooze 1 hour": "Udsæt 1 time",
+  "Snooze its reminders": "Udsæt dens påmindelser",
+  "Snooze the task's reminders": "Udsæt opgavens påmindelser",
+  "Snoozed until %1": "Udsat til %1",
   "Subtasks": "Delopgaver",
   "Tags, separated by commas": "Mærker, adskilt af kommaer",
   "Tasks": "Opgaver",
@@ -165,8 +204,12 @@
   "Trash": "Papirkurv",
   "Trash %1": "Papirkurv %1",
   "Trash is empty": "Papirkurven er tom",
+  "Turn reminders off": "Slå påmindelser fra",
+  "Turn reminders on": "Slå påmindelser til",
   "Type a title first": "Skriv en titel først",
   "Undo": "Fortryd",
+  "Until next week": "Til næste uge",
+  "Until tomorrow": "Til i morgen",
   "Urgent": "Haster",
   "Urgent and important": "Haster og er vigtig",
   "Urgent, not important": "Haster, ikke vigtig",
@@ -175,5 +218,6 @@
   "Write the date as year-month-day, like 2026-12-31": "Skriv datoen som år-måned-dag, f.eks. 2026-12-31",
   "Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.": "Skriv datoen som år-måned-dag, f.eks. 2026-12-31, og tidspunktet i 24-timers format, hvis der er et. Pil op og pil ned flytter datoen en dag.",
   "Write the time on the 24-hour clock, like 14:30": "Skriv tidspunktet i 24-timers format, f.eks. 14:30",
-  "Your tasks could not be opened: %1": "Dine opgaver kunne ikke åbnes: %1"
+  "Your tasks could not be opened: %1": "Dine opgaver kunne ikke åbnes: %1",
+  "the desktop's notification service can't be reached": "skrivebordets notifikationstjeneste kan ikke nås"
 }

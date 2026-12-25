@@ -2,6 +2,7 @@
 
 #include <QAbstractListModel>
 #include <QDate>
+#include <QDateTime>
 #include <QTimeZone>
 #include <QList>
 
@@ -31,7 +32,10 @@ public:
         // "none", "daily", "weekly" or "monthly".
         RepeatRole,
         SubtasksDoneRole,
-        SubtaskCountRole
+        SubtaskCountRole,
+        // When the task's snooze ends, in milliseconds since 1970, or 0
+        // when it is not snoozed.
+        SnoozedUntilRole
     };
 
     using QAbstractListModel::QAbstractListModel;
@@ -46,7 +50,7 @@ public:
     // The row of a task, or -1; the pane scrolls its list to the selection.
     Q_INVOKABLE int indexOf(const QString &id) const;
     // The day and zone the due dates are counted against.
-    void setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone);
+    void setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone, const QDateTime &now = {});
 
 signals:
     void countsChanged();
@@ -54,5 +58,6 @@ signals:
 private:
     QList<Task> m_tasks;
     QDate m_today;
+    QDateTime m_now;
     QTimeZone m_zone{QTimeZone::LocalTime};
 };

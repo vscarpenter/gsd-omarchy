@@ -37,7 +37,7 @@ bool before(const Task &a, const Task &b) {
 
 } // namespace
 
-Backend::Backend(TaskStore *store, FilePicker *picker, QObject *parent)
+Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, QObject *parent)
     : QObject(parent), m_store(store), m_picker(picker) {
     if (m_picker) {
         connect(m_picker, &FilePicker::openSelected, this, &Backend::readBackup);
@@ -53,6 +53,103 @@ Backend::Backend(TaskStore *store, FilePicker *picker, QObject *parent)
     m_midnight.setSingleShot(true);
     connect(&m_midnight, &QTimer::timeout, this, &Backend::checkDay);
     checkDay();
+
+    if (notifier) {
+        m_reminders = new ReminderScheduler(m_store, notifier, this);
+        connect(m_reminders, &ReminderScheduler::reminded, this, [this](const QString &id) {
+            if (const auto task = m_store->task(id))
+                emit notice(tr("Reminder: %1").arg(task->title));
+        });
+        // A snooze that ran out is no longer said on the task's row.
+        connect(m_reminders, &ReminderScheduler::moved, this, &Backend::refresh);
+        connect(notifier, &Notifier::chosen, this, &Backend::onReminderChosen);
+        connect(notifier, &Notifier::failed, this,
+                [this](const QString &reason) { emit problem(tr("A reminder could not be shown: %1").arg(reason)); });
+    }
+}
+
+void Backend::sleeping(bool goingToSleep) {
+    if (!goingToSleep)
+        checkDay();
+}
+
+void Backend::setRemindersOn(bool on) {
+    ReminderSettings settings = m_store->reminderSettings();
+    if (settings.enabled == on)
+        return;
+    settings.enabled = on;
+    m_store->setReminderSettings(settings);
+    emit remindersOnChanged();
+    emit notice(on ? tr("Reminders are on.") : tr("Reminders are off. No task will remind you until they are on again."));
+}
+
+void Backend::onReminderChosen(const QString &id, const QString &action) {
+    const auto task = m_store->task(id);
+    if (!task)
+        return;
+    if (action == QLatin1String("complete")) {
+        if (!task->completed)
+            toggleCompleted(id);
+    } else if (action == QLatin1String("snooze")) {
+        snooze(id, 60);
+    } else {
+        select(id);
+        emit reminderOpened(id);
+    }
+}
+
+QString Backend::reminderLabel(int minutes) const {
+    if (minutes < 0)
+        return tr("No reminder");
+    const ReminderLabel label = ReminderLabel::of(minutes);
+    switch (label.unit) {
+    case ReminderLabel::AtTime:
+        return tr("At the due time");
+    case ReminderLabel::Minutes:
+        return tr("%Ln minutes before", "", label.count);
+    case ReminderLabel::Hours:
+        return tr("%Ln hours before", "", label.count);
+    case ReminderLabel::Days:
+        break;
+    }
+    return tr("%Ln days before", "", label.count);
+}
+
+QVariantList Backend::snoozeOptions(const QString &id) const {
+    QVariantList options;
+    for (const int minutes : Snooze::presets()) {
+        const QString label = minutes == 1440    ? tr("Until tomorrow")
+                              : minutes == 10080 ? tr("Until next week")
+                              : minutes < 60     ? tr("%Ln minutes", "", minutes)
+                                                 : tr("%Ln hours", "", minutes / 60);
+        options << QVariantMap{{"minutes", minutes}, {"label", label}};
+    }
+    const auto task = m_store->task(id);
+    if (task && task->snoozedUntil.isValid() && task->snoozedUntil > m_store->currentTime())
+        options << QVariantMap{{"minutes", 0}, {"label", tr("End the snooze")}};
+    return options;
+}
+
+void Backend::snooze(const QString &id, int minutes) {
+    const auto current = m_store->task(id);
+    if (!current || minutes < 0)
+        return;
+    const QDateTime until = minutes > 0 ? m_store->currentTime().addSecs(qint64(minutes) * 60) : QDateTime();
+    const auto snoozed = m_store->snooze(id, until);
+    if (!snoozed)
+        return;
+    record(current, snoozed);
+    if (!until.isValid()) {
+        emit notice(tr("\"%1\" is no longer snoozed.").arg(current->title));
+        return;
+    }
+    const QDateTime local = snoozed->snoozedUntil.toTimeZone(m_store->timeZone());
+    const QLocale locale;
+    const QString when = local.date() == m_today
+                             ? locale.toString(local.time(), QLocale::ShortFormat)
+                             : locale.toString(local.date(), QLocale::ShortFormat) + QLatin1Char(' ')
+                                   + locale.toString(local.time(), QLocale::ShortFormat);
+    emit notice(tr("\"%1\" is snoozed until %2. Its reminders wait until then.").arg(current->title, when));
 }
 
 QStringList Backend::duePresets() const {
@@ -69,6 +166,10 @@ void Backend::checkDay() {
         m_store->purgeTrash();
         refresh();
     }
+    // Coming back to the window is also a moment to look at the reminders:
+    // the clock may have been set, or the machine may have slept.
+    if (m_reminders)
+        m_reminders->check();
     const QDateTime midnight = DueTime::at(today.addDays(1), QTime(0, 0), m_store->timeZone());
     m_midnight.start(std::max<qint64>(1000, m_store->currentTime().msecsTo(midnight) + 1000));
 }
@@ -99,7 +200,7 @@ void Backend::refresh() {
 
     for (int i = 0; i < 4; ++i) {
         std::sort(sorted[i].begin(), sorted[i].end(), before);
-        m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone());
+        m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone(), m_store->currentTime());
     }
     QList<ShelfEntry> archive, trash;
     for (const ArchivedTask &archived : m_store->archived())
@@ -429,6 +530,13 @@ QVariantMap Backend::task(const QString &id) const {
     QVariantList subtasks;
     for (const Subtask &subtask : current->subtasks)
         subtasks << QVariantMap{{"id", subtask.id}, {"title", subtask.title}, {"completed", subtask.completed}};
+    // The reminder as the editor offers it: none, or the offset the task
+    // has, or with none of its own the one it would be written with.
+    const int offset = ReminderOffset::effective(*current, m_store->reminderSettings().defaultReminder);
+    const int reminder = current->notificationEnabled ? offset : -1;
+    QVariantList reminderOptions{QVariantMap{{"minutes", -1}, {"label", reminderLabel(-1)}}};
+    for (const int minutes : ReminderOptions::including(offset))
+        reminderOptions << QVariantMap{{"minutes", minutes}, {"label", reminderLabel(minutes)}};
     return {{"id", current->id},
             {"title", current->title},
             {"note", current->description},
@@ -438,6 +546,8 @@ QVariantMap Backend::task(const QString &id) const {
             {"dueDate", dueDate},
             {"dueTime", dueTime},
             {"recurrence", current->recurrence},
+            {"reminder", reminder},
+            {"reminderOptions", reminderOptions},
             {"subtasks", subtasks}};
 }
 
@@ -498,8 +608,18 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
         if (!sameTime)
             edited.dueDate = DueTime::atTime(edited.dueDate, time, zone);
     }
-    // A due date that moved is one to be reminded of again.
-    if (edited.dueDate != current->dueDate) {
+    // No reminder switches it off and keeps the offset, so that switching
+    // it back on restores it. An offset switches it on.
+    if (draft.contains("reminder")) {
+        const int reminder = draft.value("reminder").toInt();
+        edited.notificationEnabled = reminder >= 0;
+        if (reminder >= 0)
+            edited.notifyBefore = reminder;
+    }
+    // A due date or an offset that moved is one to be reminded of again.
+    const int fallback = m_store->reminderSettings().defaultReminder;
+    if (edited.dueDate != current->dueDate
+        || ReminderOffset::effective(edited, fallback) != ReminderOffset::effective(*current, fallback)) {
         edited.notificationSent = false;
         edited.lastNotificationAt = {};
         edited.snoozedUntil = {};

@@ -3,6 +3,7 @@
 #include <QCommandLineParser>
 #include <QFileInfo>
 #include <QKeyEvent>
+#include <QDBusConnection>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
@@ -16,6 +17,7 @@
 #include <algorithm>
 
 #include "backend.h"
+#include "desktopnotifier.h"
 #include "portalfilepicker.h"
 #include "taskstore.h"
 #include "theme.h"
@@ -55,7 +57,13 @@ int main(int argc, char *argv[]) {
     Theme theme;
     TaskStore store(data);
     PortalFilePicker picker;
-    Backend backend(&store, &picker);
+    DesktopNotifier notifier;
+    Backend backend(&store, &picker, &notifier);
+    // A timer does not count the time the machine is asleep, so the login
+    // service's word that it has woken is what gets a late reminder shown.
+    QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+                                         QStringLiteral("org.freedesktop.login1.Manager"),
+                                         QStringLiteral("PrepareForSleep"), &backend, SLOT(sleeping(bool)));
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

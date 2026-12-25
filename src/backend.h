@@ -13,6 +13,8 @@
 
 #include "backup.h"
 #include "filepicker.h"
+#include "notifier.h"
+#include "reminders.h"
 #include "shelfmodel.h"
 #include "task.h"
 #include "tasklistmodel.h"
@@ -28,6 +30,8 @@ class Backend : public QObject {
     // tasks in their 30 days. Each has a count to show beside its name.
     Q_PROPERTY(QObject *archived READ archived CONSTANT)
     Q_PROPERTY(QObject *trashed READ trashed CONSTANT)
+    // Whether this device reminds of due tasks at all.
+    Q_PROPERTY(bool remindersOn READ remindersOn WRITE setRemindersOn NOTIFY remindersOnChanged)
     Q_PROPERTY(QString selectedId READ selectedId WRITE select NOTIFY selectedIdChanged)
     Q_PROPERTY(bool showCompleted READ showCompleted WRITE setShowCompleted NOTIFY showCompletedChanged)
     Q_PROPERTY(int taskCount READ taskCount NOTIFY tasksChanged)
@@ -48,11 +52,14 @@ class Backend : public QObject {
 public:
     // Tests pass a picker that answers for the user. Without one there are
     // no file dialogs, and import and export say so.
-    explicit Backend(TaskStore *store, FilePicker *picker = nullptr, QObject *parent = nullptr);
+    explicit Backend(TaskStore *store, FilePicker *picker = nullptr, Notifier *notifier = nullptr,
+                     QObject *parent = nullptr);
 
     QList<QObject *> quadrants() const;
     QObject *archived() { return &m_archived; }
     QObject *trashed() { return &m_trashed; }
+    bool remindersOn() const { return m_store->reminderSettings().enabled; }
+    void setRemindersOn(bool on);
     QString selectedId() const { return m_selectedId; }
     void select(const QString &id);
     bool showCompleted() const { return m_showCompleted; }
@@ -101,6 +108,21 @@ public:
     Q_INVOKABLE void deleteArchived(const QString &id);
     Q_INVOKABLE void deleteTrashed(const QString &id);
     Q_INVOKABLE void emptyTrash();
+    // How a reminder's offset is said: -1 is no reminder, 0 at the due
+    // time, and the rest so many minutes, hours or days before.
+    Q_INVOKABLE QString reminderLabel(int minutes) const;
+    // How long a task can be snoozed, as minutes and what to call them.
+    // A task that is snoozed can also be woken, which is 0 minutes.
+    Q_INVOKABLE QVariantList snoozeOptions(const QString &id) const;
+    // Holds the task's reminders for so many minutes from now, or with 0
+    // ends the snooze. It can be undone.
+    Q_INVOKABLE void snooze(const QString &id, int minutes);
+    // The machine is going to sleep, or has woken: a wake is a moment to
+    // look at the day and the reminders, which no timer counted meanwhile.
+public slots:
+    void sleeping(bool goingToSleep);
+
+public:
     Q_INVOKABLE void undo();
     Q_INVOKABLE void redo();
 
@@ -142,6 +164,10 @@ signals:
     void busyChanged();
     void pendingImportChanged();
     void todayChanged();
+    void remindersOnChanged();
+    // The reminder shown for this task was pressed: the window comes
+    // forward with the task selected.
+    void reminderOpened(const QString &id);
 
 private:
     // Where a task is when it is not among the tasks.
@@ -176,6 +202,8 @@ private:
     QString m_pendingName;
     TaskListModel m_lists[4];
     ShelfModel m_archived;
+    void onReminderChosen(const QString &id, const QString &action);
+    ReminderScheduler *m_reminders = nullptr;
     ShelfModel m_trashed;
     QString m_selectedId;
     bool m_showCompleted = true;
