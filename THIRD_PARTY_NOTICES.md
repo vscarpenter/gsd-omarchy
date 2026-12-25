@@ -1,5 +1,17 @@
 # Third-party notices
 
+## The Omarchy app templates
+
+GSD was started from the templates Omarchy's own apps share, which come from
+[Omacut](https://github.com/omacom/omacut),
+[Monologue](https://github.com/omacom/monologue) and the other Omarchy apps.
+`bin/build`, `bin/test`, `src/translator.h` and `src/translator.cpp` are the
+templates' own, and `CMakeLists.txt`, `src/main.cpp`, `src/theme.h`,
+`src/theme.cpp`, `.github/workflows/test.yml` and the first tests grew from
+the templates' starter. The templates are under the MIT license, Copyright (c)
+David Heinemeier Hansson, which is the license GSD is under too; its text is
+in `LICENSE`, and below.
+
 ## Omacut
 
 `src/portalfilepicker.h` and `src/portalfilepicker.cpp` are adapted from
