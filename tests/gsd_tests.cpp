@@ -4319,6 +4319,7 @@ private slots:
         SyncDesk desk(stub->url());
         // A sign-in kept from the last run syncs at the start.
         desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
         desk.store.setSyncOwner("user1");
         desk.store.setSetting("sync.email", "someone@example.com");
         const Task here = *desk.store.add([] {
@@ -4366,6 +4367,7 @@ private slots:
         StubServer stub(pocketbase.handler());
         SyncDesk desk(stub.url());
         desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
         desk.store.setSyncOwner("user1");
         const Task here = *desk.store.add([] {
             Task draft;
@@ -4469,6 +4471,7 @@ private slots:
             SyncDesk desk(stub.url());
             prepare(desk);
             desk.tokens.save(kept.load());
+            desk.store.setSetting("sync.session", "1");
             stub.forget();
             desk.sync->start();
             QTRY_VERIFY(desk.sync->asking());
@@ -4552,6 +4555,38 @@ private slots:
         QVERIFY(pocketbase.server.find(kept.id));
     }
 
+    void theKeyringIsOnlyAskedAfterASignIn() {
+        struct CountingTokens : MemoryTokenStore {
+            int loads = 0;
+            QString load() override {
+                ++loads;
+                return MemoryTokenStore::load();
+            }
+        } tokens;
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        tokens.save(pocketbase.issue());
+        auto started = [&](TaskStore &store) {
+            SyncCoordinator::Options options;
+            options.baseUrl = stub.url();
+            options.tokens = &tokens;
+            SyncCoordinator sync(&store, options);
+            sync.start();
+            QTest::qWait(100);
+            return sync.signedIn();
+        };
+        // Someone who never signed in is never asked to unlock a keyring.
+        TaskStore never(":memory:");
+        QVERIFY(!started(never));
+        QCOMPARE(tokens.loads, 0);
+        QVERIFY(stub.requests().isEmpty());
+        // After a sign-in, the next start reads what was kept.
+        TaskStore before(":memory:");
+        before.setSetting("sync.session", "1");
+        QVERIFY(started(before));
+        QCOMPARE(tokens.loads, 1);
+    }
+
     void aFileOfTheUsersChoosingNeverSyncs() {
         TaskStore store(":memory:");
         SyncCoordinator sync(&store, SyncCoordinator::Options());
@@ -4572,6 +4607,7 @@ private slots:
         {
             SyncDesk desk(stub.url());
             desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
             desk.store.setSyncOwner("user1");
             for (int i = 0; i < 40; ++i) {
                 Task draft;
@@ -5620,6 +5656,22 @@ private slots:
         RecordingNotifier notifier;
         RecordingWakeTimer wake;
         Backend backend(&store, &picker, &notifier, &wake);
+        // The sync, against a server on this machine, with a browser that
+        // only notes where it was sent.
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        MemoryTokenStore tokens;
+        QList<QUrl> browsed;
+        SyncCoordinator::Options syncing;
+        syncing.baseUrl = stub.url();
+        syncing.tokens = &tokens;
+        syncing.openBrowser = [&](const QUrl &page) {
+            browsed << page;
+            return true;
+        };
+        syncing.debounceMs = 20;
+        syncing.throttleMs = 0;
+        SyncCoordinator sync(&store, syncing);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -5630,6 +5682,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("sync", &sync);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -5637,6 +5690,7 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
+        sync.start();
 
         // N takes the keyboard to the capture bar, and Return files the task.
         auto *capture = item(window->contentItem(), "capture");
@@ -5815,8 +5869,9 @@ private slots:
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
         // Every command, the one about reminding with the app closed among
-        // them, since this window has a wake timer.
-        QCOMPARE(paletteList->property("count").toInt(), 17);
+        // them, since this window has a wake timer, and of the sync's the
+        // one that fits: signing in.
+        QCOMPARE(paletteList->property("count").toInt(), 18);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -6394,6 +6449,130 @@ private slots:
         QCOMPARE(store.customViews().size(), had);
         QTest::keyClick(window, Qt::Key_M);
         QCOMPARE(window->property("mode").toInt(), 0);
+
+        // The sync. Signed out, the foot of the window says nothing of it,
+        // and the palette leads to where to sign in.
+        auto *syncWord = window->findChild<QObject *>("syncWord");
+        auto *settingsPanel = window->findChild<QObject *>("settings");
+        auto *account = window->findChild<QObject *>("account");
+        QVERIFY(syncWord && settingsPanel && account);
+        QVERIFY(!syncWord->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
+        type(window, "sign in to sync");
+        QCOMPARE(paletteList->property("count").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(settingsPanel->property("opened").toBool());
+        auto *panel = settingsPanel->property("contentItem").value<QQuickItem *>();
+        QVERIFY(panel);
+        // The dialog opens at its sync section, on the first way to sign in.
+        QTRY_VERIFY(item(panel, "signIn-google")->property("activeFocus").toBool());
+        QVERIFY(item(panel, "syncIntro")->property("text").toString().startsWith("Sync your tasks with GSD"));
+        QVERIFY(!item(panel, "syncAccount")->property("visible").toBool());
+        snap(window, "sync-signed-out");
+        // Space presses it: the browser is sent off, and the dialog waits.
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE(browsed.size(), 1);
+        QVERIFY(item(panel, "signInCancel")->property("visible").toBool());
+        QVERIFY(!item(panel, "signIn-google")->property("visible").toBool());
+        QVERIFY(item(panel, "syncIntro")->property("text").toString().contains("browser"));
+        snap(window, "sync-signing-in");
+        // Called off, the ways to sign in are back.
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signInCancel"), "clicked"));
+        QTRY_VERIFY(item(panel, "signIn-google")->property("visible").toBool());
+        // A return the server does not take is said.
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signIn-github"), "clicked"));
+        QTRY_VERIFY(item(panel, "syncProblem")->property("visible").toBool());
+        QCOMPARE(item(panel, "syncProblem")->property("text").toString(), QString("The sign-in was not completed. Try again."));
+        // The browser's return signs in, and the tasks here go up.
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signIn-google"), "clicked"));
+        QTRY_COMPARE(browsed.size(), 2);
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QTRY_VERIFY(sync.signedIn());
+        QTRY_COMPARE(item(panel, "syncAccount")->property("text").toString(), QString("Signed in as someone@example.com"));
+        QVERIFY(!item(panel, "syncProblem")->property("visible").toBool());
+        QTRY_VERIFY(item(panel, "syncStatus")->property("text").toString().startsWith("Synced "));
+        QTRY_VERIFY(!sync.busy());
+        QTRY_COMPARE(item(panel, "syncNow")->property("text").toString(), QString("Sync now"));
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            QCOMPARE(pocketbase.server.records.size(), store.tasks().size());
+        }
+        QVERIFY(syncWord->property("visible").toBool());
+        QCOMPARE(syncWord->property("text").toString(), QString("Synced"));
+        snap(window, "sync-signed-in");
+        // A change that cannot be sent is said, here and at the foot.
+        Task unsendable = store.tasks().first();
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.failTaskIds << unsendable.id;
+        }
+        unsendable.title += " (reworded)";
+        QVERIFY(store.update(unsendable).has_value());
+        QTRY_VERIFY(!store.pendingQueue().isEmpty() && store.pendingQueue().first().retryCount == 1);
+        store.bumpQueueRetry(store.pendingQueue().first().id, "HTTP 500", 1, true);
+        sync.setActive(true);
+        QTRY_COMPARE(item(panel, "syncStatus")->property("text").toString(),
+                     QString("1 change could not be sent. Sync now tries it again."));
+        sync.setActive(false);
+        QCOMPARE(syncWord->property("text").toString(), QString("Sync needs a look"));
+        snap(window, "sync-failed");
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.failTaskIds.clear();
+        }
+        QTRY_VERIFY(!sync.busy());
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "syncNow"), "clicked"));
+        QTRY_VERIFY(item(panel, "syncStatus")->property("text").toString().startsWith("Synced "));
+        QTRY_VERIFY(!sync.busy());
+        // Signing out keeps the tasks and brings the ways to sign in back.
+        const qsizetype kept = store.tasks().size();
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signOut"), "clicked"));
+        QVERIFY(!sync.signedIn());
+        QTRY_VERIFY(item(panel, "signIn-google")->property("visible").toBool());
+        QVERIFY(!syncWord->property("visible").toBool());
+        QCOMPARE(store.tasks().size(), kept);
+
+        // Signing in to another account than the tasks were synced with
+        // asks first what becomes of them, over the settings.
+        store.setSyncOwner("someone-before");
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signIn-google"), "clicked"));
+        QTRY_COMPARE(browsed.size(), 3);
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QTRY_VERIFY(account->property("opened").toBool());
+        auto *question = account->property("contentItem").value<QQuickItem *>();
+        QVERIFY(question);
+        QCOMPARE(item(question, "accountQuestion")->property("text").toString(), QString("Different account"));
+        // Cancel has the keyboard, and Escape is Cancel: signed out again,
+        // with nothing changed.
+        QTRY_VERIFY(item(question, "accountCancel")->property("activeFocus").toBool());
+        QCOMPARE(syncWord->property("text").toString(), QString("Signed out"));
+        snap(window, "sync-account");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!account->property("visible").toBool());
+        QVERIFY(!sync.asking() && !sync.signedIn());
+        QCOMPARE(store.tasks().size(), kept);
+        QCOMPARE(store.syncOwner(), QString("someone-before"));
+        // Asked again, keeping the tasks signs in with them.
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signIn-google"), "clicked"));
+        QTRY_COMPARE(browsed.size(), 4);
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QTRY_VERIFY(account->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(question, "accountKeep"), "clicked"));
+        QTRY_VERIFY(!account->property("visible").toBool());
+        QVERIFY(sync.signedIn());
+        QCOMPARE(store.tasks().size(), kept);
+        QTRY_VERIFY(!sync.busy());
+        // The palette now offers what fits a sign-in.
+        if (settingsPanel->property("opened").toBool())
+            QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settingsPanel->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        QCOMPARE(paletteList->property("count").toInt(), 19);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!palette->property("visible").toBool());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

@@ -128,6 +128,14 @@ int main(int argc, char *argv[]) {
     SyncCoordinator::Options syncing;
     syncing.tokens = usual ? &tokens : nullptr;
     syncing.openBrowser = [](const QUrl &page) { return QDesktopServices::openUrl(page); };
+    // A run that only draws itself for a look shows the sync as a new
+    // user sees it, with no keyring read, no browser and no server.
+    MemoryTokenStore noTokens;
+    if (qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT")) {
+        syncing.tokens = &noTokens;
+        syncing.baseUrl = QStringLiteral("http://127.0.0.1:1");
+        syncing.openBrowser = [](const QUrl &) { return false; };
+    }
     SyncCoordinator sync(&store, syncing);
     backend.setSyncing([&sync] { return sync.signedIn(); });
     QObject::connect(&sync, &SyncCoordinator::ranClean, &backend, &Backend::syncedClean);

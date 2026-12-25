@@ -140,6 +140,7 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
         m_problem.clear();
         m_last = {};
         m_store->setSetting(QStringLiteral("sync.email"), email);
+        m_store->setSetting(QStringLiteral("sync.session"), QStringLiteral("1"));
         // A delete made while signed out stays on this device: what it
         // deleted comes back from the server, where it still is.
         m_store->rememberResurrectOnSight(m_store->dropQueuedDeletes());
@@ -185,7 +186,9 @@ SyncCoordinator::~SyncCoordinator() {
 }
 
 void SyncCoordinator::start() {
-    if (m_worker)
+    // The keyring is asked only when a sign-in was kept in it: someone who
+    // never signs in is never asked to unlock it.
+    if (m_worker && m_store->setting(QStringLiteral("sync.session")) == QLatin1String("1"))
         QMetaObject::invokeMethod(m_worker, &SyncWorker::load);
 }
 
@@ -322,6 +325,7 @@ void SyncCoordinator::signOut() {
     // write; the keyring follows.
     m_session.set(QString());
     m_store->setSetting(QStringLiteral("sync.email"), QString());
+    m_store->setSetting(QStringLiteral("sync.session"), QString());
     QMetaObject::invokeMethod(m_worker, &SyncWorker::abort);
     QMetaObject::invokeMethod(m_worker, &SyncWorker::forget);
     emit changed();
@@ -386,6 +390,7 @@ void SyncCoordinator::onRan(const SyncResult &result) {
         m_expired = true;
         m_cadence.stop();
         m_again = false;
+        m_store->setSetting(QStringLiteral("sync.session"), QString());
     }
     count();
     if (result.clean()) {

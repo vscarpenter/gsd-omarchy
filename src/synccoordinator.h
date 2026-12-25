@@ -80,6 +80,8 @@ class SyncCoordinator : public QObject {
     Q_PROPERTY(int pending READ pending NOTIFY changed)
     Q_PROPERTY(int failed READ failed NOTIFY changed)
     Q_PROPERTY(QDateTime lastSynced READ lastSynced NOTIFY changed)
+    // The same in milliseconds since 1970, and 0 for never.
+    Q_PROPERTY(double lastSyncedMs READ lastSyncedMs NOTIFY changed)
 
 public:
     struct Options {
@@ -111,6 +113,7 @@ public:
     int pending() const { return m_pending; }
     int failed() const { return m_failed; }
     QDateTime lastSynced() const { return m_lastSynced; }
+    double lastSyncedMs() const { return m_lastSynced.isValid() ? static_cast<double>(m_lastSynced.toMSecsSinceEpoch()) : 0; }
 
     Q_INVOKABLE void signIn(const QString &provider);
     Q_INVOKABLE void cancelSignIn();

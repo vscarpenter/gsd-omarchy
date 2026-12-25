@@ -36,8 +36,10 @@ ApplicationWindow {
     readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
                                    || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
                                    || settingsDialog.opened || viewMenu.opened || viewEditor.opened
+                                   || accountDialog.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
+                                   || accountDialog.opened
 
     // What the window shows: the matrix (0), the archive (1) or the trash (2).
     property int mode: 0
@@ -86,6 +88,37 @@ ApplicationWindow {
     }
 
     // Takes the language so the digits follow a switch of it.
+    // How the sync is doing, in a sentence. Takes the language so the
+    // sentence follows a switch of it.
+    function syncStatus(language) {
+        if (sync.health === "offline")
+            return qsTr("The server cannot be reached. Your changes are kept, and sent once it can be.")
+        if (sync.health === "failed")
+            return qsTr("%Ln changes could not be sent. Sync now tries them again.", "", sync.failed)
+        if (sync.health === "stale")
+            return qsTr("Changes have waited more than an hour to be sent.")
+        if (sync.health === "error")
+            return qsTr("The last sync did not finish. It will be tried again.")
+        if (sync.lastSyncedMs === 0)
+            return sync.busy ? qsTr("Syncing…") : qsTr("Not synced yet")
+        const when = new Date(sync.lastSyncedMs)
+        // The time is enough for today; an older sync says its day too.
+        const today = when.toDateString() === new Date().toDateString()
+        const synced = qsTr("Synced %1").arg(today ? when.toLocaleTimeString(Qt.locale(), Locale.ShortFormat)
+                                                   : when.toLocaleString(Qt.locale(), Locale.ShortFormat))
+        return sync.pending > 0 ? synced + " · " + qsTr("%Ln changes wait to be sent", "", sync.pending) : synced
+    }
+    // The same in a word or two, for the foot of the window.
+    function syncWord(language) {
+        if (sync.asking || sync.health === "expired")
+            return qsTr("Signed out")
+        if (sync.health === "offline")
+            return qsTr("Offline")
+        if (sync.health === "failed" || sync.health === "stale" || sync.health === "error")
+            return qsTr("Sync needs a look")
+        return sync.lastSyncedMs === 0 ? qsTr("Syncing…") : qsTr("Synced")
+    }
+
     function digits(count, language) {
         return count.toLocaleString(Qt.locale(), 'f', 0)
     }
@@ -378,6 +411,18 @@ ApplicationWindow {
                     visible: !backend.showCompleted
                     text: qsTr("Completed tasks are hidden")
                     color: win.muted
+                }
+                // How the sync is doing, once there is one. Settings says more.
+                Label {
+                    objectName: "syncWord"
+                    visible: sync.signedIn || sync.asking || sync.health === "expired"
+                    text: win.syncWord(translator.language)
+                    color: sync.health === "ok" || sync.health === "offline" ? win.muted : (theme.colors.red || theme.accent)
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        onClicked: settingsDialog.openAt("sync")
+                    }
                 }
                 // The three views, with how much is in the two that put
                 // things away. The one showing is in the foreground color.
@@ -1314,6 +1359,118 @@ ApplicationWindow {
         }
     }
 
+    // A sign-in to another account than the tasks here were synced with.
+    // Nothing syncs until it is answered. Cancel has the keyboard, and
+    // closing the dialog any other way cancels too, which signs out again
+    // and changes nothing.
+    Dialog {
+        id: accountDialog
+        objectName: "account"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, win.width - 48)
+        modal: true
+        focus: true
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        function choose(choice) {
+            sync.answer(choice)
+            close()
+        }
+        onOpened: accountCancel.forceActiveFocus()
+        onClosed: {
+            if (sync.asking)
+                sync.answer("cancel")
+            // Back to where the sign-in was started from, when that is
+            // still open.
+            if (settingsDialog.opened)
+                settingsDialog.focusSync()
+            else
+                matrix.forceActiveFocus()
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                objectName: "accountQuestion"
+                Layout.fillWidth: true
+                text: qsTr("Different account")
+                font.bold: true
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: sync.email !== ""
+                          ? qsTr("You signed in as %1, and the tasks on this device were synced with another account.").arg(sync.email)
+                          : qsTr("The tasks on this device were synced with another account.")
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Keeping them sends the %Ln tasks here to this account too. Starting fresh erases them from this device, with its archive and its trash.",
+                           "", sync.localTasks)
+                color: win.muted
+                wrapMode: Text.Wrap
+            }
+            Flow {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 8
+                layoutDirection: win.rightToLeft ? Qt.LeftToRight : Qt.RightToLeft
+
+                Button {
+                    id: accountCancel
+                    objectName: "accountCancel"
+                    text: qsTr("Cancel")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    onClicked: accountDialog.close()
+                    contentItem: Label {
+                        text: accountCancel.text
+                        font: accountCancel.font
+                        color: theme.accentForeground
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                Button {
+                    objectName: "accountKeep"
+                    text: qsTr("Keep my tasks")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: accountDialog.choose("keep")
+                }
+                Button {
+                    objectName: "accountFresh"
+                    text: qsTr("Start fresh")
+                    flat: true
+                    Material.foreground: theme.colors.red || theme.accent
+                    Material.roundedScale: theme.radius
+                    onClicked: accountDialog.choose("fresh")
+                }
+            }
+        }
+    }
+    // The question is put as soon as there is one, over whatever is open:
+    // at the start, for a sign-in kept from before, or when the browser
+    // comes back.
+    Connections {
+        target: sync
+        function onChanged() {
+            if (sync.asking && !accountDialog.opened)
+                accountDialog.open()
+            else if (!sync.asking && accountDialog.opened)
+                accountDialog.close()
+        }
+    }
+
     // How this device reminds and archives. Each choice takes effect as it
     // is made, so there is nothing to save and nothing to lose by closing it.
     Dialog {
@@ -1352,8 +1509,27 @@ ApplicationWindow {
             quietProblem = ""
             settingsFlick.contentY = 0
         }
-        onOpened: remindersBox.forceActiveFocus()
-        onClosed: matrix.forceActiveFocus()
+        // The section to start at, when it is not the first.
+        property string startAt: ""
+        function openAt(section) {
+            startAt = section
+            open()
+        }
+        // The view follows the keyboard, so starting at a section is
+        // giving the keyboard to its first control.
+        function focusSync() {
+            if (!sync.available || sync.signingIn)
+                remindersBox.forceActiveFocus()
+            else if (sync.signedIn)
+                syncNowButton.forceActiveFocus(Qt.TabFocusReason)
+            else
+                signInGoogle.forceActiveFocus(Qt.TabFocusReason)
+        }
+        onOpened: startAt === "sync" ? focusSync() : remindersBox.forceActiveFocus()
+        onClosed: {
+            startAt = ""
+            matrix.forceActiveFocus()
+        }
 
         contentItem: Flickable {
             id: settingsFlick
@@ -1486,7 +1662,7 @@ ApplicationWindow {
             }
 
             Label {
-                Layout.topMargin: 14
+                Layout.topMargin: 10
                 text: qsTr("Archive")
                 font.bold: true
             }
@@ -1510,6 +1686,106 @@ ApplicationWindow {
                         on: backend.archiveAfterDays === modelData
                         onClicked: backend.archiveAfterDays = modelData
                     }
+                }
+            }
+
+            Label {
+                Layout.topMargin: 10
+                text: qsTr("Sync")
+                font.bold: true
+            }
+            // Signed out: what signing in is for, or why there is none.
+            Label {
+                objectName: "syncIntro"
+                Layout.fillWidth: true
+                visible: !sync.signedIn
+                text: !sync.available
+                          ? qsTr("Sync is for the tasks in the usual place, not for a file opened with --data.")
+                          : sync.asking ? qsTr("Signed in as %1, with a question to answer first.").arg(sync.email)
+                          : sync.signingIn ? qsTr("Finish signing in in your browser. It brings you back here.")
+                          : sync.health === "expired"
+                                ? qsTr("Your sign-in has ended. Sign in again to go on syncing. Your tasks and the changes that wait are kept.")
+                                : qsTr("Sync your tasks with GSD on your other devices. Sign in as you do there.")
+                color: win.muted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Label {
+                objectName: "syncProblem"
+                Layout.fillWidth: true
+                visible: sync.problem !== "" && !sync.signedIn && !sync.signingIn
+                text: sync.problem === "offline" ? qsTr("The server could not be reached. Check your connection and try again.")
+                          : sync.problem === "browser" ? qsTr("No browser could be opened to sign in with.")
+                          : qsTr("The sign-in was not completed. Try again.")
+                color: theme.colors.red || theme.accent
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            // Chips, as the other choices here are, so that the dialog
+            // still fits a window of the usual size.
+            Flow {
+                Layout.fillWidth: true
+                visible: sync.available && !sync.signedIn && !sync.asking
+                spacing: 8
+                Chip {
+                    id: signInGoogle
+                    objectName: "signIn-google"
+                    visible: !sync.signingIn
+                    text: qsTr("Sign in with %1").arg("Google")
+                    onClicked: sync.signIn("google")
+                }
+                Chip {
+                    objectName: "signIn-apple"
+                    visible: !sync.signingIn
+                    text: qsTr("Sign in with %1").arg("Apple")
+                    onClicked: sync.signIn("apple")
+                }
+                Chip {
+                    objectName: "signIn-github"
+                    visible: !sync.signingIn
+                    text: qsTr("Sign in with %1").arg("GitHub")
+                    onClicked: sync.signIn("github")
+                }
+                Chip {
+                    objectName: "signInCancel"
+                    visible: sync.signingIn
+                    text: qsTr("Cancel")
+                    onClicked: sync.cancelSignIn()
+                }
+            }
+            // Signed in: who, how it is going, and the two things to do.
+            Label {
+                objectName: "syncAccount"
+                Layout.fillWidth: true
+                visible: sync.signedIn
+                text: sync.email !== "" ? qsTr("Signed in as %1").arg(sync.email) : qsTr("Signed in")
+                elide: Text.ElideMiddle
+            }
+            Label {
+                objectName: "syncStatus"
+                Layout.fillWidth: true
+                visible: sync.signedIn
+                text: win.syncStatus(translator.language)
+                color: sync.health === "ok" || sync.health === "offline" ? win.muted : (theme.colors.red || theme.accent)
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Flow {
+                Layout.fillWidth: true
+                visible: sync.signedIn
+                spacing: 8
+                Chip {
+                    id: syncNowButton
+                    objectName: "syncNow"
+                    text: sync.busy ? qsTr("Syncing…") : qsTr("Sync now")
+                    enabled: !sync.busy
+                    opacity: enabled ? 1 : 0.6
+                    onClicked: sync.syncNow()
+                }
+                Chip {
+                    objectName: "signOut"
+                    text: qsTr("Sign out")
+                    onClicked: sync.signOut()
                 }
             }
 
@@ -2134,6 +2410,9 @@ ApplicationWindow {
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
             { key: "timer", label: qsTr("Start or stop the timer"), keys: "S" },
             { key: "settings", label: qsTr("Settings"), keys: "Ctrl+," },
+            { key: "syncNow", label: qsTr("Sync now"), keys: "" },
+            { key: "signIn", label: qsTr("Sign in to sync"), keys: "" },
+            { key: "signOut", label: qsTr("Sign out"), keys: "" },
             { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
             { key: "closed", label: backend.remindWhenClosed ? qsTr("Remind only while GSD is open") : qsTr("Remind with GSD closed too"), keys: "" },
             { key: "help", label: qsTr("Show the shortcuts"), keys: "?" },
@@ -2159,6 +2438,10 @@ ApplicationWindow {
                 // Reminding with the app closed is offered where it can be
                 // arranged, and while there are reminders at all.
                 if ((command.key !== "closed" || (backend.canRemindWhenClosed && backend.remindersOn))
+                        // The sync's commands are the ones that fit: signing
+                        // in while signed out, the others while signed in.
+                        && (command.key !== "signIn" || (sync.available && !sync.signedIn && !sync.asking))
+                        && ((command.key !== "syncNow" && command.key !== "signOut") || sync.signedIn)
                         && (query === "" || command.label.toLowerCase().includes(query)))
                     results.append({ kind: "command", ref: command.key, label: command.label, detail: command.keys,
                                      quadrant: -1, section: qsTr("Commands") })
@@ -2190,6 +2473,12 @@ ApplicationWindow {
                     backend.toggleTimer(backend.selectedId)
                 } else if (ref === "settings") {
                     settingsDialog.open()
+                } else if (ref === "signIn") {
+                    settingsDialog.openAt("sync")
+                } else if (ref === "syncNow") {
+                    sync.syncNow()
+                } else if (ref === "signOut") {
+                    sync.signOut()
                 } else if (ref === "reminders") {
                     backend.remindersOn = !backend.remindersOn
                 } else if (ref === "archiveDone") {
