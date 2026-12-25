@@ -1,1 +1,50 @@
+# What a build leaves behind. bin/build builds into build/; the others are
+# what an IDE or a build made by hand in the source tree would leave.
 /build/
+/build-*/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CMakeUserPresets.json
+Testing/
+*_autogen/
+
+# Packaging, when the recipe from omarchy-pkgs is tried out here.
+/pkg/
+*.pkg.tar.*
+
+# The tasks and the sign-in. Neither belongs in the repository: a data
+# file holds someone's tasks, and sync-token is what the sync keeps when
+# the desktop has no keyring.
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+sync-token
+.env
+.env.*
+
+# Editors and their indexes.
+*.user
+*.user.*
+.qtcreator/
+.qmlls.ini
+.vscode/
+.idea/
+.cache/
+.clangd/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Settings an agent keeps for one machine.
+.claude/settings.local.json
+
+# A crashed run.
+core
+core.*
+vgcore.*
