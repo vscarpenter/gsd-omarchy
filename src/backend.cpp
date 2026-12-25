@@ -1,6 +1,7 @@
 #include "backend.h"
 
 #include "dependencies.h"
+#include "timetracking.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -242,6 +243,54 @@ void Backend::snooze(const QString &id, int minutes) {
                              : locale.toString(local.date(), QLocale::ShortFormat) + QLatin1Char(' ')
                                    + locale.toString(local.time(), QLocale::ShortFormat);
     emit notice(tr("\"%1\" is snoozed until %2. Its reminders wait until then.").arg(current->title, when));
+}
+
+int Backend::runningTimers() const {
+    int running = 0;
+    for (const Task &task : m_store->tasks())
+        if (TimeTracking::runningSince(task))
+            ++running;
+    return running;
+}
+
+QString Backend::formatMinutes(int minutes, const QString &) const {
+    const TimeTracking::Length length = TimeTracking::split(minutes);
+    if (minutes < 1)
+        return tr("< 1m");
+    if (length.hours == 0)
+        return tr("%1m").arg(length.minutes);
+    if (length.minutes == 0)
+        return tr("%1h").arg(length.hours);
+    return tr("%1h %2m").arg(length.hours).arg(length.minutes);
+}
+
+void Backend::toggleTimer(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current) {
+        emit notice(tr("Select a task to time first."));
+        return;
+    }
+    if (const auto since = TimeTracking::runningSince(*current)) {
+        const auto stopped = m_store->stopTimer(id);
+        if (!stopped)
+            return;
+        record(current, stopped);
+        const int thisTime = static_cast<int>(since->msecsTo(m_store->currentTime()) / 60000);
+        emit notice(tr("Timer stopped for \"%1\": %2 this time, %3 in all.")
+                        .arg(current->title, formatMinutes(thisTime), formatMinutes(TimeTracking::spent(*stopped))));
+        return;
+    }
+    if (current->completed) {
+        emit notice(tr("A completed task is not timed. Space brings it back first."));
+        return;
+    }
+    const auto started = m_store->startTimer(id);
+    if (!started) {
+        emit problem(tr("The timer could not be started"));
+        return;
+    }
+    record(current, started);
+    emit notice(tr("Timer started for \"%1\". S stops it.").arg(current->title));
 }
 
 QStringList Backend::duePresets() const {
@@ -704,7 +753,10 @@ QVariantMap Backend::task(const QString &id) const {
             {"reminderOptions", reminderOptions},
             {"subtasks", subtasks},
             {"blockers", blockers},
-            {"blocking", blocking}};
+            {"blocking", blocking},
+            {"estimate", current->estimatedMinutes ? QString::number(*current->estimatedMinutes) : QString()},
+            {"tracked", TimeTracking::spent(*current)},
+            {"timed", !current->timeEntries.isEmpty()}};
 }
 
 QString Backend::save(const QString &id, const QVariantMap &draft) {
@@ -806,6 +858,20 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
         if (subtask.title.size() > 100)
             return tr("A subtask can be 100 characters at most");
     edited.subtasks = subtasks;
+
+    // How long it should take: whole minutes up to a week, or nothing. A
+    // draft that says nothing of it leaves it be.
+    if (draft.contains("estimate")) {
+        const QString typed = draft.value("estimate").toString().trimmed();
+        bool whole = false;
+        const int minutes = typed.toInt(&whole);
+        if (typed.isEmpty())
+            edited.estimatedMinutes.reset();
+        else if (!whole || minutes < 1 || minutes > 10080)
+            return tr("An estimate runs from 1 to 10,080 minutes (one week)");
+        else
+            edited.estimatedMinutes = minutes;
+    }
 
     // The blockers as the editor has them. One the task already has that
     // is not among the tasks, archived perhaps, was never shown and stays.

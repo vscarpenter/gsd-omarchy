@@ -1,5 +1,7 @@
 #include "tasklistmodel.h"
 
+#include "timetracking.h"
+
 #include <algorithm>
 
 #include "duedate.h"
@@ -36,6 +38,13 @@ QVariant TaskListModel::data(const QModelIndex &index, int role) const {
     case SubtasksDoneRole:
         return static_cast<int>(std::count_if(task.subtasks.begin(), task.subtasks.end(),
                                               [](const Subtask &subtask) { return subtask.completed; }));
+    case TimeSpentRole:
+        return TimeTracking::spent(task);
+    case RunningSinceRole:
+        // Milliseconds since 1970, or 0 with no timer running.
+        if (const auto since = TimeTracking::runningSince(task))
+            return static_cast<double>(since->toMSecsSinceEpoch());
+        return 0.0;
     case BlockedByRole:
         return m_links.blockedBy.value(task.id);
     case BlockingRole:
@@ -56,7 +65,9 @@ QHash<int, QByteArray> TaskListModel::roleNames() const {
             {RepeatRole, "repeat"}, {SubtasksDoneRole, "subtasksDone"}, {SubtaskCountRole, "subtaskCount"},
             {SnoozedUntilRole, "snoozedUntil"},
             {BlockedByRole, "blockedBy"},
-            {BlockingRole, "blocking"}};
+            {BlockingRole, "blocking"},
+            {TimeSpentRole, "timeSpent"},
+            {RunningSinceRole, "runningSince"}};
 }
 
 int TaskListModel::activeCount() const {

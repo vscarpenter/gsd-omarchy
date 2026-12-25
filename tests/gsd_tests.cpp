@@ -35,6 +35,7 @@
 #include "systemdwaketimer.h"
 #include "task.h"
 #include "tasklistmodel.h"
+#include "timetracking.h"
 #include "taskstore.h"
 #include "theme.h"
 #include "translator.h"
@@ -2125,6 +2126,167 @@ private slots:
         QCOMPARE(backend.blockerChoices(review, {}, "step").size(), 6);
     }
 
+    void timeIsTrackedInWholeMinutes() {
+        const QDateTime start = QDateTime::fromString("2026-12-24T09:00:00.000Z", Qt::ISODateWithMs);
+        Task task;
+        task.id = "t";
+        task.title = "Timed";
+
+        // Starting adds an entry with no end, and a task has one timer.
+        QVERIFY(!TimeTracking::runningSince(task));
+        QVERIFY(!TimeTracking::stop(task, start));
+        const auto started = TimeTracking::start(task, start);
+        QVERIFY(started);
+        QCOMPARE(started->timeEntries.size(), 1);
+        QCOMPARE(started->timeEntries[0].id.size(), 8);
+        QCOMPARE(TimeTracking::runningSince(*started), std::optional<QDateTime>(start));
+        QVERIFY(!TimeTracking::start(*started, start.addSecs(5)));
+        // While it runs it counts for nothing.
+        QCOMPARE(TimeTracking::spent(*started), 0);
+
+        // Each entry is rounded down to whole minutes, then they are added:
+        // 119 seconds are one minute, and two of 90 seconds are two.
+        auto run = [](Task from, const QDateTime &at, int seconds) {
+            return *TimeTracking::stop(*TimeTracking::start(from, at), at.addSecs(seconds));
+        };
+        QCOMPARE(TimeTracking::spent(run(task, start, 59)), 0);
+        QCOMPARE(TimeTracking::spent(run(task, start, 60)), 1);
+        QCOMPARE(TimeTracking::spent(run(task, start, 119)), 1);
+        const Task twice = run(run(task, start, 90), start.addSecs(600), 90);
+        QCOMPARE(twice.timeEntries.size(), 2);
+        QCOMPARE(TimeTracking::spent(twice), 2);
+        QVERIFY(!TimeTracking::runningSince(twice));
+        // A clock set back while it ran leaves an entry of no length, not
+        // one that ends before it starts.
+        const Task back = *TimeTracking::stop(*started, start.addSecs(-3600));
+        QCOMPARE(back.timeEntries[0].endedAt, start);
+        QCOMPARE(TimeTracking::spent(back), 0);
+
+        // Said as the other apps say it.
+        English english;
+        TaskStore store(":memory:");
+        Backend backend(&store);
+        QCOMPARE(backend.formatMinutes(0), QString("< 1m"));
+        QCOMPARE(backend.formatMinutes(1), QString("1m"));
+        QCOMPARE(backend.formatMinutes(59), QString("59m"));
+        QCOMPARE(backend.formatMinutes(60), QString("1h"));
+        QCOMPARE(backend.formatMinutes(125), QString("2h 5m"));
+        QCOMPARE(backend.formatMinutes(10080), QString("168h"));
+    }
+
+    void aTasksTimerIsStartedAndStopped() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T09:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        Backend backend(&store);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        QCOMPARE(backend.capture("Draft the report !!"), QString());
+        const QString id = backend.selectedId();
+        auto shown = [&](int role) {
+            auto *list = qobject_cast<TaskListModel *>(backend.quadrants().at(0));
+            return list->data(list->index(list->indexOf(id)), role);
+        };
+
+        // Started, the row counts from then and the window has a clock to tick.
+        QCOMPARE(backend.runningTimers(), 0);
+        backend.toggleTimer(id);
+        QCOMPARE(backend.runningTimers(), 1);
+        QCOMPARE(shown(TaskListModel::RunningSinceRole).toDouble(), double(clock.toMSecsSinceEpoch()));
+        QCOMPARE(shown(TaskListModel::TimeSpentRole).toInt(), 0);
+        QVERIFY(notices.last().startsWith("Timer started for \"Draft the report\""));
+        QCOMPARE(backend.now(), double(clock.toMSecsSinceEpoch()));
+        QVERIFY(backend.task(id).value("timed").toBool());
+
+        // Stopped 25 and a half minutes on, it came to 25.
+        clock = clock.addSecs(25 * 60 + 30);
+        backend.toggleTimer(id);
+        QCOMPARE(backend.runningTimers(), 0);
+        QCOMPARE(shown(TaskListModel::RunningSinceRole).toDouble(), 0.0);
+        QCOMPARE(shown(TaskListModel::TimeSpentRole).toInt(), 25);
+        QCOMPARE(notices.last(), QString("Timer stopped for \"Draft the report\": 25m this time, 25m in all."));
+        QCOMPARE(backend.task(id).value("tracked").toInt(), 25);
+        // It is kept as an entry with both ends, and the total is written
+        // beside the entries as the other apps write it.
+        const QJsonObject written = store.task(id)->toJson();
+        QCOMPARE(written.value("timeSpent").toInt(), 25);
+        const QJsonObject entry = written.value("timeEntries").toArray().at(0).toObject();
+        QCOMPARE(entry.value("startedAt").toString(), QString("2026-12-24T09:00:00.000Z"));
+        QCOMPARE(entry.value("endedAt").toString(), QString("2026-12-24T09:25:30.000Z"));
+
+        // Both can be taken back: the stop, so that it runs on, and the start.
+        backend.undo();
+        QCOMPARE(backend.runningTimers(), 1);
+        backend.undo();
+        QVERIFY(store.task(id)->timeEntries.isEmpty());
+        backend.redo();
+        backend.redo();
+        QCOMPARE(TimeTracking::spent(*store.task(id)), 25);
+
+        // A second run adds to the first.
+        clock = clock.addSecs(3600);
+        backend.toggleTimer(id);
+        clock = clock.addSecs(40 * 60);
+        backend.toggleTimer(id);
+        QCOMPARE(notices.last(), QString("Timer stopped for \"Draft the report\": 40m this time, 1h 5m in all."));
+
+        // Completing a task stops its timer, and a completed task is not timed.
+        backend.toggleTimer(id);
+        clock = clock.addSecs(10 * 60);
+        backend.toggleCompleted(id);
+        QCOMPARE(backend.runningTimers(), 0);
+        QCOMPARE(TimeTracking::spent(*store.task(id)), 75);
+        backend.toggleTimer(id);
+        QVERIFY(notices.last().contains("completed task is not timed"));
+        QCOMPARE(store.task(id)->timeEntries.size(), 3);
+        // Taking the completion back has it running again, as it was.
+        backend.undo();
+        QCOMPARE(backend.runningTimers(), 1);
+        backend.toggleTimer(id);
+
+        // A task that repeats starts its next round with no time on it.
+        QCOMPARE(saveWith(backend, id, {{"dueDate", "2026-12-24"}, {"recurrence", "daily"}}), QString());
+        backend.toggleCompleted(id);
+        const QString next = backend.selectedId() == id ? QString() : backend.selectedId();
+        for (const Task &task : store.tasks())
+            if (task.id != id) {
+                QVERIFY(task.timeEntries.isEmpty());
+                QCOMPARE(task.title, QString("Draft the report"));
+            }
+        Q_UNUSED(next);
+        QCOMPARE(store.tasks().size(), 2);
+
+        // With nothing selected there is nothing to time, and it says so.
+        backend.toggleTimer(QString());
+        QVERIFY(notices.last().contains("Select a task"));
+    }
+
+    void anEstimateIsMinutesUpToAWeek() {
+        English english;
+        TaskStore store(":memory:");
+        Backend backend(&store);
+        QCOMPARE(backend.capture("Paint the fence"), QString());
+        const QString id = backend.selectedId();
+        QCOMPARE(backend.task(id).value("estimate").toString(), QString());
+        QVERIFY(!backend.task(id).value("timed").toBool());
+
+        QCOMPARE(saveWith(backend, id, {{"estimate", " 90 "}}), QString());
+        QCOMPARE(store.task(id)->estimatedMinutes, std::optional<int>(90));
+        QCOMPARE(backend.task(id).value("estimate").toString(), QString("90"));
+        for (const QString &bad : {QString("0"), QString("10081"), QString("-5"), QString("an hour"), QString("1.5")})
+            QVERIFY2(saveWith(backend, id, {{"estimate", bad}}).contains("1 to 10,080 minutes"), qPrintable(bad));
+        QCOMPARE(store.task(id)->estimatedMinutes, std::optional<int>(90));
+        QCOMPARE(saveWith(backend, id, {{"estimate", "10080"}}), QString());
+        // A draft that says nothing of it leaves it be; an empty one clears it.
+        QVariantMap bare = backend.task(id);
+        bare.remove("estimate");
+        QCOMPARE(backend.save(id, bare), QString());
+        QCOMPARE(store.task(id)->estimatedMinutes, std::optional<int>(10080));
+        QCOMPARE(saveWith(backend, id, {{"estimate", ""}}), QString());
+        QVERIFY(!store.task(id)->estimatedMinutes.has_value());
+    }
+
     void aStoreThatWillNotOpenIsSaid() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("gsd.sqlite"), "this is not a database, and it is long enough to be read as one"));
@@ -3317,7 +3479,7 @@ private slots:
         QTRY_VERIFY(palette->property("opened").toBool());
         // Every command, the one about reminding with the app closed among
         // them, since this window has a wake timer.
-        QCOMPARE(paletteList->property("count").toInt(), 14);
+        QCOMPARE(paletteList->property("count").toInt(), 15);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -3693,6 +3855,48 @@ private slots:
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
         QTRY_VERIFY(!editor->property("visible").toBool());
         QVERIFY(store.task(brackets)->dependencies.isEmpty());
+
+        // S starts the selected task's timer, and its row counts up; S
+        // again stops it.
+        QCOMPARE(backend.selectedId(), brackets);
+        std::function<void(QQuickItem *, const QString &, QList<QQuickItem *> &)> named =
+            [&](QQuickItem *from, const QString &name, QList<QQuickItem *> &found) {
+                for (auto *child : from->childItems()) {
+                    if (child->objectName() == name && child->isVisible())
+                        found << child;
+                    named(child, name, found);
+                }
+            };
+        auto timers = [&] {
+            QList<QQuickItem *> found;
+            named(window->contentItem(), "timer", found);
+            return found;
+        };
+        QVERIFY(timers().isEmpty());
+        QTest::keyClick(window, Qt::Key_S);
+        QVERIFY(TimeTracking::runningSince(*store.task(brackets)).has_value());
+        QTRY_COMPARE(timers().size(), 1);
+        QVERIFY2(timers().first()->property("text").toString().startsWith("Timing 0:00"),
+                 qPrintable(timers().first()->property("text").toString()));
+        snap(window, "matrix-timing");
+        QTest::keyClick(window, Qt::Key_S);
+        QVERIFY(!TimeTracking::runningSince(*store.task(brackets)).has_value());
+        QTRY_VERIFY(timers().isEmpty());
+        // The editor takes an estimate, and says what it comes to beside
+        // the time tracked so far.
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *estimate = editor->findChild<QObject *>("editorEstimate");
+        auto *trackedLabel = editor->findChild<QObject *>("editorTracked");
+        QVERIFY(estimate && trackedLabel);
+        QCOMPARE(trackedLabel->property("text").toString(), QString("Tracked < 1m"));
+        QVERIFY(QMetaObject::invokeMethod(estimate, "forceActiveFocus"));
+        type(window, "90");
+        QCOMPARE(trackedLabel->property("text").toString(), QString("Tracked < 1m of 1h 30m"));
+        snap(window, "editor-estimate");
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(store.task(brackets)->estimatedMinutes, std::optional<int>(90));
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

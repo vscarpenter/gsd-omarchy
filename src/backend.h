@@ -50,6 +50,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString selectedId READ selectedId WRITE select NOTIFY selectedIdChanged)
     Q_PROPERTY(bool showCompleted READ showCompleted WRITE setShowCompleted NOTIFY showCompletedChanged)
     Q_PROPERTY(int taskCount READ taskCount NOTIFY tasksChanged)
+    // How many tasks have a timer running: with none, no clock needs to tick.
+    Q_PROPERTY(int runningTimers READ runningTimers NOTIFY tasksChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
     // Why the tasks could not be opened; empty when all is well.
@@ -95,6 +97,7 @@ public:
     bool showCompleted() const { return m_showCompleted; }
     void setShowCompleted(bool show);
     int taskCount() const { return m_store->tasks().size(); }
+    int runningTimers() const;
     bool canUndo() const { return m_undone < m_history.size(); }
     bool canRedo() const { return m_undone > 0; }
     QString storeProblem() const;
@@ -160,6 +163,15 @@ public:
     // Holds the task's reminders for so many minutes from now, or with 0
     // ends the snooze. It can be undone.
     Q_INVOKABLE void snooze(const QString &id, int minutes);
+    // Starts the task's timer, or stops the one that runs. Says what it
+    // did, and can be undone.
+    Q_INVOKABLE void toggleTimer(const QString &id);
+    // Minutes as the apps say them: "< 1m", "45m", "2h", "2h 5m". Takes the
+    // language so a binding follows a switch of it.
+    Q_INVOKABLE QString formatMinutes(int minutes, const QString &language = {}) const;
+    // The time by the app's clock, in milliseconds since 1970, for saying
+    // how long a timer has run.
+    Q_INVOKABLE double now() const { return static_cast<double>(m_store->currentTime().toMSecsSinceEpoch()); }
     // The machine is going to sleep, or has woken: a wake is a moment to
     // look at the day and the reminders, which no timer counted meanwhile.
 public slots:

@@ -79,6 +79,18 @@ ApplicationWindow {
     }
     readonly property bool hasSelection: backend.selectedId !== ""
 
+    // The time, for the rows whose timer runs. It ticks only while one
+    // does and the window shows: each second while the window is the one
+    // in use, and each minute, without the seconds, while it is not.
+    property double clock: backend.now()
+    Timer {
+        running: backend.runningTimers > 0 && win.visible
+        interval: win.active ? 1000 : 60000
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: win.clock = backend.now()
+    }
+
     // A window's shortcuts are not heard while a dialog or popup is up, so
     // each of those carries the keys that work inside it.
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.open() }
@@ -99,6 +111,7 @@ ApplicationWindow {
     Shortcut { sequences: ["Delete", "D"]; enabled: win.inMatrix && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
     Shortcut { sequence: "A"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.archive(backend.selectedId) }
     Shortcut { sequence: "Z"; enabled: win.inMatrix && win.hasSelection; onActivated: snoozeMenu.openFor(backend.selectedId) }
+    Shortcut { sequence: "S"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.toggleTimer(backend.selectedId) }
     Shortcut { sequences: ["Up", "K"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, -1) }
     Shortcut { sequences: ["Down", "J"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, 1) }
     // Left and right follow the screen, so they swap when the window mirrors.
@@ -238,6 +251,8 @@ ApplicationWindow {
                         title: win.quadrantNames[index]
                         hint: win.quadrantHints[index]
                         ink: win.quadrantInks[index]
+                        clock: win.clock
+                        precise: win.active
                         onEdit: taskId => editor.openFor(taskId)
                     }
                 }
@@ -372,6 +387,20 @@ ApplicationWindow {
         property var reminderOptions: []
         // The tasks this one waits for, each with its id, its title and
         // whether it is completed; and the titles of those that wait for it.
+        // The minutes tracked on it so far, and whether it was ever timed.
+        property int tracked: 0
+        property bool timed: false
+        // What the estimate comes to beside what was tracked. Takes the
+        // language so it follows a switch of it.
+        function trackedText(typed, language) {
+            const estimate = /^[0-9]+$/.test(typed.trim()) ? parseInt(typed.trim()) : 0
+            if (timed && estimate > 0)
+                return qsTr("Tracked %1 of %2").arg(backend.formatMinutes(tracked, language))
+                                               .arg(backend.formatMinutes(estimate, language))
+            if (timed)
+                return qsTr("Tracked %1").arg(backend.formatMinutes(tracked, language))
+            return estimate >= 60 ? backend.formatMinutes(estimate, language) : ""
+        }
         property var blockers: []
         property var blocking: []
         property int blockerChoice: 0
@@ -384,7 +413,8 @@ ApplicationWindow {
             return { title: titleField.text, note: noteField.text, urgent: urgentBox.checked,
                      important: importantBox.checked, tags: tagsField.text, dueDate: dateField.text,
                      dueTime: timeField.text, reminder: reminder, recurrence: recurrence, subtasks: rows,
-                     typedSubtask: subtaskField.text, blockers: blockers.map(blocker => blocker.id) }
+                     typedSubtask: subtaskField.text, blockers: blockers.map(blocker => blocker.id),
+                     estimate: estimateField.text }
         }
         function openFor(id) {
             const task = backend.task(id)
@@ -407,6 +437,9 @@ ApplicationWindow {
             subtaskField.text = ""
             blockers = task.blockers
             blocking = task.blocking
+            estimateField.text = task.estimate
+            tracked = task.tracked
+            timed = task.timed
             blockerField.text = ""
             editorProblem.text = ""
             confirming = false
@@ -586,6 +619,30 @@ ApplicationWindow {
                         placeholderText: qsTr("Tags, separated by commas")
                         Material.roundedScale: theme.radius
                         onAccepted: editor.save()
+                    }
+                    TextField {
+                        id: estimateField
+                        objectName: "editorEstimate"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        placeholderText: qsTr("Estimate, in minutes")
+                        maximumLength: 5
+                        inputMethodHints: Qt.ImhDigitsOnly
+                        Material.roundedScale: theme.radius
+                        onAccepted: editor.save()
+                    }
+                    // What was tracked beside what was meant, in red once
+                    // it is over.
+                    Label {
+                        objectName: "editorTracked"
+                        Layout.fillWidth: true
+                        visible: text !== ""
+                        text: editor.trackedText(estimateField.text, translator.language)
+                        color: editor.timed && /^[0-9]+$/.test(estimateField.text.trim())
+                               && editor.tracked > parseInt(estimateField.text.trim())
+                                   ? (theme.colors.red || theme.accent) : win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
                     }
                 }
 
@@ -1561,6 +1618,7 @@ ApplicationWindow {
             { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
+            { key: "timer", label: qsTr("Start or stop the timer"), keys: "S" },
             { key: "settings", label: qsTr("Settings"), keys: "Ctrl+," },
             { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
             { key: "closed", label: backend.remindWhenClosed ? qsTr("Remind only while GSD is open") : qsTr("Remind with GSD closed too"), keys: "" },
@@ -1599,6 +1657,8 @@ ApplicationWindow {
                     captureField.forceActiveFocus()
                 } else if (ref === "closed") {
                     backend.remindWhenClosed = !backend.remindWhenClosed
+                } else if (ref === "timer") {
+                    backend.toggleTimer(backend.selectedId)
                 } else if (ref === "settings") {
                     settingsDialog.open()
                 } else if (ref === "reminders") {
@@ -1788,6 +1848,7 @@ ApplicationWindow {
                     { keys: "1 2 3 4", action: qsTr("Move the task to a quadrant") },
                     { keys: "Delete", action: qsTr("Delete the task") },
                     { keys: "Z", action: qsTr("Snooze the task's reminders") },
+                    { keys: "S", action: qsTr("Start or stop the task's timer") },
                     { keys: "A", action: qsTr("Archive the completed task") },
                     { keys: "Shift+A", action: qsTr("Show the archive") },
                     { keys: "T", action: qsTr("Show the trash") },

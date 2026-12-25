@@ -33,6 +33,7 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `1` `2` `3` `4` | Move the task to a quadrant |
 | `Delete` or `D` | Delete the task |
 | `Z` | Snooze the task's reminders |
+| `S` | Start or stop the task's timer |
 | `A` | Archive the completed task |
 | `Shift+A` | Show the archive |
 | `T` | Show the trash |
@@ -69,8 +70,15 @@ In either, `Up` and `Down` move along the list, `R` restores the task as it was,
 - **Repeats.** Daily, weekly or monthly. Completing a task that repeats adds the next one, due a day, a week or a month on, with its subtasks to do again. The finished one stays as history, and one `Ctrl+Z` takes back both.
 - **Subtasks.** Type one and press `Enter`. On a subtask, `Space` ticks it, `Alt+Up` and `Alt+Down` move it, and `Delete` removes it. The task's row shows how many are done.
 - **Blocked by.** The tasks this one waits for. Type some of a task's title, choose with `Up` and `Down`, and `Enter` adds it; on a blocker, `Delete` removes it. A task that already waits for this one, straight or through others, is shown and cannot be picked, since that would close a circle. A task can wait for 50 others at most.
+- **Estimate.** How many minutes it should take, up to a week (10,080). Beside it the editor says what has been tracked, in red once that is over the estimate.
 
 A row says "Blocked by 2" while two of the tasks it waits for are still to do, and "Blocking 1" when another task waits for it. Completing a blocker frees what waited for it. Deleting a task takes it out of every task's blockers, and `Ctrl+Z` puts it back in them.
+
+## Time tracking
+
+`S` starts a timer on the selected task, and `S` again stops it. While it runs, the task's row counts up; afterwards it says what the task has come to, like "Tracked 1h 5m". Each run is rounded down to whole minutes, and the runs are added.
+
+The timer is a note of when it was started, not something that runs: it goes on with GSD closed, and the clock on the row ticks only while a timer runs and the window shows. A task has one timer, and several tasks can be timed at once. Completing a task stops its timer, and a completed task is not timed. `Ctrl+Z` takes back a start or a stop.
 
 ## Reminders
 
@@ -101,9 +109,9 @@ A row that cannot be read is left out and counted; it never costs the rest of th
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, the command palette, and import and export.
 
-Not here yet: time tracking, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: smart views, and sync with the other GSD apps. A backup's smart views are left out on import.
 
 ## Staying in step with the other apps
 

@@ -1,5 +1,7 @@
 #include "task.h"
 
+#include "timetracking.h"
+
 #include <QJsonArray>
 #include <QRandomGenerator>
 #include <QTimeZone>
@@ -168,6 +170,10 @@ QJsonObject Task::toJson() const {
         entryRows << row;
     }
     json["timeEntries"] = entryRows;
+    // The total the entries add up to, written as the web and iOS apps
+    // write it. It is worked out again from the entries when read.
+    if (const int spent = TimeTracking::spent(*this); spent > 0)
+        json["timeSpent"] = spent;
     putDate(json, "savedAt", savedAt);
     if (focusDate)
         json["focusDate"] = *focusDate;

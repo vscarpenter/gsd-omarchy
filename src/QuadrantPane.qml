@@ -9,6 +9,18 @@ Rectangle {
     id: pane
 
     required property var tasks
+    // The time by the app's clock, for a timer that runs, and whether
+    // to count its seconds: the window keeps both.
+    property double clock: 0
+    property bool precise: true
+    // How long a timer has run, as hours, minutes and, when they are
+    // counted, seconds.
+    function elapsed(since, now, seconds) {
+        const run = Math.max(0, Math.floor((now - since) / 1000))
+        const two = n => (n < 10 ? "0" : "") + n
+        const upTo = Math.floor(run / 3600) + ":" + two(Math.floor(run % 3600 / 60))
+        return seconds ? upTo + ":" + two(run % 60) : upTo
+    }
     required property string title
     required property string hint
     // The quadrant's own color. It marks the header and the completion disc;
@@ -118,6 +130,8 @@ Rectangle {
                 required property double snoozedUntil
                 required property int blockedBy
                 required property int blocking
+                required property int timeSpent
+                required property double runningSince
                 readonly property bool selected: taskId === backend.selectedId
 
                 width: ListView.view.width
@@ -202,7 +216,7 @@ Rectangle {
                             Layout.fillWidth: true
                             spacing: 8
                             visible: due.visible || repeats.visible || progress.visible || waits.visible
-                                     || holds.visible || detail.text !== ""
+                                     || holds.visible || timing.visible || tracked.visible || detail.text !== ""
                             opacity: row.completed ? 0.6 : 1
 
                             Label {
@@ -240,6 +254,25 @@ Rectangle {
                                 objectName: "blocking"
                                 visible: row.blocking > 0
                                 text: qsTr("Blocking %Ln", "", row.blocking)
+                                color: pane.muted
+                                font.pixelSize: 12
+                            }
+                            // A timer that runs counts up; one that has
+                            // run says what it came to.
+                            Label {
+                                id: timing
+                                objectName: "timer"
+                                visible: row.runningSince > 0
+                                text: qsTr("Timing %1").arg(pane.elapsed(row.runningSince, pane.clock, pane.precise))
+                                color: theme.foreground
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            Label {
+                                id: tracked
+                                objectName: "tracked"
+                                visible: row.runningSince === 0 && row.timeSpent > 0
+                                text: qsTr("Tracked %1").arg(backend.formatMinutes(row.timeSpent, translator.language))
                                 color: pane.muted
                                 font.pixelSize: 12
                             }

@@ -113,6 +113,11 @@ public:
     // Holds a task's reminders until then, a year at most. An invalid time
     // ends the snooze.
     std::optional<Task> snooze(const QString &id, const QDateTime &until);
+    // Starts the task's timer, or stops it. Starting is refused for a
+    // task that is completed, saved for later, or timed already; stopping
+    // for one with no timer running. Completing a task stops its timer.
+    std::optional<Task> startTimer(const QString &id);
+    std::optional<Task> stopTimer(const QString &id);
 
     // A small setting, kept beside the tasks.
     QString setting(const QString &key, const QString &fallback = {}) const;

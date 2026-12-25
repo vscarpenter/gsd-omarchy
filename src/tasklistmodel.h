@@ -38,7 +38,9 @@ public:
         // when it is not snoozed.
         SnoozedUntilRole,
         BlockedByRole,
-        BlockingRole
+        BlockingRole,
+        TimeSpentRole,
+        RunningSinceRole
     };
 
     using QAbstractListModel::QAbstractListModel;

@@ -1,5 +1,7 @@
 #include "taskstore.h"
 
+#include "timetracking.h"
+
 #include <algorithm>
 
 #include "recurrence.h"
@@ -230,6 +232,10 @@ std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed, s
     current->completed = completed;
     current->completedAt = completed ? now : QDateTime();
     current->updatedAt = now;
+    // The work on it is over, so its timer stops with it.
+    if (completed)
+        if (const auto stopped = TimeTracking::stop(*current, now))
+            current = stopped;
     const std::optional<Task> following = completed ? Recurrence::next(*current, now, m_zone) : std::nullopt;
 
     // A state change never refuses a task for a limit it already broke
@@ -636,6 +642,33 @@ std::optional<Task> TaskStore::snooze(const QString &id, const QDateTime &until)
     const QDateTime longest = currentTime().addDays(Snooze::maxDays);
     current->snoozedUntil = until.isValid() ? std::min(until.toUTC(), longest) : QDateTime();
     return update(*current);
+}
+
+std::optional<Task> TaskStore::startTimer(const QString &id) {
+    const auto current = task(id);
+    if (!current || current->completed || current->savedAt.isValid())
+        return std::nullopt;
+    const auto started = TimeTracking::start(*current, currentTime());
+    return started ? update(*started) : std::nullopt;
+}
+
+std::optional<Task> TaskStore::stopTimer(const QString &id) {
+    const auto current = task(id);
+    if (!m_open || !current)
+        return std::nullopt;
+    auto stopped = TimeTracking::stop(*current, currentTime());
+    if (!stopped)
+        return std::nullopt;
+    // A state change: it must work for a task over a limit somewhere too,
+    // or its timer could never be stopped.
+    stopped->updatedAt = currentTime();
+    if (!write(*stopped))
+        return std::nullopt;
+    for (Task &existing : m_tasks)
+        if (existing.id == id)
+            existing = *stopped;
+    emit changed();
+    return stopped;
 }
 
 QString TaskStore::setting(const QString &key, const QString &fallback) const {
