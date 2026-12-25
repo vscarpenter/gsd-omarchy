@@ -7019,6 +7019,40 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!palette->property("visible").toBool());
 
+        // The header says whose window this is: the GSD mark and its name,
+        // in the brand's pigments for a dark ground while the theme is
+        // dark, and drawn, which a file missing from the binary is not.
+        auto *brand = item(window->contentItem(), "brand");
+        QVERIFY(brand);
+        const int ready = 1; // Image.Ready
+        QVERIFY(brand->property("visible").toBool());
+        QCOMPARE(brand->property("source").toUrl(), QUrl("qrc:/gsd-lockup-dark.svg"));
+        QTRY_COMPARE(brand->property("status").toInt(), ready);
+        // The name is never smaller than the brand allows, and its shape is kept.
+        QCOMPARE(brand->property("height").toInt(), 40);
+        QCOMPARE(brand->property("paintedWidth").toInt(), brand->property("width").toInt());
+        QVERIFY(qAbs(brand->property("paintedHeight").toDouble() - 40) < 1);
+        QCOMPARE(brand->property("x").toInt(), 2);
+        QVERIFY(capture->property("x").toInt() >= brand->property("x").toInt() + brand->property("width").toInt() + 18);
+        // A narrow window keeps the mark and gives the name's room to the
+        // capture bar.
+        const int wide = window->width();
+        window->setWidth(800);
+        QTRY_COMPARE(brand->property("source").toUrl(), QUrl("qrc:/gsd-mark-dark.svg"));
+        QTRY_COMPARE(brand->property("status").toInt(), ready);
+        QTRY_COMPARE(brand->property("width").toInt(), 32);
+        QCOMPARE(brand->property("height").toInt(), 32);
+        snap(window, "header-narrow");
+        window->setWidth(wide);
+        QTRY_COMPARE(brand->property("source").toUrl(), QUrl("qrc:/gsd-lockup-dark.svg"));
+        // A light theme brings the pigments for a light ground, at once.
+        QVERIFY(QDir(dir.path()).mkpath("theme"));
+        QVERIFY(write(dir.path() + "/theme/colors.toml", "background = \"#fafafa\"\nforeground = \"#202020\"\n"));
+        QTRY_VERIFY(theme.light());
+        QTRY_COMPARE(brand->property("source").toUrl(), QUrl("qrc:/gsd-lockup.svg"));
+        QTRY_COMPARE(brand->property("status").toInt(), ready);
+        snap(window, "header-light");
+
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

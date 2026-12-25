@@ -241,10 +241,33 @@ ApplicationWindow {
             anchors.margins: 16
             spacing: 12
 
-            // The capture bar: one line in, one task out.
+            // The header: whose window this is, and the capture bar, one
+            // line in, one task out.
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 12
+
+                // The GSD mark with its name beside it, or the mark alone
+                // where the window is narrow. The files are the brand's
+                // own, in its pigments for a light ground and for a dark
+                // one, and are shown as they are: not coloured by the
+                // theme, not mirrored, the name never smaller than the 40
+                // pixels the brand asks for, and with a tile's width of
+                // room around them.
+                Image {
+                    objectName: "brand"
+                    readonly property bool named: win.width >= 900
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.leftMargin: 2
+                    Layout.rightMargin: 6
+                    Layout.preferredHeight: named ? 40 : 32
+                    Layout.preferredWidth: named ? 122 : 32
+                    source: "qrc:/gsd-" + (named ? "lockup" : "mark") + (theme.light ? "" : "-dark") + ".svg"
+                    sourceSize: Qt.size(width, height)
+                    fillMode: Image.PreserveAspectFit
+                    Accessible.role: Accessible.Graphic
+                    Accessible.name: "GSD Task Manager"
+                }
 
                 TextField {
                     id: captureField
