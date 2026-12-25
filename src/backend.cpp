@@ -37,8 +37,8 @@ bool before(const Task &a, const Task &b) {
 
 } // namespace
 
-Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, QObject *parent)
-    : QObject(parent), m_store(store), m_picker(picker) {
+Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeTimer *wake, QObject *parent)
+    : QObject(parent), m_store(store), m_picker(picker), m_wake(notifier ? wake : nullptr) {
     if (m_picker) {
         connect(m_picker, &FilePicker::openSelected, this, &Backend::readBackup);
         connect(m_picker, &FilePicker::saveSelected, this, &Backend::writeBackup);
@@ -62,10 +62,38 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, QObje
         });
         // A snooze that ran out is no longer said on the task's row.
         connect(m_reminders, &ReminderScheduler::moved, this, &Backend::refresh);
-        connect(notifier, &Notifier::chosen, this, &Backend::onReminderChosen);
+        connect(notifier, &Notifier::chosen, this, &Backend::reminderChosen);
         connect(notifier, &Notifier::failed, this,
                 [this](const QString &reason) { emit problem(tr("A reminder could not be shown: %1").arg(reason)); });
     }
+    if (m_wake) {
+        connect(m_wake, &WakeTimer::failed, this, [this](const QString &reason) {
+            emit problem(tr("Reminders can't be set up for when GSD is closed: %1").arg(reason));
+        });
+        applyWake();
+    }
+}
+
+bool Backend::remindWhenClosed() const {
+    return m_store->setting(QStringLiteral("remindWhenClosed"), QStringLiteral("1")) != QLatin1String("0");
+}
+
+void Backend::setRemindWhenClosed(bool on) {
+    if (on == remindWhenClosed())
+        return;
+    m_store->setSetting(QStringLiteral("remindWhenClosed"), on ? QStringLiteral("1") : QStringLiteral("0"));
+    applyWake();
+    emit remindWhenClosedChanged();
+    emit notice(on ? tr("Reminders will come with GSD closed too.") : tr("Reminders will come only while GSD is open."));
+}
+
+void Backend::applyWake() {
+    if (!m_wake)
+        return;
+    // With reminders off there is nothing to wake for either.
+    const bool wanted = remindersOn() && remindWhenClosed();
+    m_wake->setEnabled(wanted);
+    m_reminders->setWakeTimer(wanted ? m_wake : nullptr);
 }
 
 void Backend::sleeping(bool goingToSleep) {
@@ -79,11 +107,12 @@ void Backend::setRemindersOn(bool on) {
         return;
     settings.enabled = on;
     m_store->setReminderSettings(settings);
+    applyWake();
     emit remindersOnChanged();
     emit notice(on ? tr("Reminders are on.") : tr("Reminders are off. No task will remind you until they are on again."));
 }
 
-void Backend::onReminderChosen(const QString &id, const QString &action) {
+void Backend::reminderChosen(const QString &id, const QString &action) {
     const auto task = m_store->task(id);
     if (!task)
         return;

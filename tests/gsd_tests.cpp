@@ -19,7 +19,9 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "applink.h"
 #include "backend.h"
+#include "background.h"
 #include "backup.h"
 #include "captureparser.h"
 #include "duedate.h"
@@ -30,11 +32,13 @@
 #include "reminder.h"
 #include "reminders.h"
 #include "shelfmodel.h"
+#include "systemdwaketimer.h"
 #include "task.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
 #include "theme.h"
 #include "translator.h"
+#include "waketimer.h"
 
 namespace {
 
@@ -157,6 +161,31 @@ public:
     void withdraw(const QString &taskId) override { withdrawn << taskId; }
     QList<Shown> shown;
     QStringList withdrawn;
+};
+
+// A wake timer that keeps what it was asked, and does nothing.
+class RecordingWakeTimer : public WakeTimer {
+public:
+    // Like the real one, it says it is idle as soon as it has nothing to do.
+    void setEnabled(bool on) override {
+        enabled << on;
+        emit idle();
+    }
+    void arm(const QDateTime &when) override { armed << when; }
+    bool busy() const override { return false; }
+    QList<bool> enabled;
+    QList<QDateTime> armed;
+};
+
+// The app with the window, as the reminders that run without it see it.
+class RecordingAppLink : public AppLink {
+public:
+    bool running() const override { return up; }
+    void send(const QString &taskId, const QString &action) override { sent << QStringList{taskId, action}; }
+    void open(const QString &taskId) override { opened << taskId; }
+    bool up = false;
+    QList<QStringList> sent;
+    QStringList opened;
 };
 
 // The desktop's notification service as a test sees it: the same methods
@@ -1250,8 +1279,7 @@ private slots:
     void remindersGoToTheDesktopsNotificationService() {
         // A connection between the two ends alone, with no bus in between,
         // so this runs wherever the tests do.
-        QTemporaryDir dir;
-        QDBusServer server("unix:tmpdir=" + dir.path());
+        QDBusServer server(QString("unix:abstract=gsd-tests-%1").arg(QCoreApplication::applicationPid()));
         QVERIFY2(server.isConnected(), qPrintable(server.lastError().message()));
         StandInNotifications desktop;
         std::optional<QDBusConnection> serverSide;
@@ -1324,6 +1352,336 @@ private slots:
         DesktopNotifier alone(QDBusConnection("gsd-test-nobody"), QString());
         connect(&alone, &Notifier::failed, this, [&](const QString &reason) { failures << reason; });
         alone.show("task-one", "Call the bank", "", {});
+        QTRY_COMPARE(failures.size(), 1);
+    }
+
+    void theNextReminderIsArmedForWhenTheAppIsClosed() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        RecordingNotifier notifier;
+        RecordingWakeTimer wake;
+        Backend backend(&store, nullptr, &notifier, &wake);
+        QStringList problems;
+        connect(&backend, &Backend::problem, this, [&](const QString &text) { problems << text; });
+        auto at = [](const QString &time) { return QDateTime::fromString("2026-12-24T" + time + ":00.000Z", Qt::ISODateWithMs); };
+
+        // Set up from the start, with nothing ahead yet.
+        QVERIFY(backend.canRemindWhenClosed() && backend.remindWhenClosed());
+        QCOMPARE(wake.enabled, QList<bool>{true});
+        QVERIFY(!wake.armed.last().isValid());
+
+        // Each change that moves the next reminder arms its time.
+        QCOMPARE(backend.capture("Call the bank"), QString());
+        const QString bank = backend.selectedId();
+        QCOMPARE(saveWith(backend, bank, {{"dueDate", "2026-12-24"}, {"dueTime", "15:00"}, {"reminder", 30}}), QString());
+        QCOMPARE(wake.armed.last(), at("14:30"));
+        QCOMPARE(backend.capture("Pay the rent"), QString());
+        const QString rent = backend.selectedId();
+        QCOMPARE(saveWith(backend, rent, {{"dueDate", "2026-12-24"}, {"dueTime", "13:00"}, {"reminder", 0}}), QString());
+        QCOMPARE(wake.armed.last(), at("13:00"));
+        backend.toggleCompleted(rent);
+        QCOMPARE(wake.armed.last(), at("14:30"));
+
+        // Once shown here, the next one is armed, or none.
+        clock = at("14:30");
+        backend.checkDay();
+        QCOMPARE(notifier.shown.size(), 1);
+        QVERIFY(!wake.armed.last().isValid());
+
+        // Only while GSD is open: what was set up is taken away, and
+        // nothing more is armed. Back on, it is set up again.
+        backend.toggleCompleted(rent);
+        QCOMPARE(saveWith(backend, rent, {{"dueTime", "18:00"}}), QString());
+        QCOMPARE(wake.armed.last(), at("18:00"));
+        const qsizetype armedSoFar = wake.armed.size();
+        backend.setRemindWhenClosed(false);
+        QCOMPARE(wake.enabled.last(), false);
+        QCOMPARE(store.setting("remindWhenClosed"), QString("0"));
+        QCOMPARE(saveWith(backend, rent, {{"dueTime", "19:00"}}), QString());
+        QCOMPARE(wake.armed.size(), armedSoFar);
+        backend.setRemindWhenClosed(true);
+        QCOMPARE(wake.enabled.last(), true);
+        QCOMPARE(wake.armed.last(), at("19:00"));
+        // With reminders off altogether there is nothing to wake for.
+        backend.setRemindersOn(false);
+        QCOMPARE(wake.enabled.last(), false);
+        backend.setRemindersOn(true);
+        QCOMPARE(wake.enabled.last(), true);
+        QCOMPARE(wake.armed.last(), at("19:00"));
+
+        // What goes wrong setting it up is said in the window.
+        emit wake.failed("no systemd here");
+        QCOMPARE(problems.last(), QString("Reminders can't be set up for when GSD is closed: no systemd here"));
+
+        // With no wake timer, as for a file of the user's choosing, it is
+        // not offered.
+        Backend plain(&store, nullptr, &notifier);
+        QVERIFY(!plain.canRemindWhenClosed());
+    }
+
+    void remindersComeWithTheAppClosed() {
+        English english;
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        auto at = [](const QString &time) { return QDateTime::fromString("2026-12-24T" + time + ":00.000Z", Qt::ISODateWithMs); };
+        QString bank, rent, later;
+        {
+            // The app with the window, which is then closed.
+            TaskStore store(path, [&] { return clock; });
+            store.setTimeZone(QTimeZone::UTC);
+            Backend backend(&store);
+            QCOMPARE(backend.capture("Call the bank"), QString());
+            bank = backend.selectedId();
+            QCOMPARE(saveWith(backend, bank, {{"dueDate", "2026-12-24"}, {"dueTime", "15:00"}, {"reminder", 30}}), QString());
+            QCOMPARE(backend.capture("Pay the rent"), QString());
+            rent = backend.selectedId();
+            QCOMPARE(saveWith(backend, rent, {{"dueDate", "2026-12-24"}, {"dueTime", "14:40"}, {"reminder", 0},
+                                              {"recurrence", "monthly"}}),
+                     QString());
+            QCOMPARE(backend.capture("Water the plants"), QString());
+            later = backend.selectedId();
+            QCOMPARE(saveWith(backend, later, {{"dueDate", "2026-12-24"}, {"dueTime", "20:00"}, {"reminder", 60}}), QString());
+        }
+        // One run of `gsd remind`, as the timer or a login starts it.
+        struct Run {
+            Run(const QString &path, QDateTime &clock) : store(path, [&clock] { return clock; }) {
+                store.setTimeZone(QTimeZone::UTC);
+                reminders = std::make_unique<BackgroundReminders>(&store, &notifier, &wake, &app);
+                QObject::connect(reminders.get(), &BackgroundReminders::finished, [this] {
+                    ++finished;
+                    armedByTheEnd = wake.armed.size();
+                });
+            }
+            TaskStore store;
+            RecordingNotifier notifier;
+            RecordingWakeTimer wake;
+            RecordingAppLink app;
+            std::unique_ptr<BackgroundReminders> reminders;
+            int finished = 0;
+            qsizetype armedByTheEnd = -1;
+        };
+
+        {
+            // A login: nothing is shown, the next one is armed, and it ends.
+            Run login(path, clock);
+            login.reminders->run(std::nullopt);
+            QVERIFY(login.notifier.shown.isEmpty());
+            QCOMPARE(login.wake.enabled, QList<bool>{true});
+            QCOMPARE(login.wake.armed.last(), at("14:30"));
+            QTRY_COMPARE(login.finished, 1);
+            // It ends after the next one is armed, not before.
+            QVERIFY(login.armedByTheEnd >= 1);
+        }
+        {
+            // The window is up: it reminds by itself, and this run leaves
+            // everything to it.
+            clock = at("14:30");
+            Run aside(path, clock);
+            aside.app.up = true;
+            aside.reminders->run(at("14:30"));
+            QTRY_COMPARE(aside.finished, 1);
+            QVERIFY(aside.notifier.shown.isEmpty() && aside.wake.armed.isEmpty());
+        }
+        // The timer goes off late, the machine having slept through two of
+        // them: both are shown, the next is armed, and the run stays for
+        // their buttons.
+        clock = at("14:45");
+        Run first(path, clock);
+        first.reminders->run(at("14:30"));
+        QCOMPARE(first.notifier.shown.size(), 2);
+        QCOMPARE(first.wake.armed.last(), at("19:00"));
+        QTest::qWait(50);
+        QCOMPARE(first.finished, 0);
+        QVERIFY(first.store.task(bank)->notificationSent && first.store.task(rent)->notificationSent);
+
+        // The same timer going off twice shows nothing twice.
+        {
+            Run again(path, clock);
+            again.reminders->run(at("14:30"));
+            QVERIFY(again.notifier.shown.isEmpty());
+            QTRY_COMPARE(again.finished, 1);
+        }
+
+        // Meanwhile the app is opened, a task is renamed there, and it is
+        // closed again. Completed from the reminder afterwards, the task
+        // keeps its new name, and the one that repeats gets its next.
+        {
+            TaskStore store(path, [&] { return clock; });
+            Task renamed = *store.task(rent);
+            renamed.title = "Pay the rent and the garage";
+            QVERIFY(store.update(renamed).has_value());
+        }
+        emit first.notifier.chosen(rent, "complete");
+        QCOMPARE(first.finished, 0);
+        {
+            TaskStore store(path, [&] { return clock; });
+            QVERIFY(store.task(rent)->completed);
+            QCOMPARE(store.task(rent)->title, QString("Pay the rent and the garage"));
+            QCOMPARE(store.tasks().size(), 4);
+        }
+        // Snoozed from the other, its reminder is armed for an hour on,
+        // and with nothing left on screen the run ends.
+        emit first.notifier.chosen(bank, "snooze");
+        QCOMPARE(first.wake.armed.last(), at("15:45"));
+        QTRY_COMPARE(first.finished, 1);
+
+        // The snoozed one comes back; dismissed, the run ends.
+        clock = at("15:45");
+        Run second(path, clock);
+        second.reminders->run(at("15:45"));
+        QCOMPARE(second.notifier.shown.size(), 1);
+        QCOMPARE(second.notifier.shown.first().taskId, bank);
+        emit second.notifier.closed(bank);
+        QTRY_COMPARE(second.finished, 1);
+
+        // Pressed with the app closed, a reminder starts it on its task;
+        // with the app up by then, the button is handed over to it.
+        clock = at("19:00");
+        Run third(path, clock);
+        third.reminders->run(at("19:00"));
+        QCOMPARE(third.notifier.shown.size(), 1);
+        emit third.notifier.chosen(later, "default");
+        QCOMPARE(third.app.opened, QStringList{later});
+        QTRY_COMPARE(third.finished, 1);
+        Run fourth(path, clock);
+        {
+            TaskStore store(path, [&] { return clock; });
+            QVERIFY(store.snooze(later, at("19:30")).has_value());
+        }
+        clock = at("19:30");
+        fourth.store.reload();
+        fourth.reminders->run(at("19:30"));
+        QCOMPARE(fourth.notifier.shown.size(), 1);
+        fourth.app.up = true;
+        emit fourth.notifier.chosen(later, "complete");
+        QCOMPARE(fourth.app.sent, (QList<QStringList>{{later, "complete"}}));
+        QVERIFY(!fourth.store.task(later)->completed);
+        QTRY_COMPARE(fourth.finished, 1);
+
+        // Told to remind only while open, a timer left over does nothing.
+        {
+            TaskStore store(path, [&] { return clock; });
+            store.setSetting("remindWhenClosed", "0");
+        }
+        Run off(path, clock);
+        off.reminders->run(at("19:30"));
+        QTRY_COMPARE(off.finished, 1);
+        QVERIFY(off.notifier.shown.isEmpty() && off.wake.enabled.isEmpty());
+    }
+
+    void theWakeTimerIsSystemds() {
+        // Stand-ins for systemd's two commands, which write down what they
+        // were asked. The one for systemctl fails when told to.
+        QTemporaryDir dir;
+        const QString log = dir.filePath("asked.log");
+        auto tool = [&](const QString &name, const QString &body) {
+            const QString path = dir.filePath(name);
+            write(path, QString("#!/bin/sh\necho \"%1 $*\" >> '%2'\n%3\n").arg(name, log, body).toUtf8());
+            QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+            return path;
+        };
+        SystemdWakeTimer::Tools tools;
+        tools.systemdRun = tool("systemd-run", "[ ! -e '" + dir.filePath("broken") + "' ] || { echo 'no such bus' >&2; exit 1; }");
+        tools.systemctl = tool("systemctl", "exit 0");
+        tools.unitDir = dir.filePath("units/systemd/user");
+        SystemdWakeTimer wake("/opt/my apps/gsd", {"--data", "/home/me/100% mine.sqlite"}, tools);
+        QStringList failures;
+        connect(&wake, &WakeTimer::failed, this, [&](const QString &reason) { failures << reason; });
+        auto asked = [&] {
+            const QStringList said = QString::fromUtf8(read(log)).split('\n', Qt::SkipEmptyParts);
+            QFile::remove(log);
+            return said;
+        };
+
+        // Switched on, the unit that plans again after a login is written
+        // and enabled. It names the program in full, quoted for systemd.
+        wake.setEnabled(true);
+        QTRY_VERIFY(!wake.busy());
+        QCOMPARE(asked(), QStringList{"systemctl --user enable gsd-reminders.service"});
+        const QString unit = QString::fromUtf8(read(wake.unitPath()));
+        QCOMPARE(wake.unitPath(), dir.filePath("units/systemd/user/gsd-reminders.service"));
+        QVERIFY2(unit.contains("ExecStart=\"/opt/my apps/gsd\" remind \"--data\" \"/home/me/100%% mine.sqlite\"\n"),
+                 qPrintable(unit));
+        QVERIFY(unit.contains("Type=oneshot") && unit.contains("WantedBy=default.target"));
+        // Already there and saying the same, it is left alone.
+        wake.setEnabled(true);
+        QTRY_VERIFY(!wake.busy());
+        QVERIFY(asked().isEmpty());
+
+        // Armed, the timers before are stopped and one is made for the
+        // time, to the second, running the program with that time.
+        const QDateTime when = QDateTime::fromString("2026-12-24T14:30:00.000Z", Qt::ISODateWithMs);
+        wake.arm(when);
+        QVERIFY(wake.busy());
+        QTRY_VERIFY(!wake.busy());
+        QStringList said = asked();
+        QCOMPARE(said.size(), 2);
+        QCOMPARE(said[0], QString("systemctl --user stop gsd-reminder-*.timer"));
+        const QRegularExpression made(
+            QString("^systemd-run --user --quiet --collect --unit=gsd-reminder-\\d+ --description=GSD reminder "
+                    "--on-calendar=2026-12-24 14:30:00 UTC --timer-property=AccuracySec=1s /opt/my apps/gsd remind "
+                    "--due %1 --data /home/me/100% mine.sqlite$")
+                .arg(when.toMSecsSinceEpoch()));
+        QVERIFY2(made.match(said[1]).hasMatch(), qPrintable(said[1]));
+        // The same time again asks for nothing; another replaces it; and
+        // none ahead only stops what was armed.
+        wake.arm(when);
+        QTRY_VERIFY(!wake.busy());
+        QVERIFY(asked().isEmpty());
+        wake.arm(when.addSecs(60));
+        wake.arm(when.addSecs(120));
+        QTRY_VERIFY(!wake.busy());
+        said = asked();
+        QVERIFY2(said.last().contains("--on-calendar=2026-12-24 14:32:00 UTC"), qPrintable(said.join('\n')));
+        wake.arm({});
+        QTRY_VERIFY(!wake.busy());
+        QCOMPARE(asked(), QStringList{"systemctl --user stop gsd-reminder-*.timer"});
+        QVERIFY(failures.isEmpty());
+
+        // What systemd says when it will not is passed on.
+        write(dir.filePath("broken"), "");
+        wake.arm(when);
+        QTRY_COMPARE(failures, QStringList{"no such bus"});
+        QFile::remove(dir.filePath("broken"));
+        asked();
+
+        // Switched off, what is armed is stopped, and the unit is disabled
+        // and removed.
+        wake.setEnabled(false);
+        QTRY_VERIFY(!wake.busy());
+        QCOMPARE(asked(), (QStringList{"systemctl --user stop gsd-reminder-*.timer",
+                                        "systemctl --user disable gsd-reminders.service"}));
+        QVERIFY(!QFile::exists(wake.unitPath()));
+        // Off, a time is not armed.
+        wake.arm(when.addSecs(300));
+        QTRY_VERIFY(!wake.busy());
+        QCOMPARE(asked(), QStringList{"systemctl --user stop gsd-reminder-*.timer"});
+
+        // For a file of the user's choosing there is no login unit, only
+        // the timers.
+        tools.atLogin = false;
+        SystemdWakeTimer elsewhere("/usr/bin/gsd", {"--data", "/tmp/try.sqlite"}, tools);
+        elsewhere.setEnabled(true);
+        elsewhere.arm(when);
+        QTRY_VERIFY(!elsewhere.busy());
+        said = asked();
+        QCOMPARE(said.size(), 2);
+        QVERIFY(said[1].endsWith("/usr/bin/gsd remind --due " + QString::number(when.toMSecsSinceEpoch()) + " --data /tmp/try.sqlite"));
+        QVERIFY(!QFile::exists(elsewhere.unitPath()));
+        elsewhere.setEnabled(false);
+        QTRY_VERIFY(!elsewhere.busy());
+        QCOMPARE(asked(), QStringList{"systemctl --user stop gsd-reminder-*.timer"});
+        tools.atLogin = true;
+
+        // With no systemd at all, it says so.
+        tools.systemctl = dir.filePath("nowhere");
+        SystemdWakeTimer none("/usr/bin/gsd", {}, tools);
+        connect(&none, &WakeTimer::failed, this, [&](const QString &reason) { failures << reason; });
+        failures.clear();
+        none.setEnabled(true);
         QTRY_COMPARE(failures.size(), 1);
     }
 
@@ -2321,7 +2679,8 @@ private slots:
         TaskStore store(":memory:");
         AnsweringPicker picker;
         RecordingNotifier notifier;
-        Backend backend(&store, &picker, &notifier);
+        RecordingWakeTimer wake;
+        Backend backend(&store, &picker, &notifier, &wake);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -2516,7 +2875,9 @@ private slots:
         QVERIFY(palette && paletteList);
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
-        QCOMPARE(paletteList->property("count").toInt(), 12);
+        // Every command, the one about reminding with the app closed among
+        // them, since this window has a wake timer.
+        QCOMPARE(paletteList->property("count").toInt(), 13);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);

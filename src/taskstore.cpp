@@ -113,7 +113,18 @@ bool TaskStore::migrate() {
     return true;
 }
 
+bool TaskStore::reload() {
+    if (!m_open || !load())
+        return false;
+    loadReminderSettings();
+    emit changed();
+    return true;
+}
+
 bool TaskStore::load() {
+    m_tasks.clear();
+    m_trash.clear();
+    m_archive.clear();
     QSqlQuery query(QSqlDatabase::database(m_connection));
     if (!query.exec(QStringLiteral("SELECT body FROM tasks"))) {
         fail(query.lastError().text());

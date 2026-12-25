@@ -12,18 +12,29 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStandardPaths>
+#include <QTimeZone>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
+#include <optional>
 
+#include "applink.h"
 #include "backend.h"
+#include "background.h"
 #include "desktopnotifier.h"
 #include "portalfilepicker.h"
+#include "systemdwaketimer.h"
 #include "taskstore.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    // `gsd remind` is what the timer runs with the app closed. It shows no
+    // window and may be started before there is a display to show one on,
+    // so it is given none, before Qt goes looking.
+    const bool reminding = argc > 1 && qstrcmp(argv[1], "remind") == 0;
+    if (reminding)
+        qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     app.setApplicationName("gsd");
     app.setApplicationVersion("0.1.0");
@@ -46,7 +57,11 @@ int main(int argc, char *argv[]) {
     arguments.addHelpOption();
     arguments.addVersionOption();
     arguments.addOption({"data", "Keep the tasks in <file> instead of the usual place.", "file"});
+    arguments.addOption({"select", "Open with the task of this <id> selected.", "id"});
+    arguments.addOption({"due", "For `remind`: the <time> the timer was armed for, in milliseconds since 1970.", "time"});
     arguments.addPositionalArgument("backup", "A GSD backup to import; GSD asks before it changes anything.", "[backup]");
+    arguments.addPositionalArgument("remind", "Show the reminders that are due and arm the next, with no window. The timer runs this.",
+                                    "[remind]");
     arguments.process(app);
 
     // ~/.local/share/gsd/gsd.sqlite, unless told otherwise.
@@ -54,11 +69,51 @@ int main(int argc, char *argv[]) {
                              ? arguments.value("data")
                              : QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/gsd.sqlite";
 
+    // What a run started on this one's behalf is told: the data file, when
+    // it is not the usual one.
+    const QStringList passedOn = arguments.isSet("data") ? QStringList{"--data", QFileInfo(data).absoluteFilePath()}
+                                                         : QStringList();
+    const QString program = QCoreApplication::applicationFilePath();
+
+    if (reminding) {
+        TaskStore store(data);
+        if (!store.isOpen()) {
+            qCritical("gsd: %s", qPrintable(store.error()));
+            return 1;
+        }
+        DesktopNotifier notifier;
+        SystemdWakeTimer::Tools tools;
+        tools.atLogin = !arguments.isSet("data");
+        SystemdWakeTimer wake(program, passedOn, tools);
+        DBusAppLink link(program, passedOn);
+        BackgroundReminders reminders(&store, &notifier, &wake, &link);
+        QObject::connect(&reminders, &BackgroundReminders::finished, &app, &QCoreApplication::quit, Qt::QueuedConnection);
+        std::optional<QDateTime> due;
+        if (arguments.isSet("due"))
+            due = QDateTime::fromMSecsSinceEpoch(arguments.value("due").toLongLong(), QTimeZone::UTC);
+        QTimer::singleShot(0, &reminders, [&] { reminders.run(due); });
+        return app.exec();
+    }
+
+    // Reminding with the app closed is for the tasks in the usual place.
+    // A run on a file of the user's choosing, or one that only draws itself
+    // for a look, arms nothing and answers to no name.
+    const bool usual = !arguments.isSet("data") && !qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT");
+
     Theme theme;
     TaskStore store(data);
     PortalFilePicker picker;
     DesktopNotifier notifier;
-    Backend backend(&store, &picker, &notifier);
+    SystemdWakeTimer wake(program, passedOn);
+    Backend backend(&store, &picker, &notifier, usual ? &wake : nullptr);
+    // A reminder shown while the app was closed hands its buttons over here
+    // once the window is up.
+    AppService service;
+    QObject::connect(&service, &AppService::reminderChosen, &backend, &Backend::reminderChosen);
+    if (usual)
+        service.listen();
+    if (arguments.isSet("select"))
+        backend.select(arguments.value("select"));
     // A timer does not count the time the machine is asleep, so the login
     // service's word that it has woken is what gets a late reminder shown.
     QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),

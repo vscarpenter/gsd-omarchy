@@ -72,7 +72,11 @@ void DesktopNotifier::onActionInvoked(uint id, const QString &action) {
 }
 
 void DesktopNotifier::onNotificationClosed(uint id, uint) {
-    m_showing.remove(m_showing.key(id));
+    const QString taskId = m_showing.key(id);
+    if (taskId.isEmpty())
+        return;
+    m_showing.remove(taskId);
+    emit closed(taskId);
 }
 
 void DesktopNotifier::onActivationToken(uint id, const QString &token) {

@@ -15,6 +15,7 @@
 #include "filepicker.h"
 #include "notifier.h"
 #include "reminders.h"
+#include "waketimer.h"
 #include "shelfmodel.h"
 #include "task.h"
 #include "tasklistmodel.h"
@@ -32,6 +33,10 @@ class Backend : public QObject {
     Q_PROPERTY(QObject *trashed READ trashed CONSTANT)
     // Whether this device reminds of due tasks at all.
     Q_PROPERTY(bool remindersOn READ remindersOn WRITE setRemindersOn NOTIFY remindersOnChanged)
+    // Whether reminders also come with the app closed, and whether this
+    // run can arrange that at all.
+    Q_PROPERTY(bool remindWhenClosed READ remindWhenClosed WRITE setRemindWhenClosed NOTIFY remindWhenClosedChanged)
+    Q_PROPERTY(bool canRemindWhenClosed READ canRemindWhenClosed CONSTANT)
     Q_PROPERTY(QString selectedId READ selectedId WRITE select NOTIFY selectedIdChanged)
     Q_PROPERTY(bool showCompleted READ showCompleted WRITE setShowCompleted NOTIFY showCompletedChanged)
     Q_PROPERTY(int taskCount READ taskCount NOTIFY tasksChanged)
@@ -52,14 +57,20 @@ class Backend : public QObject {
 public:
     // Tests pass a picker that answers for the user. Without one there are
     // no file dialogs, and import and export say so.
+    // The wake timer is what reminds with the app closed. Without one, as
+    // when the tasks are kept in a file of the user's choosing, reminders
+    // come only while the window is up.
     explicit Backend(TaskStore *store, FilePicker *picker = nullptr, Notifier *notifier = nullptr,
-                     QObject *parent = nullptr);
+                     WakeTimer *wake = nullptr, QObject *parent = nullptr);
 
     QList<QObject *> quadrants() const;
     QObject *archived() { return &m_archived; }
     QObject *trashed() { return &m_trashed; }
     bool remindersOn() const { return m_store->reminderSettings().enabled; }
     void setRemindersOn(bool on);
+    bool remindWhenClosed() const;
+    void setRemindWhenClosed(bool on);
+    bool canRemindWhenClosed() const { return m_wake != nullptr; }
     QString selectedId() const { return m_selectedId; }
     void select(const QString &id);
     bool showCompleted() const { return m_showCompleted; }
@@ -121,6 +132,9 @@ public:
     // look at the day and the reminders, which no timer counted meanwhile.
 public slots:
     void sleeping(bool goingToSleep);
+    // A button on a task's reminder was pressed, or the reminder itself,
+    // which is the action "default".
+    void reminderChosen(const QString &id, const QString &action);
 
 public:
     Q_INVOKABLE void undo();
@@ -165,6 +179,7 @@ signals:
     void pendingImportChanged();
     void todayChanged();
     void remindersOnChanged();
+    void remindWhenClosedChanged();
     // The reminder shown for this task was pressed: the window comes
     // forward with the task selected.
     void reminderOpened(const QString &id);
@@ -202,8 +217,9 @@ private:
     QString m_pendingName;
     TaskListModel m_lists[4];
     ShelfModel m_archived;
-    void onReminderChosen(const QString &id, const QString &action);
+    void applyWake();
     ReminderScheduler *m_reminders = nullptr;
+    WakeTimer *m_wake = nullptr;
     ShelfModel m_trashed;
     QString m_selectedId;
     bool m_showCompleted = true;

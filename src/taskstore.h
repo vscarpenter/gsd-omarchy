@@ -91,6 +91,10 @@ public:
     // write failed.
     ImportPlan importBackup(const BackupImport &file, bool replace, bool *applied = nullptr);
 
+    // Reads everything from the file again, for what another run of the
+    // app wrote there meanwhile.
+    bool reload();
+
     // How this device reminds. A task added or changed with no offset of
     // its own is written with the default from here.
     const ReminderSettings &reminderSettings() const { return m_reminders; }

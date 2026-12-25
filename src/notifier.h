@@ -28,6 +28,8 @@ signals:
     // A button on the reminder was pressed, or the reminder itself, which
     // is the action "default".
     void chosen(const QString &taskId, const QString &action);
+    // A task's reminder left the screen: dismissed, or timed out.
+    void closed(const QString &taskId);
     // The reminder could not be shown, and why.
     void failed(const QString &reason);
 };

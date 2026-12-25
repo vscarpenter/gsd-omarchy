@@ -1198,6 +1198,7 @@ ApplicationWindow {
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
             { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
+            { key: "closed", label: backend.remindWhenClosed ? qsTr("Remind only while GSD is open") : qsTr("Remind with GSD closed too"), keys: "" },
             { key: "help", label: qsTr("Show the shortcuts"), keys: "?" },
             { key: "quit", label: qsTr("Quit"), keys: "Q" }
         ]
@@ -1209,7 +1210,10 @@ ApplicationWindow {
                 results.append({ kind: "task", ref: task.id, label: task.title, detail: task.detail,
                                  quadrant: task.quadrant, section: qsTr("Tasks") })
             for (const command of commands)
-                if (query === "" || command.label.toLowerCase().includes(query))
+                // Reminding with the app closed is offered where it can be
+                // arranged, and while there are reminders at all.
+                if ((command.key !== "closed" || (backend.canRemindWhenClosed && backend.remindersOn))
+                        && (query === "" || command.label.toLowerCase().includes(query)))
                     results.append({ kind: "command", ref: command.key, label: command.label, detail: command.keys,
                                      quadrant: -1, section: qsTr("Commands") })
             // A new search starts at the top of its results.
@@ -1228,6 +1232,8 @@ ApplicationWindow {
                 } else if (ref === "new") {
                     win.mode = 0
                     captureField.forceActiveFocus()
+                } else if (ref === "closed") {
+                    backend.remindWhenClosed = !backend.remindWhenClosed
                 } else if (ref === "reminders") {
                     backend.remindersOn = !backend.remindersOn
                 } else if (ref === "archiveDone") {

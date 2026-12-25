@@ -72,7 +72,9 @@ A task with a due date reminds you through the desktop's notifications, with but
 
 `Z` snoozes the selected task: 15 or 30 minutes, 1 or 3 hours, until tomorrow or next week. Its row says until when, and `Z` again can end the snooze. "Turn reminders off" in the command palette silences all of them.
 
-Reminders are shown while GSD is running. One whose time passes while it is closed is not shown late; the task's row says Overdue or Due today instead.
+Reminders come with GSD closed too. Nothing runs in the background for that: GSD arms a systemd user timer for the time of the next reminder, and the timer runs `gsd remind`, which shows it, arms the one after, and ends once the reminder has left the screen. Because such timers do not outlive a logout, GSD also writes one small unit, `~/.config/systemd/user/gsd-reminders.service`, and enables it, so that each login arms the next reminder again. "Remind only while GSD is open" in the command palette removes the unit and the timer, and so does turning reminders off. This is for the tasks in the usual place; a run with `--data` reminds only while its window is open.
+
+A reminder that comes due while the machine sleeps is shown when it wakes. One that comes due while it is off, or while you are logged out, is not shown late; the task's row says Overdue or Due today instead.
 
 ## Backups
 
@@ -89,7 +91,7 @@ A row that cannot be read is left out and counted; it never costs the rest of th
 
 A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, reminders and snooze, the command palette, and import and export.
 
-Not here yet: reminders while the app is closed, quiet hours and the default reminder as settings, dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: quiet hours and the default reminder as settings, dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 
