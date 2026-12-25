@@ -24,6 +24,7 @@
 #include <QThread>
 #include <QUrlQuery>
 #include <QtTest>
+#include <atomic>
 
 #include "applink.h"
 #include "backend.h"
@@ -35,6 +36,7 @@
 #include "filepicker.h"
 #include "notifier.h"
 #include "pocketbase.h"
+#include "realtime.h"
 #include "recurrence.h"
 #include "reminder.h"
 #include "reminders.h"
@@ -417,6 +419,26 @@ public:
         wait();
     }
     QString url() const { return QString("http://127.0.0.1:%1").arg(m_port); }
+    // With this set, a GET of /api/realtime is answered with a stream that
+    // stays open: the server's first word, naming the stream, and then
+    // whatever a test pushes down it.
+    std::atomic<bool> streaming{false};
+    int streams() const { return m_streamsOpen; }
+    int opened() const { return m_streamsOpened; }
+    void push(const QByteArray &frames) {
+        QMetaObject::invokeMethod(m_context, [this, frames] {
+            for (QTcpSocket *stream : std::as_const(m_streams)) {
+                stream->write(frames);
+                stream->flush();
+            }
+        }, Qt::BlockingQueuedConnection);
+    }
+    void dropStreams() {
+        QMetaObject::invokeMethod(m_context, [this] {
+            for (QTcpSocket *stream : QList<QTcpSocket *>(m_streams))
+                stream->disconnectFromHost();
+        }, Qt::BlockingQueuedConnection);
+    }
     QList<StubRequest> requests() {
         QMutexLocker lock(&m_mutex);
         return m_requests;
@@ -429,6 +451,8 @@ public:
 protected:
     void run() override {
         QTcpServer server;
+        QObject context;
+        m_context = &context;
         server.listen(QHostAddress::LocalHost, 0);
         m_port = server.serverPort();
         QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
@@ -468,6 +492,19 @@ protected:
                         QMutexLocker lock(&m_mutex);
                         m_requests << request;
                     }
+                    if (streaming && request.verb == "GET" && request.path == "/api/realtime") {
+                        const QByteArray name = "stream-" + QByteArray::number(++m_streamsOpened);
+                        socket->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n"
+                                      "id:" + name + "\nevent:PB_CONNECT\ndata:{\"clientId\":\"" + name + "\"}\n\n");
+                        socket->flush();
+                        m_streams << socket;
+                        ++m_streamsOpen;
+                        QObject::connect(socket, &QTcpSocket::disconnected, socket, [this, socket] {
+                            m_streams.removeAll(socket);
+                            --m_streamsOpen;
+                        });
+                        return;
+                    }
                     const StubResponse response = m_handler(request);
                     socket->write("HTTP/1.1 " + QByteArray::number(response.status) + " Stub\r\nContent-Type: application/json\r\n"
                                   "Content-Length: " + QByteArray::number(response.body.size()) + "\r\nConnection: close\r\n\r\n"
@@ -486,6 +523,11 @@ private:
     quint16 m_port = 0;
     QMutex m_mutex;
     QList<StubRequest> m_requests;
+    // The server thread's own, but for the two counts.
+    QObject *m_context = nullptr;
+    QList<QTcpSocket *> m_streams;
+    std::atomic<int> m_streamsOpen{0};
+    std::atomic<int> m_streamsOpened{0};
 };
 
 // The stand-in server behind real HTTP: the routes the sync and the
@@ -500,6 +542,7 @@ struct PocketBaseStub {
     int issued = 0;
     int refreshes = 0;
     int holdMs = 0; // how long each answer is kept back
+    bool refuseSubscriptions = false;
 
     QString issue() {
         const QString token = makeJwt(server.owner, now.addDays(14), QString("issue%1").arg(++issued));
@@ -531,6 +574,8 @@ struct PocketBaseStub {
                     return {400, "{\"message\":\"Failed to authenticate.\"}"};
                 return {200, auth(issue())};
             }
+            if (request.path == "/api/realtime" && request.verb == "POST")
+                return refuseSubscriptions ? StubResponse{403, "{}"} : StubResponse{204, ""};
             if (request.path == "/api/collections/users/auth-refresh") {
                 if (!known)
                     return {401, "{}"};
@@ -587,7 +632,9 @@ struct SyncDesk {
     PocketBaseStub *server = nullptr;
     std::unique_ptr<SyncCoordinator> sync;
 
-    explicit SyncDesk(const QString &url) {
+    // With `realtime` the coordinator listens to the server's stream too,
+    // and asks by itself only rarely, so a test can tell the two apart.
+    explicit SyncDesk(const QString &url, bool realtime = false, int cadenceMs = 60) {
         SyncCoordinator::Options options;
         options.baseUrl = url;
         options.tokens = &tokens;
@@ -597,8 +644,11 @@ struct SyncDesk {
             return true;
         };
         options.debounceMs = 20;
-        options.cadenceMs = 60;
+        options.cadenceMs = cadenceMs;
         options.throttleMs = 0;
+        options.realtime = realtime;
+        options.reconnectMs = 20;
+        options.lingerMs = 150;
         sync = std::make_unique<SyncCoordinator>(&store, options);
         QObject::connect(sync.get(), &SyncCoordinator::ranClean, sync.get(), [this] { ++cleanRuns; });
     }
@@ -4570,6 +4620,7 @@ private slots:
             SyncCoordinator::Options options;
             options.baseUrl = stub.url();
             options.tokens = &tokens;
+            options.realtime = false;
             SyncCoordinator sync(&store, options);
             sync.start();
             QTest::qWait(100);
@@ -4628,6 +4679,366 @@ private slots:
         QVERIFY(timer.elapsed() < 1500);
         QMutexLocker lock(&pocketbase.mutex);
         QVERIFY(pocketbase.server.records.size() < 40);
+    }
+
+    void aStreamIsReadAnEventAtATime() {
+        SseParser parser;
+        auto feed = [&](const QStringList &lines) {
+            QList<SseEvent> events;
+            for (const QString &line : lines)
+                if (const auto event = parser.feedLine(line))
+                    events << *event;
+            return events;
+        };
+        // The server's first word names the stream.
+        QList<SseEvent> events = feed({"id:abc", "event:PB_CONNECT", "data:{\"clientId\":\"abc\"}", ""});
+        QCOMPARE(events.size(), 1);
+        QCOMPARE(events.first().id, QString("abc"));
+        QCOMPARE(events.first().event, QString("PB_CONNECT"));
+        QCOMPARE(SseParser::clientId(events.first()), QString("abc"));
+        // A space after the colon is not part of the value, and only one is taken.
+        events = feed({"event: tasks", "data:  {\"action\":\"create\"}", ""});
+        QCOMPARE(events.first().event, QString("tasks"));
+        QCOMPARE(events.first().data, QString(" {\"action\":\"create\"}"));
+        // Several data lines are one text; nothing is carried into the next event.
+        events = feed({"data:one", "data:two", "", "data:three", ""});
+        QCOMPARE(events.size(), 2);
+        QCOMPARE(events.first().data, QString("one\ntwo"));
+        QCOMPARE(events.first().event, QString());
+        QCOMPARE(events.last().data, QString("three"));
+        // A comment keeps the stream alive and is no event; neither is an
+        // empty line by itself, a line with no colon, or a field unknown here.
+        QVERIFY(feed({": ping", "", "", "nonsense", "retry: 3000", ""}).isEmpty());
+        // What is no client id is none.
+        QVERIFY(SseParser::clientId({"", "PB_CONNECT", "not json"}).isEmpty());
+        QVERIFY(SseParser::clientId({"", "PB_CONNECT", "{\"clientId\":\"\"}"}).isEmpty());
+    }
+
+    void whatTheStreamSaysIsAppliedAsAPullWouldBe() {
+        SyncBench b;
+        const QString device = b.store.deviceId();
+        int announced = 0;
+        connect(&b.store, &TaskStore::changed, this, [&] { ++announced; });
+        auto record = [&](const Task &task, const QString &from = "phone", const QString &owner = "user1") {
+            return WireMapper::push(task, from, owner, 15);
+        };
+        auto apply = [&](const QString &action, const QJsonObject &wire) {
+            return applyRealtimeEvent(b.store, action, wire, "user1", b.clock);
+        };
+        Task theirs;
+        theirs.id = "made-on-the-phone-0001";
+        theirs.title = "Made on the phone";
+        theirs.createdAt = theirs.updatedAt = b.clock.addSecs(-60);
+
+        // A record of another account's is not for this device, whatever it says.
+        QCOMPARE(apply("create", record(theirs, "phone", "someone-else")), QString());
+        // Nor is one this device wrote itself, an action unknown here, or
+        // a record that does not say which task it is.
+        QCOMPARE(apply("create", record(theirs, device)), QString());
+        QCOMPARE(apply("rename", record(theirs)), QString());
+        QJsonObject nameless = record(theirs);
+        nameless.remove("task_id");
+        QCOMPARE(apply("create", nameless), QString());
+        QVERIFY(b.store.tasks().isEmpty());
+
+        // A task made elsewhere lands as it was stamped there, with
+        // nothing queued and nothing said: saying so is the caller's.
+        QCOMPARE(apply("create", record(theirs)), theirs.id);
+        QCOMPARE(b.store.task(theirs.id)->updatedAt, theirs.updatedAt);
+        QVERIFY(b.store.pendingQueue().isEmpty());
+        QCOMPARE(announced, 0);
+        // A record with no owner named is taken on the server's word.
+        Task ownerless = theirs;
+        ownerless.id = "made-on-the-phone-0002";
+        QCOMPARE(apply("create", record(ownerless, "phone", "")), ownerless.id);
+
+        // The newer write wins, and only the newer. What is this device's
+        // own stays: here, that it has reminded.
+        QVERIFY(b.store.markReminderSent(theirs.id));
+        Task edited = theirs;
+        edited.title = "Edited on the phone";
+        QCOMPARE(apply("update", record(edited)), QString());
+        edited.updatedAt = theirs.updatedAt.addSecs(-10);
+        QCOMPARE(apply("update", record(edited)), QString());
+        QCOMPARE(b.store.task(theirs.id)->title, QString("Made on the phone"));
+        edited.updatedAt = theirs.updatedAt.addSecs(10);
+        QCOMPARE(apply("update", record(edited)), theirs.id);
+        QCOMPARE(b.store.task(theirs.id)->title, QString("Edited on the phone"));
+        QVERIFY(b.store.task(theirs.id)->notificationSent);
+        // A stamp from the far future is taken in at five minutes ahead,
+        // and does not overrule a change that waits here.
+        Task skewed = edited;
+        skewed.title = "From a broken clock";
+        skewed.updatedAt = QDateTime::fromString("2099-01-01T00:00:00.000Z", Qt::ISODateWithMs);
+        QVERIFY(b.store.enqueueUpdate(*b.store.task(theirs.id)));
+        QCOMPARE(apply("update", record(skewed)), QString());
+        b.store.markQueueItemDone(b.store.pendingQueue().first().id);
+        QCOMPARE(apply("update", record(skewed)), theirs.id);
+        QCOMPARE(b.store.task(theirs.id)->updatedAt, b.clock.addSecs(300));
+
+        // Deleted here, with the delete still to send: an edit elsewhere
+        // does not bring it back through the stream.
+        b.wait(600);
+        QVERIFY(b.store.remove(ownerless.id));
+        Task late = ownerless;
+        late.updatedAt = b.clock.addSecs(60);
+        QCOMPARE(apply("update", record(late)), QString());
+        QCOMPARE(b.store.trashed().size(), 1);
+        // Once the delete is sent, what is put away stays away unless
+        // edited strictly since.
+        b.store.markQueueItemDone(b.store.pendingQueue().first().id);
+        late.updatedAt = b.clock;
+        QCOMPARE(apply("update", record(late)), QString());
+        QCOMPARE(b.store.trashed().size(), 1);
+        late.updatedAt = b.clock.addMSecs(1);
+        late.title = "Taken up again on the phone";
+        QCOMPARE(apply("update", record(late)), ownerless.id);
+        QVERIFY(b.store.trashed().isEmpty());
+        QCOMPARE(b.store.task(ownerless.id)->title, QString("Taken up again on the phone"));
+
+        // A delete elsewhere is held off by any change that waits for the
+        // task here, sent or given up on, and otherwise removes it for
+        // good: the device that deleted it has it in its trash.
+        QVERIFY(b.store.enqueueUpdate(*b.store.task(ownerless.id)));
+        QCOMPARE(apply("delete", record(late, device)), QString());
+        b.store.bumpQueueRetry(b.store.pendingQueue().first().id, "HTTP 500", 1, true);
+        QCOMPARE(apply("delete", record(late)), QString());
+        QVERIFY(b.store.task(ownerless.id).has_value());
+        b.store.requeueFailed();
+        b.store.markQueueItemDone(b.store.pendingQueue().first().id);
+        // A delete says which device last wrote the task, not which
+        // deleted it, so one that names this device still counts.
+        QCOMPARE(apply("delete", record(late, device)), ownerless.id);
+        QVERIFY(!b.store.task(ownerless.id).has_value());
+        QVERIFY(b.store.trashed().isEmpty());
+        QCOMPARE(apply("delete", record(late)), QString());
+    }
+
+    void theServerSaysAtOnceWhatAnotherDeviceChanged() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        stub.streaming = true;
+        // A sync that asks by itself only every ten minutes, so that what
+        // arrives here arrives by the stream.
+        SyncDesk desk(stub.url(), true, 600000);
+        const QString token = pocketbase.issue();
+        desk.tokens.save(token);
+        desk.store.setSetting("sync.session", "1");
+        desk.store.setSyncOwner("user1");
+        SyncCoordinator &sync = *desk.sync;
+        QStringList changed;
+        connect(&desk.store, &TaskStore::remoteChanged, this, [&](const QStringList &ids) { changed += ids; });
+        auto listings = [&] {
+            int count = 0;
+            for (const StubRequest &request : stub.requests())
+                count += request.path == "/api/collections/tasks/records" ? 1 : 0;
+            return count;
+        };
+        auto frame = [](const QString &action, const Task &task, const QString &from = "phone") {
+            return "event:tasks\ndata:"
+                   + QJsonDocument(QJsonObject{{"action", action}, {"record", WireMapper::push(task, from, "user1", 15)}})
+                         .toJson(QJsonDocument::Compact)
+                   + "\n\n";
+        };
+        sync.start();
+        QTRY_VERIFY(sync.signedIn());
+        QTRY_VERIFY(!sync.busy() && sync.health() == "ok");
+        // With the window out of sight, nothing listens.
+        QTest::qWait(60);
+        QCOMPARE(stub.opened(), 0);
+
+        // In front, the stream is opened with no sign-in, subscribed to
+        // the tasks with it, and only then does the sync run, so nothing
+        // changes unseen between the two.
+        stub.forget();
+        sync.setActive(true);
+        QTRY_COMPARE(stub.streams(), 1);
+        QTRY_VERIFY(listings() >= 2 && !sync.busy());
+        const QList<StubRequest> first = stub.requests();
+        QCOMPARE(first[0].verb + " " + first[0].path.toUtf8(), QByteArray("GET /api/realtime"));
+        QVERIFY(first[0].authorization.isEmpty());
+        QCOMPARE(first[1].verb + " " + first[1].path.toUtf8(), QByteArray("POST /api/realtime"));
+        QCOMPARE(first[1].authorization, token.toUtf8());
+        QCOMPARE(first[1].json().value("clientId").toString(), QString("stream-1"));
+        QCOMPARE(first[1].json().value("subscriptions").toArray(), QJsonArray{"tasks"});
+        QCOMPARE(first[2].path, QString("/api/collections/tasks/records"));
+
+        // A task made on the phone is here the moment the server says so,
+        // with no listing asked for, and the window is told.
+        stub.forget();
+        Task theirs;
+        theirs.id = "made-on-the-phone-0001";
+        theirs.title = "Made on the phone";
+        theirs.createdAt = theirs.updatedAt = desk.clock.addSecs(-5);
+        stub.push(frame("create", theirs));
+        QTRY_VERIFY(desk.store.task(theirs.id).has_value());
+        QCOMPARE(changed, QStringList{theirs.id});
+        // The server's keeping the stream alive is no event, and an event
+        // may come in pieces.
+        theirs.title = "Edited on the phone";
+        theirs.updatedAt = theirs.updatedAt.addSecs(1);
+        const QByteArray pieces = frame("update", theirs);
+        stub.push(": ping\n\n" + pieces.left(30));
+        QTest::qWait(30);
+        QCOMPARE(desk.store.task(theirs.id)->title, QString("Made on the phone"));
+        stub.push(pieces.mid(30));
+        QTRY_COMPARE(desk.store.task(theirs.id)->title, QString("Edited on the phone"));
+        // What this device wrote itself comes back as an echo, and is left.
+        Task echo = theirs;
+        echo.title = "An echo";
+        echo.updatedAt = theirs.updatedAt.addSecs(1);
+        stub.push(frame("update", echo, desk.store.deviceId()));
+        // And a delete on the phone removes the task here.
+        Task other = theirs;
+        other.id = "made-on-the-phone-0002";
+        stub.push(frame("create", other) + frame("delete", other));
+        stub.push(frame("delete", theirs));
+        QTRY_VERIFY(!desk.store.task(theirs.id).has_value());
+        QVERIFY(desk.store.tasks().isEmpty() && desk.store.trashed().isEmpty());
+        QCOMPARE(listings(), 0);
+        QVERIFY(desk.store.pendingQueue().isEmpty());
+
+        // A change made here is sent, and the server's word of it, which
+        // arrives while the sending is still under way, brings no second
+        // sync with it.
+        stub.forget();
+        const int runsBefore = desk.cleanRuns;
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.holdMs = 40;
+        }
+        const QString mine = desk.store.add([] {
+            Task draft;
+            draft.title = "Made here";
+            return draft;
+        }())->id;
+        QTRY_VERIFY(sync.busy());
+        stub.push(frame("create", *desk.store.task(mine), desk.store.deviceId()));
+        stub.push(frame("delete", other));
+        QTRY_VERIFY(!sync.busy() && desk.store.pendingQueue().isEmpty());
+        QTest::qWait(80);
+        QCOMPARE(desk.cleanRuns, runsBefore + 1);
+        // What another device changed meanwhile is not applied in the
+        // middle of a run: the run after it brings it.
+        Task meanwhile = *desk.store.task(mine);
+        meanwhile.title = "Edited on the phone meanwhile";
+        meanwhile.updatedAt = meanwhile.updatedAt.addSecs(5);
+        sync.syncNow();
+        QTRY_VERIFY(sync.busy());
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.put(meanwhile);
+        }
+        stub.push(frame("update", meanwhile));
+        QTRY_COMPARE(desk.store.task(mine)->title, QString("Edited on the phone meanwhile"));
+        QTRY_VERIFY(!sync.busy());
+        QCOMPARE(desk.cleanRuns, runsBefore + 3);
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.holdMs = 0;
+        }
+
+        // A stream that ends is opened again by itself, and a sync brings
+        // what was missed while it was down.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            Task missed;
+            missed.id = "missed-while-down-001";
+            missed.title = "Missed while the stream was down";
+            missed.createdAt = missed.updatedAt = desk.clock.addSecs(-1);
+            pocketbase.server.put(missed);
+        }
+        stub.dropStreams();
+        QTRY_COMPARE(stub.opened(), 2);
+        QTRY_VERIFY(desk.store.task("missed-while-down-001").has_value());
+        QTRY_VERIFY(!sync.busy());
+        QCOMPARE(stub.streams(), 1);
+        // One that ends as soon as it is up, over and over, is tried a
+        // little later each time, not at once for ever.
+        QElapsedTimer flapping;
+        flapping.start();
+        for (int opened = 3; opened <= 5; ++opened) {
+            QTRY_COMPARE(stub.streams(), 1);
+            stub.dropStreams();
+            QTRY_COMPARE(stub.opened(), opened);
+        }
+        QVERIFY2(flapping.elapsed() >= 20 + 40 + 80, qPrintable(QString::number(flapping.elapsed())));
+        QTRY_COMPARE(stub.streams(), 1);
+        QTRY_VERIFY(!sync.busy());
+
+        // The network coming back opens a new stream at once: the old one
+        // may be dead without knowing it.
+        sync.networkRegained();
+        QTRY_COMPARE(stub.opened(), 6);
+        QTRY_COMPARE(stub.streams(), 1);
+        QTRY_VERIFY(!sync.busy());
+
+        // The window left, the stream stays a while, so moving between
+        // windows does not open and close it, and then it is closed.
+        sync.setActive(false);
+        sync.setActive(true);
+        sync.setActive(false);
+        QTest::qWait(40);
+        QCOMPARE(stub.streams(), 1);
+        QCOMPARE(stub.opened(), 6);
+        QTRY_COMPARE(stub.streams(), 0);
+        QTest::qWait(80);
+        QCOMPARE(stub.opened(), 6);
+        // Back in front, it listens again.
+        sync.setActive(true);
+        QTRY_COMPARE(stub.streams(), 1);
+        QTRY_VERIFY(!sync.busy());
+        // Signed out, it does not, and does not try to.
+        sync.signOut();
+        QTRY_COMPARE(stub.streams(), 0);
+        QTest::qWait(120);
+        QCOMPARE(stub.opened(), 7);
+    }
+
+    void withNoStreamTheSyncGoesOnAsBefore() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        // A server, or something in front of it, that offers no stream.
+        SyncDesk desk(stub.url(), true, 600000);
+        desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
+        desk.store.setSyncOwner("user1");
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            Task theirs;
+            theirs.id = "made-on-the-phone-0001";
+            theirs.title = "Made on the phone";
+            theirs.createdAt = theirs.updatedAt = desk.clock.addSecs(-60);
+            pocketbase.server.put(theirs);
+        }
+        auto tries = [&] {
+            int count = 0;
+            for (const StubRequest &request : stub.requests())
+                count += request.path == "/api/realtime" ? 1 : 0;
+            return count;
+        };
+        desk.sync->setActive(true);
+        desk.sync->start();
+        // The sync that waited for the stream goes without it.
+        QTRY_VERIFY(desk.store.task("made-on-the-phone-0001").has_value());
+        QTRY_COMPARE(desk.sync->health(), QString("ok"));
+        // The stream is tried again, each time after a longer wait, and
+        // those tries do not each bring a sync with them.
+        QTRY_VERIFY(tries() >= 3);
+        QTest::qWait(250);
+        QVERIFY(tries() <= 6);
+        QCOMPARE(desk.cleanRuns, 1);
+        // A stream the server opens and then cannot subscribe is no stream.
+        stub.streaming = true;
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.refuseSubscriptions = true;
+        }
+        desk.sync->networkRegained();
+        QTRY_VERIFY(stub.opened() >= 1);
+        QTRY_COMPARE(stub.streams(), 0);
+        QTRY_VERIFY(!desk.sync->busy());
+        QCOMPARE(desk.sync->health(), QString("ok"));
     }
 
     void anEstimateIsMinutesUpToAWeek() {
@@ -5671,6 +6082,7 @@ private slots:
         };
         syncing.debounceMs = 20;
         syncing.throttleMs = 0;
+        syncing.realtime = false;
         SyncCoordinator sync(&store, syncing);
 
         QQmlApplicationEngine engine;

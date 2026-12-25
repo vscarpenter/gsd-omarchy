@@ -123,7 +123,8 @@ Signing in under Settings (`Ctrl+,`) keeps your tasks in step with the GSD apps 
 Sign in with Google, Apple or GitHub, the way you do in the other apps. GSD opens your browser for it, and the browser comes back to GSD by opening a `gsd://` address, which the installed `gsd.desktop` answers. The sign-in is kept in the desktop's keyring, through `secret-tool`, and on a desktop with no keyring in a file only you can read, beside the tasks. The keyring is not asked for anything until you have signed in once.
 
 - **What syncs.** The tasks in the matrix. The archive, the trash, your smart views and the settings stay on each device, as in the other apps; a backup carries those.
-- **When.** After signing in, shortly after each change, when you come back to the window, every two minutes while it is in front, and on "Sync now" in Settings or the command palette. Nothing syncs while GSD is closed: a change made just before quitting goes out the next time it is opened.
+- **When.** After signing in, shortly after each change, when you come back to the window, when the network returns or the machine wakes, every two minutes while the window is in front, and on "Sync now" in Settings or the command palette. Nothing syncs while GSD is closed: a change made just before quitting goes out the next time it is opened.
+- **At once.** While the window is in front, and for five minutes after you leave it, GSD also listens to the server, so a task added or changed on another device shows up here as it happens. Should the listening fail, the syncs above carry on without it.
 - **Two devices, one task.** The later change wins, by the time it was made. This device keeps what is its own: whether it has reminded you, a snooze, and the notes on tracked time.
 - **Deleting and archiving.** A task deleted or archived here is removed from the server, unless another device has changed it since, in which case it comes back. A task deleted on another device is removed here. Completed tasks are archived by themselves only after a sync that finished, so one taken up again elsewhere is not put away.
 - **Signed out.** Changes wait and are sent after the next sign-in, except deletes: a task deleted while signed out comes back from the server.
@@ -136,7 +137,7 @@ Sync is for the tasks in the usual place. A run with `--data` never signs in and
 
 Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, smart views, the command palette, import and export, and sync with the other GSD apps.
 
-Not here yet: word from the server the moment another device changes something (this app asks every two minutes instead), the history of past syncs, and deleting the account, which the other apps do. A smart view from another app that asks for a range of due dates keeps the range, though this app's own editor has no field for it.
+Not here yet: the history of past syncs, and deleting the account, which the other apps do. A smart view from another app that asks for a range of due dates keeps the range, though this app's own editor has no field for it.
 
 ## Staying in step with the other apps
 

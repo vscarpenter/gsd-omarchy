@@ -1,9 +1,11 @@
 #pragma once
 
+#include "realtime.h"
 #include "syncauth.h"
 #include "syncengine.h"
 
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QQueue>
 #include <QThread>
@@ -59,7 +61,8 @@ private:
 // The sync as the window knows it: who is signed in, how the sync is
 // doing, and when it runs. It runs after a sign-in, shortly after a change
 // here, when the window is returned to, every two minutes while the window
-// is in front, and when asked.
+// is in front, and when asked. With the window in front it also listens to
+// the server, which says at once what another device changed.
 class SyncCoordinator : public QObject {
     Q_OBJECT
     // False for a run on a file of the user's choosing, which never syncs.
@@ -93,6 +96,13 @@ public:
         int debounceMs = 1500;
         int cadenceMs = 120000;
         int throttleMs = 100;
+        // Whether to listen for what other devices change, how long to
+        // wait before the first try at a stream that ended (each try
+        // after waits twice as long, to thirty times this at most), and
+        // how long the stream stays once the window is no longer in front.
+        bool realtime = true;
+        int reconnectMs = 1000;
+        int lingerMs = 5 * 60 * 1000;
     };
 
     SyncCoordinator(TaskStore *store, Options options, QObject *parent = nullptr);
@@ -129,6 +139,10 @@ public slots:
     void openUrl(const QUrl &url);
     // Whether the window is in front.
     void setActive(bool active);
+    // The network is back, or the machine has woken: a moment to catch up
+    // and to listen again, without waiting out a retry.
+    void networkRegained();
+    void sleeping(bool goingToSleep);
 
 signals:
     void changed();
@@ -140,6 +154,10 @@ private:
 
     void adopt();
     void confirm();
+    void catchUp();
+    bool listens() const;
+    void listen();
+    void stopListening();
     void request(bool byUser);
     void count();
     void onRan(const SyncResult &result);
@@ -165,4 +183,14 @@ private:
     QDateTime m_lastAttempt;
     QTimer m_debounce;
     QTimer m_cadence;
+    // The server's word of what other devices change, while the window is
+    // in front and a while after.
+    RealtimeClient *m_realtime = nullptr;
+    QTimer m_reconnect;
+    QTimer m_linger;
+    int m_backoffMs = 0;
+    QElapsedTimer m_streamUp;
+    // A sync that waits for the stream's first word, so that nothing
+    // falls between what the sync lists and what the stream then says.
+    bool m_syncAwaitsStream = false;
 };

@@ -8,6 +8,7 @@
 #include <QGuiApplication>
 #include <QIcon>
 #include <QKeySequence>
+#include <QNetworkInformation>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -141,6 +142,24 @@ int main(int argc, char *argv[]) {
     QObject::connect(&sync, &SyncCoordinator::ranClean, &backend, &Backend::syncedClean);
     QObject::connect(&app, &QGuiApplication::applicationStateChanged, &sync,
                      [&sync](Qt::ApplicationState state) { sync.setActive(state == Qt::ApplicationActive); });
+    // The system's word that the network is back is a moment to sync, and
+    // so is waking from sleep. A system that has no such word to give
+    // leaves the sync to its other moments.
+    if (usual && QNetworkInformation::loadBackendByFeatures(QNetworkInformation::Feature::Reachability)) {
+        // Only a network that was seen to be away has come back: the
+        // first word after the start is not a return.
+        QObject::connect(QNetworkInformation::instance(), &QNetworkInformation::reachabilityChanged, &sync,
+                         [&sync, away = false](QNetworkInformation::Reachability reach) mutable {
+                             using Reach = QNetworkInformation::Reachability;
+                             if (reach == Reach::Online && away)
+                                 sync.networkRegained();
+                             if (reach != Reach::Unknown)
+                                 away = reach != Reach::Online;
+                         });
+    }
+    QDBusConnection::systemBus().connect(QStringLiteral("org.freedesktop.login1"), QStringLiteral("/org/freedesktop/login1"),
+                                         QStringLiteral("org.freedesktop.login1.Manager"),
+                                         QStringLiteral("PrepareForSleep"), &sync, SLOT(sleeping(bool)));
     // A reminder shown while the app was closed hands its buttons over here
     // once the window is up.
     AppService service;

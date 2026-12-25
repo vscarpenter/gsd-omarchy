@@ -165,6 +165,68 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
     m_cadence.setInterval(m_options.cadenceMs);
     connect(&m_cadence, &QTimer::timeout, this, [this] { request(false); });
 
+    // The stream of what other devices change. Between its ending and
+    // the next try there is a wait that grows, so a server that is down is
+    // not asked over and over.
+    m_backoffMs = m_options.reconnectMs;
+    m_realtime = new RealtimeClient(m_options.baseUrl, [this] { return m_session.token(); }, this);
+    m_reconnect.setSingleShot(true);
+    connect(&m_reconnect, &QTimer::timeout, this, [this] {
+        if (listens())
+            m_realtime->start();
+    });
+    m_linger.setSingleShot(true);
+    m_linger.setInterval(m_options.lingerMs);
+    connect(&m_linger, &QTimer::timeout, this, &SyncCoordinator::stopListening);
+    connect(m_realtime, &RealtimeClient::subscribed, this, [this] {
+        m_streamUp.start();
+        m_syncAwaitsStream = false;
+        // From here on the stream says what changes; a sync that starts
+        // now brings what changed before it.
+        if (m_busy)
+            m_again = true;
+        else
+            request(false);
+    });
+    connect(m_realtime, &RealtimeClient::ended, this, [this](bool wasSubscribed) {
+        if (!listens())
+            return;
+        // A stream that held is tried again soon. One that keeps ending
+        // as soon as it is up waits longer each time, like one that never
+        // opens: each of them brings a sync with it.
+        if (wasSubscribed && m_streamUp.isValid() && m_streamUp.elapsed() >= m_options.reconnectMs * 30)
+            m_backoffMs = m_options.reconnectMs;
+        // The sync that waited for the stream goes without it.
+        if (m_syncAwaitsStream) {
+            m_syncAwaitsStream = false;
+            request(false);
+        }
+        m_reconnect.start(m_backoffMs);
+        m_backoffMs = std::min(m_backoffMs * 2, m_options.reconnectMs * 30);
+    });
+    connect(m_realtime, &RealtimeClient::taskEvent, this, [this](const QString &action, const QJsonObject &record) {
+        const QString owner = m_session.syncOwner();
+        if (owner.isEmpty() || !signedIn())
+            return;
+        // A run reads and writes in steps, and this could land between
+        // two of them. The run after it brings what this says, unless it
+        // says nothing new: what the run itself just sent comes back as
+        // an echo, and a task that is not here needs no deleting.
+        if (m_busy) {
+            const QString theirOwner = record.value("owner").toString();
+            const bool foreign = !theirOwner.isEmpty() && theirOwner != owner;
+            const bool echo = action != QLatin1String("delete")
+                              && record.value("device_id").toString() == m_store->deviceId();
+            const bool gone = action == QLatin1String("delete") && !m_store->task(record.value("task_id").toString());
+            if (!foreign && !echo && !gone)
+                m_again = true;
+            return;
+        }
+        const QString changed = applyRealtimeEvent(*m_store, action, record, owner, m_options.clock());
+        if (!changed.isEmpty())
+            m_store->announceRemote({changed});
+    });
+
     for (const SyncHistoryEntry &entry : m_store->history()) {
         if (entry.status == QLatin1String("error"))
             continue;
@@ -308,7 +370,55 @@ void SyncCoordinator::confirm() {
     count();
     if (m_active)
         m_cadence.start();
-    request(false);
+    catchUp();
+}
+
+// Whether the server's stream is wanted now: signed in, with the window
+// in front or only just left.
+bool SyncCoordinator::listens() const {
+    return m_options.realtime && m_realtime && signedIn() && (m_active || m_linger.isActive());
+}
+
+void SyncCoordinator::listen() {
+    m_reconnect.stop();
+    m_syncAwaitsStream = true;
+    m_realtime->start();
+}
+
+void SyncCoordinator::stopListening() {
+    m_reconnect.stop();
+    m_linger.stop();
+    m_syncAwaitsStream = false;
+    m_backoffMs = m_options.reconnectMs;
+    if (m_realtime)
+        m_realtime->stop();
+}
+
+// A sync now. When the stream is to be opened first, the sync follows the
+// stream's first word, so that nothing changes unseen between the two.
+void SyncCoordinator::catchUp() {
+    if (listens() && !m_realtime->running() && !m_reconnect.isActive())
+        listen();
+    else if (!m_syncAwaitsStream)
+        request(false);
+}
+
+void SyncCoordinator::networkRegained() {
+    if (!signedIn())
+        return;
+    m_store->requeueFailed();
+    // A stream from before may be dead without knowing it.
+    if (listens()) {
+        m_backoffMs = m_options.reconnectMs;
+        listen();
+    } else {
+        request(false);
+    }
+}
+
+void SyncCoordinator::sleeping(bool goingToSleep) {
+    if (!goingToSleep)
+        networkRegained();
 }
 
 void SyncCoordinator::signOut() {
@@ -321,6 +431,7 @@ void SyncCoordinator::signOut() {
     m_last = {};
     m_debounce.stop();
     m_cadence.stop();
+    stopListening();
     // Let go of here at once, so a run under way stops before its next
     // write; the keyring follows.
     m_session.set(QString());
@@ -346,17 +457,24 @@ void SyncCoordinator::setActive(bool active) {
     m_active = active;
     if (!active) {
         m_cadence.stop();
+        // The stream stays a while, so that moving between windows does
+        // not open and close it each time.
+        if (signedIn() && m_options.realtime && (m_realtime->running() || m_reconnect.isActive()))
+            m_linger.start();
         return;
     }
+    m_linger.stop();
     if (!signedIn())
         return;
     m_cadence.start();
     // Coming back to the window is a moment to catch up, unless that has
-    // only just been done.
-    if (!m_lastAttempt.isValid() || m_lastAttempt.secsTo(m_options.clock()) >= 30) {
+    // only just been done and the stream has been listening since.
+    const bool stale = !m_lastAttempt.isValid() || m_lastAttempt.secsTo(m_options.clock()) >= 30;
+    const bool deaf = listens() && !m_realtime->running() && !m_reconnect.isActive();
+    if (stale)
         m_store->requeueFailed();
-        request(false);
-    }
+    if (stale || deaf)
+        catchUp();
 }
 
 void SyncCoordinator::request(bool byUser) {
@@ -389,6 +507,7 @@ void SyncCoordinator::onRan(const SyncResult &result) {
         m_account = Account::None;
         m_expired = true;
         m_cadence.stop();
+        stopListening();
         m_again = false;
         m_store->setSetting(QStringLiteral("sync.session"), QString());
     }
