@@ -1,5 +1,7 @@
 #include "backup.h"
 
+#include <algorithm>
+
 #include <QDate>
 #include <QHash>
 #include <QJsonArray>
@@ -94,6 +96,24 @@ QByteArray BackupFile::write(const Backup &backup, const QDateTime &exportedAt) 
         root["notificationSettings"] = *backup.notificationSettings;
     if (backup.archiveSettings)
         root["archiveSettings"] = *backup.archiveSettings;
+    if (backup.smartViews) {
+        // Oldest first, then by id, so that a cut at the limit is the same
+        // cut every time.
+        QList<SmartView> views = *backup.smartViews;
+        std::sort(views.begin(), views.end(), [](const SmartView &a, const SmartView &b) {
+            return a.createdAt != b.createdAt ? a.createdAt < b.createdAt : a.id < b.id;
+        });
+        QJsonArray rows;
+        for (const SmartView &view : views)
+            if (!view.builtIn && rows.size() < SmartViews::maxViews)
+                rows << view.toJson();
+        root["smartViews"] = rows;
+    }
+    if (backup.pinnedViews)
+        root["appPreferences"] = QJsonObject{{"id", "preferences"},
+                                             {"pinnedSmartViewIds", QJsonArray::fromStringList(*backup.pinnedViews)},
+                                             {"maxPinnedViews", SmartViews::maxPinned},
+                                             {"smartViewsEnabled", true}};
 
     // Qt sorts the keys and indents by four; the other exporters indent by
     // two. Line breaks inside a string are escaped, so every line's leading
@@ -137,7 +157,31 @@ BackupImport BackupFile::read(const QByteArray &raw, const QDateTime &now) {
     result.version = version.isString()   ? version.toString()
                      : version.isDouble() ? QString::number(version.toDouble())
                                           : QStringLiteral("1");
-    result.leftOut = root.contains("smartViews") || root.contains("appPreferences");
+    // Custom smart views: one that does not read, says it is built in or
+    // breaks a limit is passed over and counted, as is each past the
+    // hundredth.
+    if (root.value("smartViews").isArray()) {
+        QList<SmartView> views;
+        for (const QJsonValue &row : root.value("smartViews").toArray()) {
+            const auto view = SmartViews::read(row.toObject());
+            const bool twice = view && std::any_of(views.cbegin(), views.cend(),
+                                                   [&](const SmartView &had) { return had.id == view->id; });
+            if (view && !twice && views.size() < SmartViews::maxViews)
+                views << *view;
+            else
+                ++result.skippedRows;
+        }
+        result.backup.smartViews = views;
+    }
+    // The pinned views: five at most, the rest cut and not refused.
+    if (const QJsonValue pinned = root.value("appPreferences").toObject().value("pinnedSmartViewIds"); pinned.isArray()) {
+        QStringList ids;
+        for (const QJsonValue &id : pinned.toArray())
+            if (id.isString() && !id.toString().isEmpty() && id.toString().size() <= 128
+                && !ids.contains(id.toString()) && ids.size() < SmartViews::maxPinned)
+                ids << id.toString();
+        result.backup.pinnedViews = ids;
+    }
     // Archiving by itself is taken when it says on or off and one of the
     // numbers of days the apps offer.
     if (const QJsonObject archiving = root.value("archiveSettings").toObject();

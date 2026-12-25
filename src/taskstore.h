@@ -66,6 +66,16 @@ public:
     // Puts completed tasks away, all together or not at all. One that is
     // still to do is passed over. Returns the ids that went.
     QStringList archive(const QStringList &ids);
+    // The custom smart views, and the ids of the views that are pinned, in
+    // their order. A view is put by its id, new or changed, a hundred at
+    // most; one that is removed is unpinned too. Five views are pinned at
+    // most.
+    const QList<SmartView> &customViews() const { return m_views; }
+    bool putView(const SmartView &view);
+    bool removeView(const QString &id);
+    const QStringList &pinnedViews() const { return m_pinned; }
+    void setPinnedViews(const QStringList &ids);
+
     // Archiving by itself: the setting, and the tasks it says are due to
     // go now, which is none while it is off. A task goes once it has been
     // completed for the days set; one that is saved for later stays.
@@ -140,6 +150,10 @@ private:
     void loadReminderSettings();
     ArchiveSettings m_archiving;
     void loadArchiveSettings();
+    QList<SmartView> m_views;
+    QStringList m_pinned;
+    void loadViews();
+    void storeViews();
     QTimeZone m_zone{QTimeZone::LocalTime};
     bool m_open = false;
     QString m_error;

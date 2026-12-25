@@ -341,6 +341,7 @@ void Backend::refresh() {
     // Where the selection sat, to land beside it should its task be gone.
     const int was = quadrantOf(m_selectedId);
     const int row = was < 0 ? -1 : m_lists[was].indexOf(m_selectedId);
+    const int viewRow = m_viewList.indexOf(m_selectedId);
 
     // Counted over every task: a blocker may be hidden, or saved for later.
     const DependencyGraph::Counts links = DependencyGraph::counts(m_store->tasks());
@@ -355,12 +356,209 @@ void Backend::refresh() {
         trash << ShelfEntry{trashed.task, trashed.deletedAt};
     m_archived.setEntries(archive, m_today, m_store->timeZone());
     m_trashed.setEntries(trash, m_today, m_store->timeZone());
+    // The open view's list, should there be one. A view that was deleted
+    // or replaced away closes.
+    const auto open = smartView(m_viewId);
+    if (!m_viewId.isEmpty() && !open) {
+        m_viewId.clear();
+        emit viewChanged();
+    }
+    m_viewList.setTasks(open ? SmartViews::list(open->criteria, m_store->tasks(), m_store->currentTime(),
+                                                m_store->timeZone())
+                             : QList<Task>(),
+                        m_today, m_store->timeZone(), m_store->currentTime(), links);
     emit tasksChanged();
 
-    if (!m_selectedId.isEmpty() && quadrantOf(m_selectedId) < 0) {
-        const QList<Task> &left = m_lists[was].tasks();
-        select(left.isEmpty() ? QString() : left[std::min<qsizetype>(row, left.size() - 1)].id);
+    if (open) {
+        // In a view the selection keeps to its list.
+        if (m_viewList.indexOf(m_selectedId) < 0) {
+            const QList<Task> &left = m_viewList.tasks();
+            select(left.isEmpty() ? QString()
+                                  : left[std::clamp<qsizetype>(viewRow, 0, left.size() - 1)].id);
+        }
+    } else if (!m_selectedId.isEmpty() && quadrantOf(m_selectedId) < 0) {
+        // Out of a view the selected task may not be in the matrix at all,
+        // a completed one that is hidden there, say.
+        const QList<Task> left = was < 0 ? QList<Task>() : m_lists[was].tasks();
+        select(left.isEmpty() ? QString() : left[std::clamp<qsizetype>(row, 0, left.size() - 1)].id);
     }
+}
+
+std::optional<SmartView> Backend::smartView(const QString &id) const {
+    if (id.isEmpty())
+        return std::nullopt;
+    for (const SmartView &view : SmartViews::builtIns())
+        if (view.id == id)
+            return view;
+    for (const SmartView &view : m_store->customViews())
+        if (view.id == id)
+            return view;
+    return std::nullopt;
+}
+
+QVariantList Backend::views() const {
+    QList<SmartView> ordered;
+    const QList<SmartView> all = SmartViews::builtIns() + m_store->customViews();
+    const QStringList pinned = m_store->pinnedViews();
+    for (const QString &id : pinned)
+        for (const SmartView &view : all)
+            if (view.id == id)
+                ordered << view;
+    for (const SmartView &view : all)
+        if (!pinned.contains(view.id))
+            ordered << view;
+    QVariantList listed;
+    for (const SmartView &view : ordered) {
+        int count = 0;
+        for (const Task &task : m_store->tasks())
+            if (view.criteria.matches(task, m_store->tasks(), m_store->currentTime(), m_store->timeZone()))
+                ++count;
+        listed << QVariantMap{{"id", view.id},
+                              {"name", view.name},
+                              {"count", count},
+                              {"builtIn", view.builtIn},
+                              {"pinned", pinned.contains(view.id)}};
+    }
+    return listed;
+}
+
+void Backend::setViewId(const QString &id) {
+    const QString wanted = smartView(id) ? id : QString();
+    if (wanted == m_viewId)
+        return;
+    m_viewId = wanted;
+    emit viewChanged();
+    refresh();
+    // A view opens on its first task.
+    if (!m_viewId.isEmpty() && m_viewList.count() > 0 && m_viewList.indexOf(m_selectedId) < 0)
+        select(m_viewList.tasks().first().id);
+}
+
+QString Backend::viewName() const {
+    const auto open = smartView(m_viewId);
+    return open ? open->name : QString();
+}
+
+void Backend::moveInView(int delta) {
+    const QList<Task> &listed = m_viewList.tasks();
+    if (listed.isEmpty())
+        return;
+    const int row = m_viewList.indexOf(m_selectedId);
+    select(listed[std::clamp<qsizetype>(row < 0 ? 0 : row + delta, 0, listed.size() - 1)].id);
+}
+
+void Backend::togglePin(const QString &id) {
+    if (!smartView(id))
+        return;
+    QStringList pinned = m_store->pinnedViews();
+    if (pinned.contains(id)) {
+        pinned.removeAll(id);
+    } else if (pinned.size() >= SmartViews::maxPinned) {
+        emit notice(tr("Five views can be pinned. Unpin one first."));
+        return;
+    } else {
+        pinned << id;
+    }
+    m_store->setPinnedViews(pinned);
+}
+
+QVariantMap Backend::view(const QString &id) const {
+    SmartView shown;
+    for (const SmartView &custom : m_store->customViews())
+        if (custom.id == id)
+            shown = custom;
+    const FilterCriteria &criteria = shown.criteria;
+    QStringList tags;
+    for (const QString &tag : criteria.tags)
+        tags << tag;
+    return {{"id", shown.id},
+            {"name", shown.name},
+            {"status", criteria.status == FilterCriteria::Status::Active      ? QStringLiteral("active")
+                       : criteria.status == FilterCriteria::Status::Completed ? QStringLiteral("completed")
+                                                                              : QStringLiteral("all")},
+            {"quadrants", criteria.quadrants},
+            {"tags", tags.join(QStringLiteral(", "))},
+            {"overdue", criteria.overdue},
+            {"dueToday", criteria.dueToday},
+            {"dueThisWeek", criteria.dueThisWeek},
+            {"noDueDate", criteria.noDueDate},
+            {"recurrence", criteria.recurrence},
+            {"recentlyAdded", criteria.recentlyAdded},
+            {"recentlyCompleted", criteria.recentlyCompleted},
+            {"readyToWork", criteria.readyToWork},
+            {"search", criteria.searchQuery}};
+}
+
+QString Backend::saveView(const QString &id, const QVariantMap &form) {
+    SmartView saved;
+    bool known = false;
+    for (const SmartView &custom : m_store->customViews())
+        if (custom.id == id) {
+            saved = custom;
+            known = true;
+        }
+    if (!id.isEmpty() && !known)
+        return tr("This view is no longer here");
+    const QDateTime now = m_store->currentTime();
+    if (!known) {
+        if (m_store->customViews().size() >= SmartViews::maxViews)
+            return tr("There can be 100 views of your own at most");
+        saved.id = newId(12);
+        saved.icon = QStringLiteral("filter");
+        saved.createdAt = now;
+    }
+    saved.updatedAt = now;
+    saved.name = form.value("name").toString().trimmed();
+    if (saved.name.isEmpty())
+        return tr("A view needs a name");
+    if (saved.name.size() > SmartViews::maxNameTyped)
+        return tr("A view's name can be 60 characters at most");
+
+    // What the form does not show, a range of due dates from another app,
+    // stays as it was.
+    FilterCriteria &criteria = saved.criteria;
+    const QString status = form.value("status").toString();
+    criteria.status = status == QLatin1String("active")      ? FilterCriteria::Status::Active
+                      : status == QLatin1String("completed") ? FilterCriteria::Status::Completed
+                                                             : FilterCriteria::Status::All;
+    criteria.quadrants = form.value("quadrants").toStringList();
+    static const QRegularExpression separators(QStringLiteral("[,\\s]+"));
+    QStringList tags = form.value("tags").toString().split(separators, Qt::SkipEmptyParts);
+    for (QString &tag : tags)
+        if (tag.startsWith(QLatin1Char('#')))
+            tag.remove(0, 1);
+    criteria.tags = TaskValidator::normalizeTags(tags);
+    for (const QString &tag : criteria.tags)
+        if (tag.size() > 30)
+            return tr("Tags must be 1 to 30 characters");
+    criteria.overdue = form.value("overdue").toBool();
+    criteria.dueToday = form.value("dueToday").toBool();
+    criteria.dueThisWeek = form.value("dueThisWeek").toBool();
+    criteria.noDueDate = form.value("noDueDate").toBool();
+    criteria.recurrence = form.value("recurrence").toStringList();
+    criteria.recentlyAdded = form.value("recentlyAdded").toBool();
+    criteria.recentlyCompleted = form.value("recentlyCompleted").toBool();
+    criteria.readyToWork = form.value("readyToWork").toBool();
+    criteria.searchQuery = form.value("search").toString().trimmed();
+    if (criteria.searchQuery.size() > 600)
+        return tr("The text to look for can be 600 characters at most");
+
+    if (!m_store->putView(saved))
+        return tr("This view could not be saved");
+    if (m_viewId == saved.id) {
+        emit viewChanged();
+        refresh();
+    } else {
+        setViewId(saved.id);
+    }
+    return {};
+}
+
+void Backend::deleteView(const QString &id) {
+    const auto gone = smartView(id);
+    if (!gone || gone->builtIn || !m_store->removeView(id))
+        return;
+    emit notice(tr("The view \"%1\" was deleted.").arg(gone->name));
 }
 
 int Backend::quadrantOf(const QString &id) const {
@@ -958,7 +1156,7 @@ QVariantMap Backend::pendingImport() const {
     return {{"file", m_pendingName},
             {"tasks", static_cast<int>(m_pending->backup.tasks.size())},
             {"skipped", m_pending->skippedRows},
-            {"leftOut", m_pending->leftOut},
+            {"views", static_cast<int>(m_pending->backup.smartViews.value_or(QList<SmartView>()).size())},
             {"settings", m_pending->backup.notificationSettings.has_value()
                              || m_pending->backup.archiveSettings.has_value()},
             {"removes", replaced.removed},
@@ -1076,8 +1274,8 @@ void Backend::applyImport(bool replace) {
         emit archiveSettingsChanged();
         said << tr("Its settings were taken too.");
     }
-    if (file.leftOut)
-        said << tr("Smart views and preferences were left out: this app does not have them yet.");
+    if (const qsizetype views = file.backup.smartViews.value_or(QList<SmartView>()).size(); views > 0)
+        said << tr("%Ln smart views came with them.", "", static_cast<int>(views));
     emit notice(said.join(QLatin1Char(' ')));
 }
 

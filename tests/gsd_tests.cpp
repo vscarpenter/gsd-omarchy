@@ -841,15 +841,16 @@ private slots:
         QCOMPARE(problems.size(), 3);
         QCOMPARE(store.tasks().size(), 1);
 
-        // What the other clients write reads here, with what is left out said.
+        // What the other clients write reads here, its smart view included.
         picker.answer = QUrl::fromLocalFile(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json"));
         backend.chooseImport();
         QTRY_VERIFY(!backend.pendingImport().isEmpty());
-        QVERIFY(backend.pendingImport().value("leftOut").toBool());
+        QCOMPARE(backend.pendingImport().value("views").toInt(), 1);
         backend.applyImport(false);
         QCOMPARE(store.tasks().size(), 3);
+        QCOMPARE(store.customViews().size(), 1);
         QVERIFY(notices.last().startsWith("2 tasks imported."));
-        QVERIFY(notices.last().contains("left out"));
+        QVERIFY(notices.last().contains("1 smart view came with them."));
 
         // A folder that cannot be written to fails the export, out loud.
         picker.answer = QUrl::fromLocalFile(dir.filePath("no/such/folder/backup.json"));
@@ -1800,7 +1801,7 @@ private slots:
         backend.applyImport(true);
         QCOMPARE(changes, 1);
         QVERIFY(notices.last().contains("Its settings were taken too."));
-        QVERIFY(notices.last().contains("Smart views and preferences were left out"));
+        QVERIFY(notices.last().contains("1 smart view came with them."));
         QCOMPARE(backend.defaultReminder(), 120);
         QCOMPARE(backend.quietStart(), QString("22:00"));
         QCOMPARE(backend.quietEnd(), QString("07:00"));
@@ -1830,7 +1831,6 @@ private slots:
             const BackupImport file = BackupFile::read("{\"tasks\":[],\"notificationSettings\":" + bad + "}", now);
             QCOMPARE(file.problem, BackupImport::Problem::None);
             QVERIFY2(!file.backup.notificationSettings.has_value(), bad.constData());
-            QVERIFY(!file.leftOut);
         }
         for (const QByteArray &bad : {QByteArray("[]"), QByteArray("{\"enabled\":true}"),
                                       QByteArray("{\"enabled\":true,\"archiveAfterDays\":45}"),
@@ -1838,7 +1838,6 @@ private slots:
             const BackupImport file = BackupFile::read("{\"tasks\":[],\"archiveSettings\":" + bad + "}", now);
             QCOMPARE(file.problem, BackupImport::Problem::None);
             QVERIFY2(!file.backup.archiveSettings.has_value(), bad.constData());
-            QVERIFY(!file.leftOut);
         }
         // Quiet hours that do not read come in as off, as elsewhere.
         const BackupImport odd = BackupFile::read(
@@ -2262,6 +2261,399 @@ private slots:
         QVERIFY(notices.last().contains("Select a task"));
     }
 
+    void aSmartViewAsksWhatItsCriteriaSay() {
+        // Thursday the 24th at noon, in a zone west of Greenwich.
+        const QTimeZone zone("America/Chicago");
+        const QDateTime now = QDateTime::fromString("2026-12-24T18:00:00.000Z", Qt::ISODateWithMs);
+        auto at = [](const char *iso) { return QDateTime::fromString(QLatin1String(iso), Qt::ISODateWithMs); };
+        auto task = [&](const QString &id, bool urgent, bool important) {
+            Task made;
+            made.id = id;
+            made.title = id;
+            made.urgent = urgent;
+            made.important = important;
+            made.createdAt = made.updatedAt = at("2026-12-01T12:00:00.000Z");
+            return made;
+        };
+        Task late = task("late", true, true);
+        late.dueDate = at("2026-12-23T18:00:00.000Z");
+        late.tags = {"work", "q4"};
+        Task today = task("today", true, true);
+        // Half past eleven at night in Chicago is already tomorrow in UTC.
+        today.dueDate = at("2026-12-25T05:30:00.000Z");
+        today.recurrence = "weekly";
+        Task soon = task("soon", false, true);
+        soon.dueDate = at("2026-12-30T18:00:00.000Z");
+        soon.dependencies = {"late"};
+        Task nextWeek = task("nextWeek", false, true);
+        nextWeek.dueDate = at("2026-12-31T18:00:00.000Z");
+        Task fresh = task("fresh", false, false);
+        fresh.createdAt = at("2026-12-20T12:00:00.000Z");
+        fresh.description = "Call the Printer";
+        fresh.subtasks = {Subtask{"s1", "Proof the cover", false}};
+        Task won = task("won", true, false);
+        won.completed = true;
+        won.completedAt = at("2026-12-22T12:00:00.000Z");
+        won.dueDate = at("2026-12-20T12:00:00.000Z");
+        Task longAgo = task("longAgo", true, false);
+        longAgo.completed = true;
+        longAgo.completedAt = at("2026-11-01T12:00:00.000Z");
+        Task shelved = task("shelved", true, true);
+        shelved.savedAt = at("2026-12-10T12:00:00.000Z");
+        Task waits = task("waits", false, true);
+        waits.dependencies = {"shelved", "won", "gone"};
+        const QList<Task> all{late, today, soon, nextWeek, fresh, won, longAgo, shelved, waits};
+
+        auto found = [&](const FilterCriteria &criteria) {
+            QStringList ids;
+            for (const Task &listed : SmartViews::list(criteria, all, now, zone))
+                ids << listed.id;
+            return ids;
+        };
+        auto builtIn = [&](const char *id) {
+            for (const SmartView &view : SmartViews::builtIns())
+                if (view.id == QLatin1String(id))
+                    return view.criteria;
+            return FilterCriteria();
+        };
+
+        // Nothing asked: everything, but for what is saved for later. Dated
+        // tasks come first, soonest first; undated ones by when they were
+        // made, newest first.
+        QCOMPARE(found({}), (QStringList{"won", "late", "today", "soon", "nextWeek", "fresh", "longAgo", "waits"}));
+
+        // The nine that are always there, by the ids every app has.
+        QCOMPARE(SmartViews::builtIns().size(), 9);
+        QCOMPARE(found(builtIn("today-focus")), (QStringList{"late", "today"}));
+        // The week is today and the six days after, by the local day.
+        QCOMPARE(found(builtIn("this-week")), (QStringList{"today", "soon"}));
+        QCOMPARE(found(builtIn("overdue")), QStringList{"late"});
+        QCOMPARE(found(builtIn("no-deadline")), (QStringList{"fresh", "waits"}));
+        QCOMPARE(found(builtIn("recently-added")), QStringList{"fresh"});
+        QCOMPARE(found(builtIn("weeks-wins")), QStringList{"won"});
+        // Completed ones by when they were completed, newest first.
+        QCOMPARE(found(builtIn("all-completed")), (QStringList{"won", "longAgo"}));
+        QCOMPARE(found(builtIn("recurring")), QStringList{"today"});
+        // A blocker that is done or gone does not hold a task; one that is
+        // saved for later still does.
+        QCOMPARE(found(builtIn("ready-to-work")), (QStringList{"late", "today", "nextWeek", "fresh"}));
+
+        // Everything that is asked must hold.
+        FilterCriteria criteria;
+        criteria.tags = {"work", "q4"};
+        QCOMPARE(found(criteria), QStringList{"late"});
+        criteria.tags = {"work", "home"};
+        QCOMPARE(found(criteria), QStringList());
+        criteria = {};
+        criteria.quadrants = {"urgent-not-important", "not-urgent-not-important"};
+        criteria.status = FilterCriteria::Status::Active;
+        QCOMPARE(found(criteria), QStringList{"fresh"});
+        criteria = {};
+        criteria.dueToday = true;
+        QCOMPARE(found(criteria), QStringList{"today"});
+        criteria = {};
+        criteria.recurrence = {"none"};
+        criteria.overdue = true;
+        QCOMPARE(found(criteria), QStringList{"late"});
+        // A range of due dates takes both of its ends.
+        criteria = {};
+        criteria.dueFrom = at("2026-12-23T18:00:00.000Z");
+        criteria.dueUntil = at("2026-12-30T18:00:00.000Z");
+        QCOMPARE(found(criteria), (QStringList{"late", "today", "soon"}));
+
+        // The text is one piece, trimmed, in any case, looked for in the
+        // title, the note, the tags and the subtasks; spaces alone ask nothing.
+        criteria = {};
+        criteria.searchQuery = "  the PRINTER ";
+        QCOMPARE(found(criteria), QStringList{"fresh"});
+        criteria.searchQuery = "proof";
+        QCOMPARE(found(criteria), QStringList{"fresh"});
+        criteria.searchQuery = "q4";
+        QCOMPARE(found(criteria), QStringList{"late"});
+        criteria.searchQuery = "printer call";
+        QCOMPARE(found(criteria), QStringList());
+        criteria.searchQuery = "   ";
+        QCOMPARE(found(criteria).size(), 8);
+
+        // Criteria go out and come back as the other apps write them.
+        criteria = builtIn("recurring");
+        criteria.tags = {"work"};
+        criteria.dueFrom = at("2026-12-23T18:00:00.000Z");
+        criteria.searchQuery = "deck";
+        const FilterCriteria back = FilterCriteria::fromJson(criteria.toJson());
+        QCOMPARE(back.toJson(), criteria.toJson());
+        QCOMPARE(back.recurrence, (QStringList{"daily", "weekly", "monthly"}));
+        QCOMPARE(criteria.toJson().value("status").toString(), QString("active"));
+        QCOMPARE(criteria.toJson().value("dueDateRange").toObject().value("start").toString(),
+                 QString("2026-12-23T18:00:00.000Z"));
+    }
+
+    void aBackupCarriesSmartViews() {
+        auto view = [](const QString &id, const QString &name) {
+            return QJsonObject{{"id", id},
+                               {"name", name},
+                               {"icon", "star"},
+                               {"criteria", QJsonObject{{"status", "active"}, {"tags", QJsonArray{"work"}}}},
+                               {"isBuiltIn", false},
+                               {"createdAt", "2026-07-01T09:00:00.000Z"},
+                               {"updatedAt", "2026-07-15T09:00:00.000Z"}};
+        };
+        auto with = [](QJsonObject row, const QString &key, const QJsonValue &value) {
+            row[key] = value;
+            return row;
+        };
+        auto criteria = [&](const QString &key, const QJsonValue &value) {
+            return with(view("x", "X"), "criteria", QJsonObject{{key, value}});
+        };
+        QJsonArray manyTags;
+        for (int i = 0; i < 201; ++i)
+            manyTags << QString("tag%1").arg(i);
+        // One good view, and every way a view is passed over: built in, or
+        // with a built-in's id, no name, a name or an id or an icon too
+        // long, criteria past their limits, the same id twice, not a view.
+        QJsonArray rows{view("mine", "Work to do"),
+                        with(view("b", "B"), "isBuiltIn", true),
+                        view("overdue", "Mine now"),
+                        view("n", ""),
+                        view("l", QString(81, 'n')),
+                        view(QString(129, 'i'), "Long id"),
+                        with(view("i", "I"), "icon", QString(65, 'i')),
+                        criteria("searchQuery", QString(601, 'q')),
+                        criteria("tags", manyTags),
+                        criteria("tags", QJsonArray{QString(31, 't')}),
+                        criteria("quadrants", QJsonArray{"a", "b", "c", "d", "e"}),
+                        criteria("recurrence", QJsonArray{"a", "b", "c", "d", "e"}),
+                        view("mine", "Twice"),
+                        QJsonValue("nothing")};
+        QJsonObject root{{"version", "2.2.0"},
+                         {"tasks", QJsonArray()},
+                         {"smartViews", rows},
+                         {"appPreferences",
+                          QJsonObject{{"id", "preferences"},
+                                      {"pinnedSmartViewIds", QJsonArray{"mine", "overdue", "mine", 7, "a", "b", "c", "d"}}}}};
+        const BackupImport file = BackupFile::read(QJsonDocument(root).toJson(), importTime);
+        QCOMPARE(file.problem, BackupImport::Problem::None);
+        QCOMPARE(file.backup.smartViews->size(), 1);
+        QCOMPARE(file.backup.smartViews->first().name, QString("Work to do"));
+        QCOMPARE(file.skippedRows, 13);
+        // Five pins at most, the rest cut and not refused.
+        QCOMPARE(*file.backup.pinnedViews, (QStringList{"mine", "overdue", "a", "b", "c"}));
+        // A name of 80 is the longest a backup brings.
+        QVERIFY(SmartViews::read(view("l", QString(80, 'n'))).has_value());
+
+        // No key at all is not the same as none.
+        const BackupImport bare = BackupFile::read("{\"tasks\":[]}", importTime);
+        QVERIFY(!bare.backup.smartViews.has_value());
+        QVERIFY(!bare.backup.pinnedViews.has_value());
+        const BackupImport none = BackupFile::read("{\"tasks\":[],\"smartViews\":[]}", importTime);
+        QVERIFY(none.backup.smartViews.has_value() && none.backup.smartViews->isEmpty());
+
+        QDateTime clock = importTime;
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        // Whether the import went through.
+        auto taken = [&](const BackupImport &from, bool replace) {
+            bool applied = false;
+            store.importBackup(from, replace, &applied);
+            return applied;
+        };
+        SmartView own = *SmartViews::read(view("own", "Kept"));
+        QVERIFY(store.putView(own));
+        store.setPinnedViews({"own", "recurring"});
+
+        // A Merge takes the file's views, each by its id, and leaves which
+        // are pinned alone.
+        QVERIFY(taken(file, false));
+        QCOMPARE(store.customViews().size(), 2);
+        QCOMPARE(store.pinnedViews(), (QStringList{"own", "recurring"}));
+        SmartView changed = *SmartViews::read(view("own", "Renamed"));
+        BackupImport again = file;
+        again.backup.smartViews = QList<SmartView>{changed};
+        QVERIFY(taken(again, false));
+        QCOMPARE(store.customViews().size(), 2);
+        QCOMPARE(store.customViews().first().name, QString("Renamed"));
+        // A file with no views in it leaves them as they are, in a Replace too.
+        QVERIFY(taken(bare, true));
+        QCOMPARE(store.customViews().size(), 2);
+        QCOMPARE(store.pinnedViews(), (QStringList{"own", "recurring"}));
+
+        // What goes out: only custom views, oldest first, then by id, with
+        // what else each came with, and the pins.
+        own.id = "older";
+        own.createdAt = QDateTime::fromString("2026-01-01T09:00:00.000Z", Qt::ISODateWithMs);
+        own.rest["description"] = "As the web has it";
+        QVERIFY(store.putView(own));
+        const QJsonObject written = QJsonDocument::fromJson(BackupFile::write(store.backup(), importTime)).object();
+        const QJsonArray out = written.value("smartViews").toArray();
+        QCOMPARE(out.size(), 3);
+        QCOMPARE(out.at(0).toObject().value("id").toString(), QString("older"));
+        QCOMPARE(out.at(0).toObject().value("description").toString(), QString("As the web has it"));
+        QCOMPARE(out.at(1).toObject().value("id").toString(), QString("mine"));
+        QCOMPARE(out.at(2).toObject().value("id").toString(), QString("own"));
+        QCOMPARE(out.at(1).toObject().value("isBuiltIn").toBool(true), false);
+        const QJsonObject preferences = written.value("appPreferences").toObject();
+        QCOMPARE(preferences.value("id").toString(), QString("preferences"));
+        QCOMPARE(preferences.value("pinnedSmartViewIds").toArray(), (QJsonArray{"own", "recurring"}));
+        QCOMPARE(preferences.value("maxPinnedViews").toInt(), 5);
+
+        // A Replace has the file's views and its pins, and a pin whose
+        // view is gone goes with it. (One with nothing to bring but rows
+        // that did not read is refused, so this file is the clean one.)
+        BackupImport clean = file;
+        clean.skippedRows = 0;
+        QVERIFY(!taken(file, true));
+        QVERIFY(taken(clean, true));
+        QCOMPARE(store.customViews().size(), 1);
+        QCOMPARE(store.customViews().first().id, QString("mine"));
+        QCOMPARE(store.pinnedViews(), (QStringList{"mine", "overdue"}));
+        QVERIFY(taken(none, true));
+        QVERIFY(store.customViews().isEmpty());
+        QCOMPARE(store.pinnedViews(), QStringList{"overdue"});
+
+        // A hundred of one's own at most.
+        for (int i = 0; i < 100; ++i)
+            QVERIFY(store.putView(*SmartViews::read(view(QString("v%1").arg(i), "V"))));
+        QVERIFY(!store.putView(*SmartViews::read(view("v100", "V"))));
+        // Removing one unpins it.
+        store.setPinnedViews({"v1", "v2", "v3", "v4", "v5", "v6"});
+        QCOMPARE(store.pinnedViews().size(), 5);
+        QVERIFY(store.removeView("v2"));
+        QCOMPARE(store.pinnedViews(), (QStringList{"v1", "v3", "v4", "v5"}));
+        QVERIFY(!store.removeView("overdue"));
+    }
+
+    void smartViewsAreOpenedPinnedAndMade() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T18:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        store.setTimeZone(QTimeZone::UTC);
+        Backend backend(&store);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        QCOMPARE(backend.capture("Ship the deck !! #work"), QString());
+        const QString deck = backend.selectedId();
+        QCOMPARE(backend.capture("Book the room ! #work"), QString());
+        const QString room = backend.selectedId();
+        QCOMPARE(backend.capture("Tidy the desk"), QString());
+        const QString desk = backend.selectedId();
+        QVERIFY(saveWith(backend, room, {{"dueDate", "2026-12-20"}}).isEmpty());
+
+        auto row = [&](const QString &id) {
+            const QVariantList views = backend.views();
+            for (const QVariant &view : views)
+                if (view.toMap().value("id").toString() == id)
+                    return view.toMap();
+            return QVariantMap();
+        };
+        auto order = [&] {
+            QStringList ids;
+            const QVariantList views = backend.views();
+            for (const QVariant &view : views)
+                ids << view.toMap().value("id").toString();
+            return ids;
+        };
+        auto listed = [&] {
+            QStringList ids;
+            auto *list = qobject_cast<TaskListModel *>(backend.viewTasks());
+            for (const Task &task : list->tasks())
+                ids << task.id;
+            return ids;
+        };
+
+        // The nine built-in views, each with how many tasks it shows.
+        QCOMPARE(backend.views().size(), 9);
+        QCOMPARE(order().first(), QString("today-focus"));
+        QCOMPARE(row("today-focus").value("count").toInt(), 1);
+        QCOMPARE(row("overdue").value("count").toInt(), 1);
+        QCOMPARE(row("no-deadline").value("count").toInt(), 2);
+        QVERIFY(row("overdue").value("builtIn").toBool());
+
+        // Opened, a view lists its tasks and the selection keeps to them.
+        backend.setViewId("no-deadline");
+        QCOMPARE(backend.viewName(), QString("No Deadline"));
+        QCOMPARE(listed(), (QStringList{desk, deck}));
+        QCOMPARE(backend.selectedId(), desk);
+        backend.moveInView(1);
+        QCOMPARE(backend.selectedId(), deck);
+        backend.moveInView(1);
+        QCOMPARE(backend.selectedId(), deck);
+        // A task that no longer matches leaves the list, and the selection
+        // lands on the one beside it. Undone, it is back.
+        backend.toggleCompleted(deck);
+        QCOMPARE(listed(), QStringList{desk});
+        QCOMPARE(backend.selectedId(), desk);
+        backend.undo();
+        QCOMPARE(listed(), (QStringList{desk, deck}));
+        // A view that is not there opens nothing.
+        backend.setViewId("nowhere");
+        QCOMPARE(backend.viewId(), QString());
+        QVERIFY(listed().isEmpty());
+
+        // Pinned views come first, in the order they were pinned; five at most.
+        backend.togglePin("overdue");
+        backend.togglePin("ready-to-work");
+        QCOMPARE(order().mid(0, 3), (QStringList{"overdue", "ready-to-work", "today-focus"}));
+        QVERIFY(row("overdue").value("pinned").toBool());
+        backend.togglePin("overdue");
+        QCOMPARE(order().mid(0, 2), (QStringList{"ready-to-work", "today-focus"}));
+        for (const char *id : {"today-focus", "this-week", "overdue", "no-deadline"})
+            backend.togglePin(id);
+        QVERIFY(notices.isEmpty());
+        backend.togglePin("recurring");
+        QCOMPARE(notices.size(), 1);
+        QCOMPARE(store.pinnedViews().size(), 5);
+
+        // A view of one's own, from its form.
+        QVariantMap form = backend.view("");
+        QCOMPARE(form.value("status").toString(), QString("all"));
+        QCOMPARE(backend.saveView("", form), QString("A view needs a name"));
+        form["name"] = QString(61, 'n');
+        QCOMPARE(backend.saveView("", form), QString("A view's name can be 60 characters at most"));
+        form["name"] = "  Work to do ";
+        form["status"] = "active";
+        form["tags"] = "#Work, ";
+        form["quadrants"] = QStringList{"urgent-important", "urgent-not-important"};
+        QCOMPARE(backend.saveView("", form), QString());
+        QCOMPARE(store.customViews().size(), 1);
+        const SmartView made = store.customViews().first();
+        QCOMPARE(made.id.size(), 12);
+        QCOMPARE(made.name, QString("Work to do"));
+        QCOMPARE(made.criteria.tags, QStringList{"work"});
+        QVERIFY(!made.builtIn);
+        // Saved, it is the one that is open.
+        QCOMPARE(backend.viewId(), made.id);
+        QCOMPARE(backend.viewName(), QString("Work to do"));
+        QCOMPARE(listed(), (QStringList{room, deck}));
+        QCOMPARE(row(made.id).value("builtIn").toBool(), false);
+
+        // Changed, it keeps its id and when it was made; what its form does
+        // not show stays as it was.
+        SmartView ranged = made;
+        ranged.criteria.dueFrom = QDateTime::fromString("2026-12-01T00:00:00.000Z", Qt::ISODateWithMs);
+        QVERIFY(store.putView(ranged));
+        QCOMPARE(listed(), QStringList{room});
+        form = backend.view(made.id);
+        QCOMPARE(form.value("tags").toString(), QString("work"));
+        form["name"] = "Dated work";
+        form["overdue"] = true;
+        QCOMPARE(backend.saveView(made.id, form), QString());
+        QCOMPARE(store.customViews().size(), 1);
+        QCOMPARE(store.customViews().first().createdAt, made.createdAt);
+        QVERIFY(store.customViews().first().updatedAt > made.updatedAt);
+        QVERIFY(store.customViews().first().criteria.dueFrom.isValid());
+        QCOMPARE(backend.viewName(), QString("Dated work"));
+        QCOMPARE(backend.saveView("gone", form), QString("This view is no longer here"));
+
+        // Deleted, the open view closes; a built-in one is never deleted.
+        notices.clear();
+        backend.deleteView("overdue");
+        QVERIFY(notices.isEmpty());
+        backend.deleteView(made.id);
+        QCOMPARE(notices.size(), 1);
+        QVERIFY(store.customViews().isEmpty());
+        QCOMPARE(backend.viewId(), QString());
+        QCOMPARE(backend.views().size(), 9);
+    }
+
     void anEstimateIsMinutesUpToAWeek() {
         English english;
         TaskStore store(":memory:");
@@ -2571,7 +2963,12 @@ private slots:
         QCOMPARE(web.backup.archivedTasks->size(), 1);
         QCOMPARE(web.backup.deletedTasks->size(), 1);
         QCOMPARE(web.skippedRows, 0);
-        QVERIFY(web.leftOut); // its smart view and settings have nowhere to go here yet
+        // Its smart view and which is pinned come along.
+        QCOMPARE(web.backup.smartViews->size(), 1);
+        QCOMPARE(web.backup.smartViews->first().name, QString("Overdue work"));
+        QCOMPARE(web.backup.smartViews->first().rest.value("description").toString(),
+                 QString("Everything late and tagged work"));
+        QCOMPARE(*web.backup.pinnedViews, QStringList{"custom-view-1"});
         QVERIFY(web.backup.archivedTasks->first().archivedAt != importTime);
 
         const BackupImport ios = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/ios-backup-export.json")),
@@ -3479,7 +3876,7 @@ private slots:
         QTRY_VERIFY(palette->property("opened").toBool());
         // Every command, the one about reminding with the app closed among
         // them, since this window has a wake timer.
-        QCOMPARE(paletteList->property("count").toInt(), 15);
+        QCOMPARE(paletteList->property("count").toInt(), 17);
         QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -3897,6 +4294,166 @@ private slots:
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
         QTRY_VERIFY(!editor->property("visible").toBool());
         QCOMPARE(store.task(brackets)->estimatedMinutes, std::optional<int>(90));
+
+        // V lists the smart views, each with its count. J and K move along
+        // them, and P pins the one the keyboard is on: it goes first, and
+        // the keyboard with it.
+        auto *views = window->findChild<QObject *>("views");
+        auto *viewList = window->findChild<QObject *>("viewList");
+        auto *viewEditor = window->findChild<QObject *>("viewEditor");
+        auto *viewPane = item(window->contentItem(), "viewPane");
+        QVERIFY(views && viewList && viewEditor && viewPane);
+        // The nine that are always there, and what a backup brought earlier.
+        const int had = static_cast<int>(store.customViews().size());
+        QTest::keyClick(window, Qt::Key_V);
+        QTRY_VERIFY(views->property("opened").toBool());
+        QTRY_VERIFY(viewList->property("activeFocus").toBool());
+        QCOMPARE(viewList->property("count").toInt(), 9 + had);
+        QCOMPARE(viewList->property("currentIndex").toInt(), 0);
+        snap(window, "views");
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_Down);
+        QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_K);
+        QCOMPARE(viewList->property("currentIndex").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_P);
+        QCOMPARE(store.pinnedViews(), QStringList{"overdue"});
+        QCOMPARE(viewList->property("currentIndex").toInt(), 0);
+        // E and D are for a view of one's own, and do nothing here.
+        QTest::keyClick(window, Qt::Key_E);
+        QTest::keyClick(window, Qt::Key_D);
+        QVERIFY(views->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_P);
+        QVERIFY(store.pinnedViews().isEmpty());
+        QCOMPARE(viewList->property("currentIndex").toInt(), 2);
+
+        // Return opens the view: one list, with the task keys of the matrix.
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!views->property("visible").toBool());
+        QCOMPARE(backend.viewId(), QString("overdue"));
+        QCOMPARE(window->property("mode").toInt(), 3);
+        QCOMPARE(item(viewPane, "list")->property("count").toInt(),
+                 qobject_cast<TaskListModel *>(backend.viewTasks())->count());
+        snap(window, "view-overdue");
+        // Escape is back in the matrix, and the view is closed.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(window->property("mode").toInt(), 0);
+        QCOMPARE(backend.viewId(), QString());
+
+        // N in the list makes a view. It needs a name; chips say what it
+        // asks, and Return in a field saves it and opens it.
+        // A task for it to show: urgent and important, with no due date.
+        QCOMPARE(backend.capture("Pick a venue !!"), QString());
+        QTest::keyClick(window, Qt::Key_V);
+        QTRY_VERIFY(views->property("opened").toBool());
+        QTRY_VERIFY(viewList->property("activeFocus").toBool());
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(viewEditor->property("opened").toBool());
+        auto *viewName = viewEditor->findChild<QObject *>("viewName");
+        auto *viewProblem = viewEditor->findChild<QObject *>("viewProblem");
+        auto *viewContent = viewEditor->property("contentItem").value<QQuickItem *>();
+        QVERIFY(viewName && viewProblem && viewContent);
+        QTRY_VERIFY(viewName->property("activeFocus").toBool());
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(viewProblem->property("text").toString(), QString("A view needs a name"));
+        QVERIFY(viewEditor->property("opened").toBool());
+        // A letter is text here and no shortcut.
+        type(window, "Still to do");
+        QTRY_VERIFY(item(viewContent, "viewStatus-active"));
+        QVERIFY(item(viewContent, "viewStatus-all")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewStatus-active"), "clicked"));
+        QVERIFY(item(viewContent, "viewStatus-active")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewQuadrant-0"), "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewQuadrant-3"), "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewQuadrant-3"), "clicked"));
+        QVERIFY(item(viewContent, "viewQuadrant-0")->property("on").toBool());
+        QVERIFY(!item(viewContent, "viewQuadrant-3")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewFlag-noDueDate"), "clicked"));
+        snap(window, "view-editor");
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!viewEditor->property("visible").toBool());
+        QCOMPARE(store.customViews().size(), had + 1);
+        const SmartView mine = store.customViews().last();
+        QCOMPARE(mine.name, QString("Still to do"));
+        QCOMPARE(mine.criteria.quadrants, QStringList{"urgent-important"});
+        QCOMPARE(mine.criteria.status, FilterCriteria::Status::Active);
+        QVERIFY(mine.criteria.noDueDate);
+        QCOMPARE(backend.viewId(), mine.id);
+        QCOMPARE(window->property("mode").toInt(), 3);
+        QCOMPARE(item(viewPane, "list")->property("count").toInt(),
+                 qobject_cast<TaskListModel *>(backend.viewTasks())->count());
+        const int shown = item(viewPane, "list")->property("count").toInt();
+        QVERIFY(shown > 0);
+        snap(window, "view-list");
+
+        // In the view Space completes the selected task, which then leaves
+        // a list of what is still to do; Ctrl+Z brings it back.
+        const QString first = backend.selectedId();
+        QVERIFY(!first.isEmpty());
+        QTest::keyClick(window, Qt::Key_Space);
+        QVERIFY(store.task(first)->completed);
+        QCOMPARE(item(viewPane, "list")->property("count").toInt(), shown - 1);
+        QTest::keyClick(window, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY(!store.task(first)->completed);
+        QCOMPARE(item(viewPane, "list")->property("count").toInt(), shown);
+
+        // The palette finds a view by its name.
+        QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
+        QTRY_VERIFY(palette->property("opened").toBool());
+        QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
+        type(window, "wins");
+        QCOMPARE(paletteList->property("count").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!palette->property("visible").toBool());
+        QTRY_COMPARE(backend.viewId(), QString("weeks-wins"));
+        QCOMPARE(window->property("mode").toInt(), 3);
+
+        // The user's own view is last in the list. E changes it, with its
+        // form filled in; D deletes it, once that is confirmed.
+        QTest::keyClick(window, Qt::Key_V);
+        QTRY_VERIFY(views->property("opened").toBool());
+        QTRY_VERIFY(viewList->property("activeFocus").toBool());
+        QCOMPARE(viewList->property("count").toInt(), 10 + had);
+        // It opens on the view that is showing.
+        QCOMPARE(viewList->property("currentIndex").toInt(), 5);
+        // J stops at the last one.
+        for (int i = 0; i < 12; ++i)
+            QTest::keyClick(window, Qt::Key_J);
+        QCOMPARE(viewList->property("currentIndex").toInt(), 9 + had);
+        QTest::keyClick(window, Qt::Key_E);
+        QTRY_VERIFY(viewEditor->property("opened").toBool());
+        QCOMPARE(viewName->property("text").toString(), QString("Still to do"));
+        QVERIFY(item(viewContent, "viewStatus-active")->property("on").toBool());
+        QVERIFY(item(viewContent, "viewFlag-noDueDate")->property("on").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!viewEditor->property("visible").toBool());
+        QCOMPARE(store.customViews().last().updatedAt, mine.updatedAt);
+
+        QTest::keyClick(window, Qt::Key_V);
+        QTRY_VERIFY(views->property("opened").toBool());
+        QTRY_VERIFY(viewList->property("activeFocus").toBool());
+        for (int i = 0; i < 12; ++i)
+            QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_D);
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        QVERIFY(confirmDialog->findChild<QObject *>("confirmQuestion")->property("text").toString().contains("Still to do"));
+        QTRY_VERIFY(confirmDialog->findChild<QObject *>("confirmCancel")->property("activeFocus").toBool());
+        // Escape keeps it.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QCOMPARE(store.customViews().size(), had + 1);
+        QTest::keyClick(window, Qt::Key_V);
+        QTRY_VERIFY(views->property("opened").toBool());
+        QTRY_VERIFY(viewList->property("activeFocus").toBool());
+        for (int i = 0; i < 12; ++i)
+            QTest::keyClick(window, Qt::Key_J);
+        QTest::keyClick(window, Qt::Key_Delete);
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(confirmDialog->findChild<QObject *>("confirmGo"), "clicked"));
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QCOMPARE(store.customViews().size(), had);
+        QTest::keyClick(window, Qt::Key_M);
+        QCOMPARE(window->property("mode").toInt(), 0);
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

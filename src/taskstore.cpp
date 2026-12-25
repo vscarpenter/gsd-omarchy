@@ -2,6 +2,8 @@
 
 #include "timetracking.h"
 
+#include <QJsonArray>
+
 #include <algorithm>
 
 #include "recurrence.h"
@@ -46,6 +48,7 @@ TaskStore::TaskStore(const QString &path, Clock clock, QObject *parent)
     if (m_open) {
         loadReminderSettings();
         loadArchiveSettings();
+        loadViews();
         purgeTrash();
     }
 }
@@ -121,6 +124,7 @@ bool TaskStore::reload() {
         return false;
     loadReminderSettings();
     loadArchiveSettings();
+    loadViews();
     emit changed();
     return true;
 }
@@ -394,6 +398,72 @@ QStringList TaskStore::archive(const QStringList &ids) {
     return gone;
 }
 
+void TaskStore::loadViews() {
+    m_views.clear();
+    for (const QJsonValue &row : QJsonDocument::fromJson(setting(QStringLiteral("smartViews")).toUtf8()).array())
+        if (const auto view = SmartViews::read(row.toObject()); view && m_views.size() < SmartViews::maxViews)
+            m_views << *view;
+    m_pinned.clear();
+    const QJsonObject preferences = QJsonDocument::fromJson(setting(QStringLiteral("appPreferences")).toUtf8()).object();
+    for (const QJsonValue &id : preferences.value(QStringLiteral("pinnedSmartViewIds")).toArray())
+        if (id.isString() && !m_pinned.contains(id.toString()) && m_pinned.size() < SmartViews::maxPinned)
+            m_pinned << id.toString();
+}
+
+void TaskStore::storeViews() {
+    QJsonArray rows;
+    for (const SmartView &view : m_views)
+        rows << view.toJson();
+    setSetting(QStringLiteral("smartViews"), QString::fromUtf8(QJsonDocument(rows).toJson(QJsonDocument::Compact)));
+    // The preferences as the other apps keep them, with theirs left as
+    // they came.
+    QJsonObject preferences = QJsonDocument::fromJson(setting(QStringLiteral("appPreferences")).toUtf8()).object();
+    preferences[QStringLiteral("id")] = QStringLiteral("preferences");
+    preferences[QStringLiteral("pinnedSmartViewIds")] = QJsonArray::fromStringList(m_pinned);
+    setSetting(QStringLiteral("appPreferences"),
+               QString::fromUtf8(QJsonDocument(preferences).toJson(QJsonDocument::Compact)));
+}
+
+bool TaskStore::putView(const SmartView &view) {
+    if (!m_open || view.builtIn || !SmartViews::read(view.toJson()))
+        return false;
+    bool known = false;
+    for (SmartView &existing : m_views)
+        if (existing.id == view.id) {
+            existing = view;
+            known = true;
+        }
+    if (!known) {
+        if (m_views.size() >= SmartViews::maxViews)
+            return false;
+        m_views << view;
+    }
+    storeViews();
+    emit changed();
+    return true;
+}
+
+bool TaskStore::removeView(const QString &id) {
+    if (!m_open || m_views.removeIf([&](const SmartView &view) { return view.id == id; }) == 0)
+        return false;
+    m_pinned.removeAll(id);
+    storeViews();
+    emit changed();
+    return true;
+}
+
+void TaskStore::setPinnedViews(const QStringList &ids) {
+    QStringList pinned;
+    for (const QString &id : ids)
+        if (!id.isEmpty() && !pinned.contains(id) && pinned.size() < SmartViews::maxPinned)
+            pinned << id;
+    if (!m_open || pinned == m_pinned)
+        return;
+    m_pinned = pinned;
+    storeViews();
+    emit changed();
+}
+
 void TaskStore::loadArchiveSettings() {
     const QJsonObject stored = QJsonDocument::fromJson(setting(QStringLiteral("archiveSettings")).toUtf8()).object();
     m_archiving = {};
@@ -505,6 +575,8 @@ Backup TaskStore::backup() const {
     backup.archiveSettings = QJsonObject{{QStringLiteral("id"), QStringLiteral("settings")},
                                          {QStringLiteral("enabled"), m_archiving.enabled},
                                          {QStringLiteral("archiveAfterDays"), m_archiving.afterDays}};
+    backup.smartViews = m_views;
+    backup.pinnedViews = m_pinned;
     return backup;
 }
 
@@ -521,6 +593,35 @@ ImportPlan TaskStore::importBackup(const BackupImport &file, bool replace, bool 
         *applied = written;
     // A Replace makes this app match the file, how it reminds included.
     // A Merge only adds tasks, and leaves this device's settings be.
+    // Views are no setting of the device: a Merge takes the file's too,
+    // each by its id, and a Replace has what the file has, none included.
+    // Which are pinned is a setting, so only a Replace takes that.
+    if (written && file.backup.smartViews) {
+        if (replace)
+            m_views.clear();
+        for (const SmartView &view : *file.backup.smartViews) {
+            const auto known = std::find_if(m_views.begin(), m_views.end(),
+                                            [&](const SmartView &had) { return had.id == view.id; });
+            if (known != m_views.end())
+                *known = view;
+            else if (m_views.size() < SmartViews::maxViews)
+                m_views << view;
+        }
+        if (replace && file.backup.pinnedViews)
+            m_pinned = *file.backup.pinnedViews;
+        // A view that is gone is no longer pinned.
+        m_pinned.removeIf([&](const QString &id) {
+            const QList<SmartView> builtIns = SmartViews::builtIns();
+            auto has = [&](const QList<SmartView> &views) {
+                return std::any_of(views.cbegin(), views.cend(), [&](const SmartView &view) { return view.id == id; });
+            };
+            return !has(m_views) && !has(builtIns);
+        });
+        storeViews();
+    } else if (written && replace && file.backup.pinnedViews) {
+        m_pinned = *file.backup.pinnedViews;
+        storeViews();
+    }
     if (written && replace && (file.backup.notificationSettings || file.backup.archiveSettings)) {
         if (file.backup.notificationSettings)
             setSetting(QStringLiteral("notificationSettings"),
@@ -530,8 +631,10 @@ ImportPlan TaskStore::importBackup(const BackupImport &file, bool replace, bool 
                        QString::fromUtf8(QJsonDocument(*file.backup.archiveSettings).toJson(QJsonDocument::Compact)));
         loadReminderSettings();
         loadArchiveSettings();
-        emit changed();
     }
+    // Said once, when all that the file brought is in.
+    if (written)
+        emit changed();
     return plan;
 }
 
@@ -585,7 +688,6 @@ bool TaskStore::replaceContents(const StoreContents &next) {
     m_tasks = next.tasks;
     m_archive = next.archive;
     m_trash = next.trash;
-    emit changed();
     return true;
 }
 

@@ -35,18 +35,48 @@ ApplicationWindow {
     // typing a title would complete and delete tasks.
     readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
                                    || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
-                                   || settingsDialog.opened
+                                   || settingsDialog.opened || viewMenu.opened || viewEditor.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
 
     // What the window shows: the matrix (0), the archive (1) or the trash (2).
     property int mode: 0
     readonly property bool inMatrix: mode === 0 && !typing
-    readonly property bool inShelf: mode !== 0 && !typing
+    readonly property bool inShelf: (mode === 1 || mode === 2) && !typing
+    // A smart view's list. A task's own keys work in it as in the matrix.
+    readonly property bool inView: mode === 3 && !typing
+    readonly property bool inTasks: (mode === 0 || mode === 3) && !typing
     readonly property var shelf: mode === 1 ? archivePane : trashPane
     function show(view) {
         mode = view
         matrix.forceActiveFocus()
+    }
+    // Only its own mode has a smart view open.
+    onModeChanged: {
+        if (mode !== 3)
+            backend.viewId = ""
+    }
+    function openView(id) {
+        backend.viewId = id
+        if (backend.viewId !== "")
+            show(3)
+    }
+    // The built-in views' names, in the user's language. A view of the
+    // user's own keeps the name it was given.
+    readonly property var viewNames: ({
+        "today-focus": qsTr("Today's Focus"), "this-week": qsTr("This Week"), "overdue": qsTr("Overdue Backlog"),
+        "no-deadline": qsTr("No Deadline"), "recently-added": qsTr("Recently Added"),
+        "weeks-wins": qsTr("This Week's Wins"), "all-completed": qsTr("All Completed"),
+        "recurring": qsTr("Recurring Tasks"), "ready-to-work": qsTr("Ready to Work")
+    })
+    function viewLabel(id, name) {
+        return viewNames[id] !== undefined ? viewNames[id] : name
+    }
+    // What a view with no tasks says.
+    function viewEmpty(id) {
+        return id === "overdue" ? qsTr("Nothing overdue")
+             : id === "weeks-wins" ? qsTr("No wins yet this week")
+             : qsTr("No tasks match this view")
     }
     function emptyTrash() {
         if (backend.trashed.count > 0)
@@ -106,25 +136,28 @@ ApplicationWindow {
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.showCompleted = !backend.showCompleted }
     // The matrix's keys. Several of them mean something else in the archive
     // and the trash, so each belongs to one view only.
-    Shortcut { sequence: "Space"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.toggleCompleted(backend.selectedId) }
-    Shortcut { sequences: ["Return", "Enter", "E"]; enabled: win.inMatrix && win.hasSelection; onActivated: editor.openFor(backend.selectedId) }
-    Shortcut { sequences: ["Delete", "D"]; enabled: win.inMatrix && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
-    Shortcut { sequence: "A"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.archive(backend.selectedId) }
-    Shortcut { sequence: "Z"; enabled: win.inMatrix && win.hasSelection; onActivated: snoozeMenu.openFor(backend.selectedId) }
-    Shortcut { sequence: "S"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.toggleTimer(backend.selectedId) }
+    Shortcut { sequence: "Space"; enabled: win.inTasks && win.hasSelection; onActivated: backend.toggleCompleted(backend.selectedId) }
+    Shortcut { sequences: ["Return", "Enter", "E"]; enabled: win.inTasks && win.hasSelection; onActivated: editor.openFor(backend.selectedId) }
+    Shortcut { sequences: ["Delete", "D"]; enabled: win.inTasks && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
+    Shortcut { sequence: "A"; enabled: win.inTasks && win.hasSelection; onActivated: backend.archive(backend.selectedId) }
+    Shortcut { sequence: "Z"; enabled: win.inTasks && win.hasSelection; onActivated: snoozeMenu.openFor(backend.selectedId) }
+    Shortcut { sequence: "S"; enabled: win.inTasks && win.hasSelection; onActivated: backend.toggleTimer(backend.selectedId) }
     Shortcut { sequences: ["Up", "K"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, -1) }
+    Shortcut { sequences: ["Up", "K"]; enabled: win.inView; onActivated: backend.moveInView(-1) }
+    Shortcut { sequences: ["Down", "J"]; enabled: win.inView; onActivated: backend.moveInView(1) }
     Shortcut { sequences: ["Down", "J"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, 1) }
     // Left and right follow the screen, so they swap when the window mirrors.
     Shortcut { sequences: ["Left", "H"]; enabled: win.inMatrix; onActivated: backend.moveSelection(win.rightToLeft ? 1 : -1, 0) }
     Shortcut { sequences: ["Right", "L"]; enabled: win.inMatrix; onActivated: backend.moveSelection(win.rightToLeft ? -1 : 1, 0) }
-    Shortcut { sequence: "1"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 0) }
-    Shortcut { sequence: "2"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 1) }
-    Shortcut { sequence: "3"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 2) }
-    Shortcut { sequence: "4"; enabled: win.inMatrix && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 3) }
+    Shortcut { sequence: "1"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 0) }
+    Shortcut { sequence: "2"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 1) }
+    Shortcut { sequence: "3"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 2) }
+    Shortcut { sequence: "4"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 3) }
     // Into the archive and the trash, and back out.
     Shortcut { sequence: "Shift+A"; enabled: !win.typing; onActivated: win.show(1) }
     Shortcut { sequence: "T"; enabled: !win.typing; onActivated: win.show(2) }
-    Shortcut { sequences: ["Escape", "M"]; enabled: win.inShelf; onActivated: win.show(0) }
+    Shortcut { sequences: ["Escape", "M"]; enabled: win.inShelf || win.inView; onActivated: win.show(0) }
+    Shortcut { sequence: "V"; enabled: !win.typing; onActivated: viewMenu.open() }
     // Their keys: along the list, bring a task back, or delete it for good.
     Shortcut { sequences: ["Up", "K"]; enabled: win.inShelf; onActivated: win.shelf.step(-1) }
     Shortcut { sequences: ["Down", "J"]; enabled: win.inShelf; onActivated: win.shelf.step(1) }
@@ -141,6 +174,11 @@ ApplicationWindow {
 
     Connections {
         target: backend
+        // A view that is gone, deleted or replaced away, leaves its list.
+        function onViewChanged() {
+            if (backend.viewId === "" && win.mode === 3)
+                win.show(0)
+        }
         function onNotice(text) {
             notice.text = text
             noticeTimer.restart()
@@ -291,6 +329,22 @@ ApplicationWindow {
                     qsTr("Delete \"%1\" permanently?").arg(taskTitle), qsTr("This can't be undone."),
                     qsTr("Delete permanently"), () => backend.deleteTrashed(taskId))
             }
+            // A smart view: its tasks in one list, each in its quadrant's
+            // color.
+            QuadrantPane {
+                id: viewPane
+                objectName: "viewPane"
+                tasks: backend.viewTasks
+                title: win.viewLabel(backend.viewId, backend.viewName)
+                hint: qsTr("Smart view")
+                ink: theme.accent
+                inks: win.quadrantInks
+                emptyText: win.viewEmpty(backend.viewId)
+                countsAll: true
+                clock: win.clock
+                precise: win.active
+                onEdit: taskId => editor.openFor(taskId)
+            }
             }
 
             RowLayout {
@@ -331,7 +385,8 @@ ApplicationWindow {
                     model: [
                         { view: 0, label: qsTr("Matrix") },
                         { view: 1, label: qsTr("Archive %1").arg(win.digits(backend.archived.count, translator.language)) },
-                        { view: 2, label: qsTr("Trash %1").arg(win.digits(backend.trashed.count, translator.language)) }
+                        { view: 2, label: qsTr("Trash %1").arg(win.digits(backend.trashed.count, translator.language)) },
+                        { view: 3, label: qsTr("Views") }
                     ]
                     delegate: Label {
                         required property var modelData
@@ -342,7 +397,7 @@ ApplicationWindow {
                         MouseArea {
                             anchors.fill: parent
                             anchors.margins: -4
-                            onClicked: win.show(parent.modelData.view)
+                            onClicked: parent.modelData.view === 3 ? viewMenu.open() : win.show(parent.modelData.view)
                         }
                     }
                 }
@@ -1105,8 +1160,8 @@ ApplicationWindow {
             }
             Label {
                 Layout.fillWidth: true
-                visible: importDialog.pending.leftOut === true
-                text: qsTr("Its smart views and preferences will be left out: this app does not have them yet.")
+                visible: (importDialog.pending.views || 0) > 0
+                text: qsTr("%Ln smart views come with them.", "", importDialog.pending.views || 0)
                 wrapMode: Text.Wrap
             }
             Label {
@@ -1482,6 +1537,463 @@ ApplicationWindow {
         }
     }
 
+    // The smart views: the pinned ones first. Enter opens one; the letters
+    // under the list pin it, make a new one, or change or delete one of
+    // the user's own.
+    Popup {
+        id: viewMenu
+        objectName: "views"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(440, win.width - 64)
+        modal: true
+        focus: true
+        padding: 12
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        readonly property var entries: backend.views
+        readonly property var current: viewList.currentIndex >= 0 && viewList.currentIndex < entries.length
+                                       ? entries[viewList.currentIndex] : null
+        // What runs once the list has closed and handed the keyboard back.
+        property var afterClose: null
+
+        function rowOf(id) {
+            for (let i = 0; i < entries.length; ++i)
+                if (entries[i].id === id)
+                    return i
+            return -1
+        }
+        function pick(row) {
+            if (row < 0 || row >= entries.length)
+                return
+            const id = entries[row].id
+            afterClose = () => win.openView(id)
+            close()
+        }
+        function pin() {
+            if (!current)
+                return
+            // Pinning moves the view up the list, and the keyboard goes
+            // with it.
+            const id = current.id
+            backend.togglePin(id)
+            viewList.currentIndex = rowOf(id)
+        }
+        function make() {
+            afterClose = () => viewEditor.openFor("")
+            close()
+        }
+        function change() {
+            if (!current || current.builtIn)
+                return
+            const id = current.id
+            afterClose = () => viewEditor.openFor(id)
+            close()
+        }
+        function remove() {
+            if (!current || current.builtIn)
+                return
+            const id = current.id, name = current.name
+            afterClose = () => confirmDialog.ask(qsTr("Delete the view \"%1\"?").arg(name),
+                                                 qsTr("Its tasks stay where they are. This can't be undone."),
+                                                 qsTr("Delete the view"), () => backend.deleteView(id))
+            close()
+        }
+        onAboutToShow: viewList.currentIndex = Math.max(0, rowOf(backend.viewId))
+        onOpened: viewList.forceActiveFocus()
+        onClosed: {
+            matrix.forceActiveFocus()
+            const then = afterClose
+            afterClose = null
+            if (then)
+                then()
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 6
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                text: qsTr("Smart views")
+                font.bold: true
+            }
+            // J and K move as the arrows do; the other letters are the
+            // ones under the list.
+            Shortcut { sequence: "J"; enabled: viewMenu.opened; onActivated: viewList.incrementCurrentIndex() }
+            Shortcut { sequence: "K"; enabled: viewMenu.opened; onActivated: viewList.decrementCurrentIndex() }
+            Shortcut { sequence: "P"; enabled: viewMenu.opened; onActivated: viewMenu.pin() }
+            Shortcut { sequence: "N"; enabled: viewMenu.opened; onActivated: viewMenu.make() }
+            Shortcut { sequence: "E"; enabled: viewMenu.opened; onActivated: viewMenu.change() }
+            Shortcut { sequences: ["D", "Delete"]; enabled: viewMenu.opened; onActivated: viewMenu.remove() }
+            Shortcut { sequence: "V"; enabled: viewMenu.opened; onActivated: viewMenu.close() }
+            ListView {
+                id: viewList
+                objectName: "viewList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(contentHeight, win.height - 190)
+                model: viewMenu.entries
+                focus: true
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                keyNavigationEnabled: true
+                Keys.onReturnPressed: viewMenu.pick(currentIndex)
+                Keys.onEnterPressed: viewMenu.pick(currentIndex)
+                Keys.onSpacePressed: viewMenu.pick(currentIndex)
+                delegate: Rectangle {
+                    id: viewRow
+                    required property int index
+                    required property var modelData
+                    objectName: "viewRow-" + modelData.id
+                    width: ListView.view.width
+                    height: 36
+                    radius: Math.min(4, theme.radius)
+                    color: ListView.isCurrentItem ? Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g,
+                                                                                      theme.foreground.b, 0.1))
+                                                  : "transparent"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8
+                        anchors.rightMargin: 8
+                        spacing: 8
+                        Label {
+                            Layout.fillWidth: true
+                            text: win.viewLabel(viewRow.modelData.id, viewRow.modelData.name)
+                            font.bold: viewRow.modelData.id === backend.viewId
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            objectName: "pinned"
+                            visible: viewRow.modelData.pinned
+                            text: qsTr("Pinned")
+                            color: theme.accent
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            visible: !viewRow.modelData.builtIn
+                            text: qsTr("Yours")
+                            color: win.muted
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            objectName: "viewCount"
+                            Layout.minimumWidth: 24
+                            text: win.digits(viewRow.modelData.count, translator.language)
+                            color: win.muted
+                            horizontalAlignment: Text.AlignRight
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: viewMenu.pick(viewRow.index)
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                Layout.topMargin: 4
+                // The last two are for a view of the user's own.
+                text: viewMenu.current && !viewMenu.current.builtIn
+                      ? qsTr("Enter opens it · P pins it · N makes a new one · E changes it · D deletes it")
+                      : qsTr("Enter opens it · P pins it · N makes a new one")
+                color: win.muted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
+    // A view of the user's own: its name, and what a task must be to show
+    // in it. Everything that is chosen must hold.
+    Dialog {
+        id: viewEditor
+        objectName: "viewEditor"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, win.width - 48)
+        // Taller than a small window, it scrolls.
+        height: Math.min(implicitHeight, win.height - 48)
+        modal: true
+        focus: true
+        title: viewId === "" ? qsTr("New smart view") : qsTr("Change the smart view")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        property string viewId: ""
+        property string status: "all"
+        property var quadrants: []
+        property var recurrence: []
+        property var flags: ({})
+        property string problem: ""
+
+        function openFor(id) {
+            const form = backend.view(id)
+            viewId = form.id
+            viewNameField.text = form.name
+            status = form.status
+            quadrants = Array.from(form.quadrants)
+            recurrence = Array.from(form.recurrence)
+            flags = { overdue: form.overdue, dueToday: form.dueToday, dueThisWeek: form.dueThisWeek,
+                      noDueDate: form.noDueDate, recentlyAdded: form.recentlyAdded,
+                      recentlyCompleted: form.recentlyCompleted, readyToWork: form.readyToWork }
+            viewTagsField.text = form.tags
+            viewSearchField.text = form.search
+            problem = ""
+            viewFlick.contentY = 0
+            open()
+        }
+        // The list with the value put in, or taken out when it was there.
+        function toggled(list, value) {
+            const next = list.filter(entry => entry !== value)
+            if (next.length === list.length)
+                next.push(value)
+            return next
+        }
+        function flip(flag) {
+            const next = Object.assign({}, flags)
+            next[flag] = !next[flag]
+            flags = next
+        }
+        function save() {
+            const form = Object.assign({ name: viewNameField.text, status: status, quadrants: quadrants,
+                                         recurrence: recurrence, tags: viewTagsField.text,
+                                         search: viewSearchField.text }, flags)
+            problem = backend.saveView(viewId, form)
+            if (problem === "") {
+                close()
+                win.show(3)
+            }
+        }
+        onOpened: viewNameField.forceActiveFocus()
+        onClosed: matrix.forceActiveFocus()
+
+        contentItem: Flickable {
+            id: viewFlick
+            implicitHeight: viewRows.implicitHeight
+            contentHeight: viewRows.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            // Tab can reach a control that is scrolled out of sight, and
+            // then the view follows it.
+            Connections {
+                target: win
+                function onActiveFocusItemChanged() {
+                    const item = win.activeFocusItem
+                    let inside = item
+                    while (inside && inside !== viewRows)
+                        inside = inside.parent
+                    if (!viewEditor.opened || !inside)
+                        return
+                    const top = item.mapToItem(viewRows, 0, 0).y
+                    const room = viewFlick.contentHeight - viewFlick.height
+                    if (top - 8 < viewFlick.contentY)
+                        viewFlick.contentY = Math.max(0, top - 36)
+                    else if (top + item.height + 8 > viewFlick.contentY + viewFlick.height)
+                        viewFlick.contentY = Math.min(room, top + item.height + 8 - viewFlick.height)
+                }
+            }
+
+        ColumnLayout {
+            id: viewRows
+            width: viewFlick.width
+            spacing: 6
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Shortcut {
+                sequences: ["Ctrl+Return", "Ctrl+Enter", "Ctrl+S"]
+                enabled: viewEditor.opened
+                onActivated: viewEditor.save()
+            }
+
+            TextField {
+                id: viewNameField
+                objectName: "viewName"
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                placeholderText: qsTr("Name")
+                maximumLength: 60
+                Material.roundedScale: theme.radius
+                onAccepted: viewEditor.save()
+            }
+
+            Label { text: qsTr("Show"); font.bold: true; Layout.topMargin: 6 }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { value: "all", label: qsTr("All tasks") },
+                        { value: "active", label: qsTr("To do") },
+                        { value: "completed", label: qsTr("Completed") }
+                    ]
+                    delegate: Chip {
+                        required property var modelData
+                        objectName: "viewStatus-" + modelData.value
+                        text: modelData.label
+                        on: viewEditor.status === modelData.value
+                        onClicked: viewEditor.status = modelData.value
+                    }
+                }
+            }
+
+            Label { text: qsTr("In these quadrants"); font.bold: true; Layout.topMargin: 6 }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: ["urgent-important", "not-urgent-important", "urgent-not-important", "not-urgent-not-important"]
+                    delegate: Chip {
+                        required property string modelData
+                        required property int index
+                        objectName: "viewQuadrant-" + index
+                        text: win.quadrantNames[index]
+                        on: viewEditor.quadrants.includes(modelData)
+                        onClicked: viewEditor.quadrants = viewEditor.toggled(viewEditor.quadrants, modelData)
+                    }
+                }
+            }
+
+            Label { text: qsTr("Due"); font.bold: true; Layout.topMargin: 6 }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { flag: "overdue", label: qsTr("Overdue") },
+                        { flag: "dueToday", label: qsTr("Due today") },
+                        { flag: "dueThisWeek", label: qsTr("Due this week") },
+                        { flag: "noDueDate", label: qsTr("No due date") }
+                    ]
+                    delegate: Chip {
+                        required property var modelData
+                        objectName: "viewFlag-" + modelData.flag
+                        text: modelData.label
+                        on: viewEditor.flags[modelData.flag] === true
+                        onClicked: viewEditor.flip(modelData.flag)
+                    }
+                }
+            }
+
+            Label { text: qsTr("Repeating"); font.bold: true; Layout.topMargin: 6 }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { value: "none", label: qsTr("Not at all") },
+                        { value: "daily", label: qsTr("Daily") },
+                        { value: "weekly", label: qsTr("Weekly") },
+                        { value: "monthly", label: qsTr("Monthly") }
+                    ]
+                    delegate: Chip {
+                        required property var modelData
+                        objectName: "viewRepeat-" + modelData.value
+                        text: modelData.label
+                        on: viewEditor.recurrence.includes(modelData.value)
+                        onClicked: viewEditor.recurrence = viewEditor.toggled(viewEditor.recurrence, modelData.value)
+                    }
+                }
+            }
+
+            Label { text: qsTr("And only"); font.bold: true; Layout.topMargin: 6 }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { flag: "recentlyAdded", label: qsTr("Added in the last 7 days") },
+                        { flag: "recentlyCompleted", label: qsTr("Completed in the last 7 days") },
+                        { flag: "readyToWork", label: qsTr("Ready to work") }
+                    ]
+                    delegate: Chip {
+                        required property var modelData
+                        objectName: "viewFlag-" + modelData.flag
+                        text: modelData.label
+                        on: viewEditor.flags[modelData.flag] === true
+                        onClicked: viewEditor.flip(modelData.flag)
+                    }
+                }
+            }
+
+            // Side by side, so that the form and its buttons fit a window
+            // of the usual size.
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 10
+                spacing: 8
+                TextField {
+                    id: viewTagsField
+                    objectName: "viewTags"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    placeholderText: qsTr("With all of these tags")
+                    Material.roundedScale: theme.radius
+                    onAccepted: viewEditor.save()
+                }
+                TextField {
+                    id: viewSearchField
+                    objectName: "viewSearch"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    placeholderText: qsTr("With this text in it")
+                    maximumLength: 600
+                    Material.roundedScale: theme.radius
+                    onAccepted: viewEditor.save()
+                }
+            }
+
+            Label {
+                objectName: "viewProblem"
+                Layout.fillWidth: true
+                visible: text !== ""
+                text: viewEditor.problem
+                color: theme.colors.red
+                wrapMode: Text.Wrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 10
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "viewCancel"
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: viewEditor.close()
+                }
+                Button {
+                    id: viewSave
+                    objectName: "viewSave"
+                    text: qsTr("Save")
+                    highlighted: true
+                    Material.roundedScale: theme.radius
+                    onClicked: viewEditor.save()
+                    contentItem: Label {
+                        text: viewSave.text
+                        font: viewSave.font
+                        color: theme.accentForeground
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+        }
+    }
+
     // How long to hold a task's reminders: a short list, picked with the
     // arrows and Enter, or by its number.
     Popup {
@@ -1617,6 +2129,8 @@ ApplicationWindow {
             { key: "matrix", label: qsTr("Show the matrix"), keys: "M" },
             { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
+            { key: "views", label: qsTr("Smart views"), keys: "V" },
+            { key: "newView", label: qsTr("New smart view"), keys: "" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
             { key: "timer", label: qsTr("Start or stop the timer"), keys: "S" },
             { key: "settings", label: qsTr("Settings"), keys: "Ctrl+," },
@@ -1632,6 +2146,15 @@ ApplicationWindow {
             for (const task of backend.find(paletteField.text))
                 results.append({ kind: "task", ref: task.id, label: task.title, detail: task.detail,
                                  quadrant: task.quadrant, section: qsTr("Tasks") })
+            // A view is found by its name, once something is typed.
+            if (query !== "")
+                for (const view of backend.views) {
+                    const name = win.viewLabel(view.id, view.name)
+                    if (name.toLowerCase().includes(query))
+                        results.append({ kind: "view", ref: view.id, label: name,
+                                         detail: win.digits(view.count, translator.language),
+                                         quadrant: -1, section: qsTr("Views") })
+                }
             for (const command of commands)
                 // Reminding with the app closed is offered where it can be
                 // arranged, and while there are reminders at all.
@@ -1652,6 +2175,12 @@ ApplicationWindow {
                     win.mode = 0
                     backend.selectedId = ref
                     editor.openFor(ref)
+                } else if (kind === "view") {
+                    win.openView(ref)
+                } else if (ref === "views") {
+                    viewMenu.open()
+                } else if (ref === "newView") {
+                    viewEditor.openFor("")
                 } else if (ref === "new") {
                     win.mode = 0
                     captureField.forceActiveFocus()
@@ -1852,6 +2381,7 @@ ApplicationWindow {
                     { keys: "A", action: qsTr("Archive the completed task") },
                     { keys: "Shift+A", action: qsTr("Show the archive") },
                     { keys: "T", action: qsTr("Show the trash") },
+                    { keys: "V", action: qsTr("Smart views: open, pin, make and change them") },
                     { keys: "R", action: qsTr("Restore from the archive or the trash") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo") },
@@ -1860,7 +2390,7 @@ ApplicationWindow {
                     { keys: "Ctrl+O", action: qsTr("Import a backup") },
                     { keys: "Ctrl+E", action: qsTr("Export a backup") },
                     { keys: "Ctrl+,", action: qsTr("Settings") },
-                    { keys: "Esc", action: qsTr("Leave the capture bar, the archive or the trash") },
+                    { keys: "Esc", action: qsTr("Leave the capture bar, a view, the archive or the trash") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }
                 ]

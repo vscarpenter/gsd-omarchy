@@ -37,6 +37,8 @@ public:
         // When the task's snooze ends, in milliseconds since 1970, or 0
         // when it is not snoozed.
         SnoozedUntilRole,
+        // 0 to 3, for a list that mixes the quadrants.
+        QuadrantRole,
         BlockedByRole,
         BlockingRole,
         TimeSpentRole,

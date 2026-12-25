@@ -37,6 +37,7 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `A` | Archive the completed task |
 | `Shift+A` | Show the archive |
 | `T` | Show the trash |
+| `V` | Smart views: open, pin, make and change them |
 | `R` | In the archive or the trash, restore the task |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z` | Redo |
@@ -45,7 +46,7 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Ctrl+O` | Import a backup |
 | `Ctrl+E` | Export a backup |
 | `Ctrl+,` | Settings |
-| `Esc` or `M` | Back to the matrix from the archive or the trash; `Esc` also leaves the capture bar |
+| `Esc` or `M` | Back to the matrix from a view, the archive or the trash; `Esc` also leaves the capture bar |
 | `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
@@ -60,6 +61,14 @@ Two places hold what is out of the matrix, and the foot of the window counts bot
 The archive can also fill by itself. "Archive completed tasks by themselves" in the settings (`Ctrl+,`) sends a task there once it has been completed for 30, 60 or 90 days. GSD looks when it starts and when a new day begins, and says how many went; `Ctrl+Z` takes that back too. A task you restore from the archive stays in the matrix until the next look. It is off to begin with, and the days can be picked before turning it on.
 
 In either, `Up` and `Down` move along the list, `R` restores the task as it was, and `Delete` removes it for good after asking. "Empty the trash" does that for everything in it. What is deleted for good cannot be undone.
+
+## Smart views
+
+A smart view is one list of the tasks that answer a question, whichever quadrant they are in. `V` lists the views with how many tasks each shows, and `Enter` opens one. Nine are always there, the same nine as in the other GSD apps: Today's Focus, This Week, Overdue Backlog, No Deadline, Recently Added, This Week's Wins, All Completed, Recurring Tasks and Ready to Work, which is every task that waits for nothing.
+
+In a view the task keys are those of the matrix: `Space` completes, `Enter` edits, `Delete` deletes, `1` to `4` move, `S` times. A task that no longer answers the view leaves its list. Tasks with a due date come first, soonest first; a list of completed tasks has the latest first.
+
+In the list of views, `P` pins the view the keyboard is on, so it comes first; five can be pinned. `N` makes a view of your own: a name, and what a task must be to show in it (to do or completed, its quadrants, when it is due, how it repeats, its tags, a piece of text). Everything chosen must hold. `E` changes one of your own and `D` deletes it. The command palette finds a view by its name.
 
 ## The editor
 
@@ -105,13 +114,13 @@ An import shows what the file holds and asks before it changes anything:
 - **Merge** adds the file's tasks beside yours. A task whose id is already taken gets a new one.
 - **Replace** makes this app match the file, and says first how many of your tasks that removes. A file with nothing GSD can restore is refused, so another app's export can never empty your matrix.
 
-A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. A backup also carries the settings, for reminders and for archiving by itself: an export writes them, a Replace takes the file's, and a Merge keeps yours. Smart views and the other apps' preferences are left out, because this app does not have them yet, and it says so when it does.
+A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. A backup also carries the settings, for reminders and for archiving by itself: an export writes them, a Replace takes the file's, and a Merge keeps yours. Your own smart views go along too: an export writes them, a Merge adds the file's to yours, and a Replace has the file's instead. Which views are pinned follows the settings: only a Replace takes the file's.
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, smart views, the command palette, and import and export.
 
-Not here yet: smart views, and sync with the other GSD apps. A backup's smart views are left out on import.
+Not here yet: sync with the other GSD apps. A smart view from another app that asks for a range of due dates keeps the range, though this app's own editor has no field for it.
 
 ## Staying in step with the other apps
 

@@ -45,6 +45,8 @@ QVariant TaskListModel::data(const QModelIndex &index, int role) const {
         if (const auto since = TimeTracking::runningSince(task))
             return static_cast<double>(since->toMSecsSinceEpoch());
         return 0.0;
+    case QuadrantRole:
+        return static_cast<int>(task.quadrant());
     case BlockedByRole:
         return m_links.blockedBy.value(task.id);
     case BlockingRole:
@@ -64,6 +66,7 @@ QHash<int, QByteArray> TaskListModel::roleNames() const {
             {TagsRole, "tags"}, {HasDueRole, "hasDue"}, {DueDaysRole, "dueDays"}, {DueMinutesRole, "dueMinutes"},
             {RepeatRole, "repeat"}, {SubtasksDoneRole, "subtasksDone"}, {SubtaskCountRole, "subtaskCount"},
             {SnoozedUntilRole, "snoozedUntil"},
+            {QuadrantRole, "quadrant"},
             {BlockedByRole, "blockedBy"},
             {BlockingRole, "blocking"},
             {TimeSpentRole, "timeSpent"},

@@ -18,6 +18,7 @@
 #include "waketimer.h"
 #include "shelfmodel.h"
 #include "task.h"
+#include "smartview.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
 
@@ -29,6 +30,17 @@ class Backend : public QObject {
     Q_PROPERTY(QList<QObject *> quadrants READ quadrants CONSTANT)
     // What is put away: completed tasks that were archived, and deleted
     // tasks in their 30 days. Each has a count to show beside its name.
+    // The smart views: the pinned ones first, in their order, then the
+    // built-in ones, then the user's own. Each has its id, its name (in
+    // English for a built-in one; the window says those in the user's
+    // language), how many tasks it shows, and whether it is built in and
+    // pinned.
+    Q_PROPERTY(QVariantList views READ views NOTIFY tasksChanged)
+    // The view that is open, or none; its name; and its tasks, in the order
+    // every filtered list has.
+    Q_PROPERTY(QString viewId READ viewId WRITE setViewId NOTIFY viewChanged)
+    Q_PROPERTY(QString viewName READ viewName NOTIFY viewChanged)
+    Q_PROPERTY(QObject *viewTasks READ viewTasks CONSTANT)
     Q_PROPERTY(QObject *archived READ archived CONSTANT)
     Q_PROPERTY(QObject *trashed READ trashed CONSTANT)
     // Whether this device reminds of due tasks at all.
@@ -80,6 +92,11 @@ public:
     QObject *trashed() { return &m_trashed; }
     bool remindersOn() const { return m_store->reminderSettings().enabled; }
     void setRemindersOn(bool on);
+    QVariantList views() const;
+    QString viewId() const { return m_viewId; }
+    void setViewId(const QString &id);
+    QString viewName() const;
+    QObject *viewTasks() const { return const_cast<TaskListModel *>(&m_viewList); }
     bool autoArchive() const { return m_store->archiveSettings().enabled; }
     void setAutoArchive(bool on);
     int archiveAfterDays() const { return m_store->archiveSettings().afterDays; }
@@ -163,6 +180,18 @@ public:
     // Holds the task's reminders for so many minutes from now, or with 0
     // ends the snooze. It can be undone.
     Q_INVOKABLE void snooze(const QString &id, int minutes);
+    // Up or down the open view's list.
+    Q_INVOKABLE void moveInView(int delta);
+    // Pins a view, or unpins it. Five are pinned at most, and it says so.
+    Q_INVOKABLE void togglePin(const QString &id);
+    // A custom view as its editor shows it, or a new one's blank form for
+    // an id that is not there.
+    Q_INVOKABLE QVariantMap view(const QString &id) const;
+    // Saves a custom view from its editor's form, new when `id` is empty,
+    // and opens it. Returns what is wrong, or nothing when it was saved.
+    Q_INVOKABLE QString saveView(const QString &id, const QVariantMap &form);
+    // Deletes a custom view. Not undone, so the window asks first.
+    Q_INVOKABLE void deleteView(const QString &id);
     // Starts the task's timer, or stops the one that runs. Says what it
     // did, and can be undone.
     Q_INVOKABLE void toggleTimer(const QString &id);
@@ -226,6 +255,7 @@ signals:
     void remindWhenClosedChanged();
     void reminderSettingsChanged();
     void archiveSettingsChanged();
+    void viewChanged();
     // The reminder shown for this task was pressed: the window comes
     // forward with the task selected.
     void reminderOpened(const QString &id);
@@ -268,6 +298,9 @@ private:
     WakeTimer *m_wake = nullptr;
     ShelfModel m_trashed;
     QString m_selectedId;
+    QString m_viewId;
+    TaskListModel m_viewList;
+    std::optional<SmartView> smartView(const QString &id) const;
     bool m_showCompleted = true;
     QList<Step> m_history;
     // How many steps from the end of m_history are currently undone.

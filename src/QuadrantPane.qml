@@ -26,6 +26,13 @@ Rectangle {
     // The quadrant's own color. It marks the header and the completion disc;
     // everything else stays in the desktop theme's colors.
     required property color ink
+    // A list that mixes the quadrants gives the four colors, and each
+    // task's disc takes its own.
+    property var inks: []
+    property string emptyText: qsTr("Nothing here")
+    // The number in the header: the tasks still to do, or, for a list
+    // that may be of completed ones, every task in it.
+    property bool countsAll: false
     signal edit(string taskId)
 
     // Takes the language so the digits follow a switch of it.
@@ -97,7 +104,7 @@ Rectangle {
             }
             Label {
                 objectName: "count"
-                text: pane.digits(pane.tasks.activeCount, translator.language)
+                text: pane.digits(pane.countsAll ? pane.tasks.count : pane.tasks.activeCount, translator.language)
                 color: pane.ink
                 font.pixelSize: 13
                 font.bold: true
@@ -128,6 +135,8 @@ Rectangle {
                 required property int subtasksDone
                 required property int subtaskCount
                 required property double snoozedUntil
+                required property int quadrant
+                readonly property color ink: pane.inks.length > quadrant ? pane.inks[quadrant] : pane.ink
                 required property int blockedBy
                 required property int blocking
                 required property int timeSpent
@@ -174,8 +183,8 @@ Rectangle {
                         Layout.alignment: Qt.AlignTop
                         Layout.topMargin: 1
                         radius: 9
-                        color: row.completed ? pane.ink : "transparent"
-                        border.color: pane.ink
+                        color: row.completed ? row.ink : "transparent"
+                        border.color: row.ink
                         border.width: 2
 
                         Label {
@@ -333,7 +342,7 @@ Rectangle {
         anchors.centerIn: parent
         anchors.verticalCenterOffset: 12
         visible: list.count === 0
-        text: qsTr("Nothing here")
+        text: pane.emptyText
         color: pane.muted
     }
 }

@@ -8,6 +8,7 @@
 #include <QString>
 #include <optional>
 
+#include "smartview.h"
 #include "task.h"
 
 // The backup file every GSD client reads and writes: one JSON document with
@@ -47,6 +48,11 @@ struct Backup {
     // Whether completed tasks are archived by themselves, and after how
     // many days, likewise.
     std::optional<QJsonObject> archiveSettings;
+    // The custom smart views, each within its limits and a hundred at
+    // most, and which views are pinned. Nothing when the file has no such
+    // key, which is not the same as a file that has it empty.
+    std::optional<QList<SmartView>> smartViews;
+    std::optional<QStringList> pinnedViews;
 };
 
 struct BackupImport {
@@ -60,9 +66,6 @@ struct BackupImport {
     // The ids those rows named. A Replace must not take such a task for one
     // the backup leaves out, and delete it.
     QSet<QString> skippedIds;
-    // The file also carries smart views or preferences, which this app
-    // does not have and leaves out.
-    bool leftOut = false;
 };
 
 namespace BackupFile {
