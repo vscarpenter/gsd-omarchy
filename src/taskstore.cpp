@@ -839,7 +839,7 @@ void TaskStore::setSetting(const QString &key, const QString &value) {
     if (m_open)
         run(QStringLiteral("INSERT INTO settings (key, value) VALUES (?, ?) "
                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
-            {key, value});
+            {key, value.isNull() ? QStringLiteral("") : value});
 }
 
 // --- The sync's side of the store. ---
@@ -974,6 +974,24 @@ void TaskStore::bumpQueueRetry(qint64 id, const QString &error, qint64 attemptAt
                        "status = ?, failed_at = ? WHERE id = ?"),
         {error, attemptAtMs, nowFailed ? QStringLiteral("failed") : QStringLiteral("pending"),
          nowFailed ? QVariant(attemptAtMs) : QVariant(QMetaType::fromType<qint64>()), id});
+}
+
+TaskStore::QueueSummary TaskStore::queueSummary() const {
+    QueueSummary summary;
+    if (!m_open)
+        return summary;
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    if (!query.exec(QStringLiteral("SELECT status, COUNT(*), MIN(timestamp) FROM sync_queue GROUP BY status")))
+        return summary;
+    while (query.next()) {
+        if (query.value(0).toString() == QLatin1String("failed")) {
+            summary.failed = query.value(1).toInt();
+        } else {
+            summary.pending = query.value(1).toInt();
+            summary.oldestPending = query.value(2).toLongLong();
+        }
+    }
+    return summary;
 }
 
 void TaskStore::requeueFailed() {

@@ -20,6 +20,10 @@ struct SyncResult {
     // The run did nothing because no one was signed in, or the server
     // refused the session for good.
     bool notSignedIn = false;
+    // The server refused the token itself, which ends the session.
+    bool sessionRefused = false;
+    // The server could not be reached.
+    bool offline = false;
     // Pulled, pushed and reconciled with no error, though some pushes may
     // still be failing. What must see data as fresh as the server's, such
     // as archiving by itself, waits for a clean run.
@@ -59,6 +63,7 @@ private:
     }
     void write(const std::function<void(TaskStore &)> &work) { m_gate(work); }
 
+    void finish(SyncResult &result, const QDateTime &startedAt, int pushFailures, bool triggeredByUser);
     void fence(const QString &owner);
     QList<QJsonObject> listAll(const QString &cursor, const std::function<void(const TaskListPage &)> &onPage = {});
     QHash<QString, RemoteEntry> fetchRemoteIndex();

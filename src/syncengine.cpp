@@ -103,10 +103,25 @@ SyncResult SyncEngine::run(bool triggeredByUser) {
         result.notSignedIn = true;
     } catch (const Unauthorized &failure) {
         result.error = QString::fromStdString(failure.what());
-        result.notSignedIn = failure.endsSession();
+        result.notSignedIn = result.sessionRefused = failure.endsSession();
+    } catch (const NetworkError &failure) {
+        result.error = QString::fromStdString(failure.what());
+        result.offline = true;
     } catch (const SyncError &failure) {
         result.error = QString::fromStdString(failure.what());
     }
+    // The store may be out of reach by now, when the app is closing.
+    try {
+        finish(result, startedAt, pushFailures, triggeredByUser);
+    } catch (const SyncError &failure) {
+        if (result.error.isEmpty())
+            result.error = QString::fromStdString(failure.what());
+        result.status = QStringLiteral("error");
+    }
+    return result;
+}
+
+void SyncEngine::finish(SyncResult &result, const QDateTime &startedAt, int pushFailures, bool triggeredByUser) {
     result.failedItems = static_cast<int>(store([](TaskStore &s) { return s.failedQueue().size(); }));
     result.status = !result.error.isEmpty()                       ? QStringLiteral("error")
                     : (pushFailures > 0 || result.failedItems > 0) ? QStringLiteral("partial")
@@ -128,7 +143,6 @@ SyncResult SyncEngine::run(bool triggeredByUser) {
         if (!touched.isEmpty())
             s.announceRemote(touched);
     });
-    return result;
 }
 
 // Checked just before each write. A sign-out can still land between the

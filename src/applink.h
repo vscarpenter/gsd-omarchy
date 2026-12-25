@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 
 // What the reminders that run with the app closed know of the app with the
 // window: whether it is up, and how to hand it something.
@@ -52,7 +53,14 @@ public slots:
     // A reminder's button, pressed while the app was thought closed. The
     // token lets the window come forward for it.
     void Reminder(const QString &taskId, const QString &action, const QString &token);
+    // An address the desktop opened with GSD, such as the one a sign-in
+    // in the browser returns to.
+    void OpenUrl(const QString &url, const QString &token);
 
 signals:
     void reminderChosen(const QString &taskId, const QString &action);
+    void urlOpened(const QUrl &url);
 };
+
+// Hands an address to the app with the window. False when none is up.
+bool handUrlToRunningApp(const QString &url);

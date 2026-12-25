@@ -16,6 +16,24 @@ QString SyncSession::ownerId() const {
 void SyncSession::set(const QString &token) {
     QMutexLocker lock(&m_mutex);
     m_token = token;
+    m_confirmed = false;
+}
+
+void SyncSession::confirm() {
+    QMutexLocker lock(&m_mutex);
+    m_confirmed = true;
+}
+
+QString SyncSession::syncOwner() const {
+    QString token;
+    {
+        QMutexLocker lock(&m_mutex);
+        if (!m_confirmed)
+            return {};
+        token = m_token;
+    }
+    const std::optional<Jwt::Payload> payload = Jwt::decode(token);
+    return payload ? payload->userId : QString();
 }
 
 bool SyncSession::replaceIf(const QString &expected, const QString &next) {
@@ -23,6 +41,8 @@ bool SyncSession::replaceIf(const QString &expected, const QString &next) {
     if (m_token != expected)
         return false;
     m_token = next;
+    if (next.isEmpty())
+        m_confirmed = false;
     return true;
 }
 

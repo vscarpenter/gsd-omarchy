@@ -18,10 +18,15 @@ public:
     // Sets the token only while the one held is still `expected`: an answer
     // that comes late must not undo a sign-out, or a sign-in since.
     bool replaceIf(const QString &expected, const QString &next);
+    // A sign-in syncs only once the app has settled whose tasks are on
+    // this device: until then the sync has no account to run for.
+    void confirm();
+    QString syncOwner() const;
 
 private:
     mutable QMutex m_mutex;
     QString m_token;
+    bool m_confirmed = false;
 };
 
 struct AuthError : SyncError {

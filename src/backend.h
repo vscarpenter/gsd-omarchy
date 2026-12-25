@@ -2,6 +2,7 @@
 
 #include <QList>
 #include <QObject>
+#include <functional>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -201,6 +202,11 @@ public:
     // The time by the app's clock, in milliseconds since 1970, for saying
     // how long a timer has run.
     Q_INVOKABLE double now() const { return static_cast<double>(m_store->currentTime().toMSecsSinceEpoch()); }
+    // While this says a sync is signed in, nothing is archived by itself
+    // but after a sync that finished: a task completed here may have been
+    // taken up again on another device.
+    void setSyncing(std::function<bool()> syncing) { m_syncing = std::move(syncing); }
+
     // The machine is going to sleep, or has woken: a wake is a moment to
     // look at the day and the reminders, which no timer counted meanwhile.
 public slots:
@@ -208,6 +214,9 @@ public slots:
     // A button on a task's reminder was pressed, or the reminder itself,
     // which is the action "default".
     void reminderChosen(const QString &id, const QString &action);
+    // A sync left this device as fresh as the server: the moment to
+    // archive what has waited long enough.
+    void syncedClean();
 
 public:
     Q_INVOKABLE void undo();
@@ -280,6 +289,7 @@ private:
     // Drops the steps that touch tasks which are gone for good: there is
     // nothing left for them to take back.
     void forget(const QSet<QString> &ids);
+    std::function<bool()> m_syncing;
     void refresh();
     void setBusy(bool busy);
     void backupRead(const QString &path, bool readable, const BackupImport &file);
@@ -310,6 +320,6 @@ private:
     // Archives what the setting says is due, and returns how many went.
     // It is a step that can be undone, except at the start, when there
     // is nothing yet for it to come after.
-    enum class Sweep { AtStart, ByItself };
+    enum class Sweep { AtStart, ByItself, AfterSync };
     int sweepArchive(Sweep how);
 };

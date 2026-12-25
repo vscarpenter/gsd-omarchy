@@ -139,6 +139,14 @@ public:
     // What waits to be sent, oldest first, and what was given up on.
     QList<QueueItem> pendingQueue() const;
     QList<QueueItem> failedQueue() const;
+    // How much waits, without reading what: the changes still to send,
+    // those given up on, and when the oldest waiting one was queued.
+    struct QueueSummary {
+        int pending = 0;
+        int failed = 0;
+        qint64 oldestPending = 0;
+    };
+    QueueSummary queueSummary() const;
     void markQueueItemDone(qint64 id);
     void bumpQueueRetry(qint64 id, const QString &error, qint64 attemptAtMs, bool nowFailed);
     // Failed items wait again, each with its five tries back.

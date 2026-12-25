@@ -49,6 +49,9 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeT
     }
     m_showCompleted = m_store->setting(QStringLiteral("showCompleted"), QStringLiteral("1")) != QLatin1String("0");
     connect(m_store, &TaskStore::changed, this, &Backend::refresh);
+    // A task the sync changed is no longer what an undo step remembers.
+    connect(m_store, &TaskStore::remoteChanged, this,
+            [this](const QStringList &ids) { forget(QSet<QString>(ids.cbegin(), ids.cend())); });
     m_today = m_store->today();
     refresh();
 
@@ -744,7 +747,14 @@ void Backend::archiveCompleted() {
     emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", static_cast<int>(gone.size())));
 }
 
+void Backend::syncedClean() {
+    if (const int swept = sweepArchive(Sweep::AfterSync))
+        emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", swept));
+}
+
 int Backend::sweepArchive(Sweep how) {
+    if (how != Sweep::AfterSync && m_syncing && m_syncing())
+        return 0;
     const QStringList due = m_store->dueForArchive();
     if (due.isEmpty())
         return 0;

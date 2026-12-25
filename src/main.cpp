@@ -1,6 +1,7 @@
 // gsd — an Eisenhower matrix for your tasks, kept on this machine.
 
 #include <QCommandLineParser>
+#include <QDesktopServices>
 #include <QFileInfo>
 #include <QKeyEvent>
 #include <QDBusConnection>
@@ -23,9 +24,11 @@
 #include "background.h"
 #include "desktopnotifier.h"
 #include "portalfilepicker.h"
+#include "synccoordinator.h"
 #include "systemdwaketimer.h"
 #include "taskstore.h"
 #include "theme.h"
+#include "tokenstore.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
@@ -63,6 +66,18 @@ int main(int argc, char *argv[]) {
     arguments.addPositionalArgument("remind", "Show the reminders that are due and arm the next, with no window. The timer runs this.",
                                     "[remind]");
     arguments.process(app);
+
+    // The browser returning from a sign-in opens a gsd:// address, which
+    // starts this program anew. The app that asked is the one with the
+    // window, so the address is handed to it and this run ends. With no
+    // window up there is no sign-in under way to finish, and the app opens
+    // as usual.
+    QStringList files = arguments.positionalArguments();
+    if (!files.isEmpty() && files.constFirst().startsWith(QLatin1String("gsd://"))) {
+        if (handUrlToRunningApp(files.constFirst()))
+            return 0;
+        files.clear();
+    }
 
     // ~/.local/share/gsd/gsd.sqlite, unless told otherwise.
     const QString data = arguments.isSet("data")
@@ -106,10 +121,23 @@ int main(int argc, char *argv[]) {
     DesktopNotifier notifier;
     SystemdWakeTimer wake(program, passedOn);
     Backend backend(&store, &picker, &notifier, usual ? &wake : nullptr);
+    // The sync is for the tasks in the usual place too: a file opened to
+    // try things out never reaches the server. The sign-in is kept in the
+    // desktop's keyring, and beside the tasks where there is none.
+    KeyringTokenStore tokens(QFileInfo(data).absolutePath() + "/sync-token");
+    SyncCoordinator::Options syncing;
+    syncing.tokens = usual ? &tokens : nullptr;
+    syncing.openBrowser = [](const QUrl &page) { return QDesktopServices::openUrl(page); };
+    SyncCoordinator sync(&store, syncing);
+    backend.setSyncing([&sync] { return sync.signedIn(); });
+    QObject::connect(&sync, &SyncCoordinator::ranClean, &backend, &Backend::syncedClean);
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, &sync,
+                     [&sync](Qt::ApplicationState state) { sync.setActive(state == Qt::ApplicationActive); });
     // A reminder shown while the app was closed hands its buttons over here
     // once the window is up.
     AppService service;
     QObject::connect(&service, &AppService::reminderChosen, &backend, &Backend::reminderChosen);
+    QObject::connect(&service, &AppService::urlOpened, &sync, &SyncCoordinator::openUrl);
     if (usual)
         service.listen();
     if (arguments.isSet("select"))
@@ -125,13 +153,17 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("sync", &sync);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
 
     // The window is up, so the question the import asks has somewhere to show.
-    if (!arguments.positionalArguments().isEmpty())
-        backend.readBackup(QUrl::fromLocalFile(QFileInfo(arguments.positionalArguments().constFirst()).absoluteFilePath()));
+    if (!files.isEmpty())
+        backend.readBackup(QUrl::fromLocalFile(QFileInfo(files.constFirst()).absoluteFilePath()));
+    // And the sign-in kept from last time has somewhere to say how it went.
+    sync.setActive(app.applicationState() == Qt::ApplicationActive);
+    sync.start();
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,

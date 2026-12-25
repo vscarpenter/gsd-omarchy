@@ -46,3 +46,19 @@ void AppService::Reminder(const QString &taskId, const QString &action, const QS
         qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
     emit reminderChosen(taskId, action);
 }
+
+void AppService::OpenUrl(const QString &url, const QString &token) {
+    if (!token.isEmpty())
+        qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
+    emit urlOpened(QUrl(url));
+}
+
+bool handUrlToRunningApp(const QString &url) {
+    const auto *bus = QDBusConnection::sessionBus().interface();
+    if (!bus || !bus->isServiceRegistered(service).value())
+        return false;
+    QDBusMessage call = QDBusMessage::createMethodCall(service, path, service, QStringLiteral("OpenUrl"));
+    call << url << qEnvironmentVariable("XDG_ACTIVATION_TOKEN");
+    QDBusConnection::sessionBus().call(call, QDBus::Block, 2000);
+    return true;
+}

@@ -40,6 +40,7 @@
 #include "reminders.h"
 #include "shelfmodel.h"
 #include "syncauth.h"
+#include "synccoordinator.h"
 #include "syncengine.h"
 #include "syncports.h"
 #include "systemdwaketimer.h"
@@ -572,6 +573,34 @@ struct PocketBaseStub {
     }
     StubServer::Handler handler() {
         return [this](const StubRequest &request) { return handle(request); };
+    }
+};
+
+// The sync as the app sets it up, against a stub server: a store, the
+// sign-in kept in memory, and a browser that only notes where it was sent.
+struct SyncDesk {
+    QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+    TaskStore store{":memory:", [this] { return clock = clock.addMSecs(1); }};
+    MemoryTokenStore tokens;
+    QList<QUrl> opened;
+    int cleanRuns = 0;
+    PocketBaseStub *server = nullptr;
+    std::unique_ptr<SyncCoordinator> sync;
+
+    explicit SyncDesk(const QString &url) {
+        SyncCoordinator::Options options;
+        options.baseUrl = url;
+        options.tokens = &tokens;
+        options.clock = [this] { return clock; };
+        options.openBrowser = [this](const QUrl &page) {
+            opened << page;
+            return true;
+        };
+        options.debounceMs = 20;
+        options.cadenceMs = 60;
+        options.throttleMs = 0;
+        sync = std::make_unique<SyncCoordinator>(&store, options);
+        QObject::connect(sync.get(), &SyncCoordinator::ranClean, sync.get(), [this] { ++cleanRuns; });
     }
 };
 
@@ -4134,6 +4163,435 @@ private slots:
         QVERIFY(QFile::remove(dir.filePath("broken")));
         QVERIFY(keyring.save("c.secret.token"));
         QVERIFY(!QFile::exists(file));
+    }
+
+    void signingInSyncsThisDevice() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        SyncDesk desk(stub.url());
+        desk.server = &pocketbase;
+        const Task here = *desk.store.add([] {
+            Task draft;
+            draft.title = "Made on this device";
+            return draft;
+        }());
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            Task there;
+            there.id = "made-on-the-phone-0001";
+            there.title = "Made on the phone";
+            there.createdAt = there.updatedAt = pocketbase.now.addSecs(-3600);
+            pocketbase.server.put(there);
+        }
+        SyncCoordinator &sync = *desk.sync;
+        QVERIFY(sync.available());
+        sync.start();
+        // With no sign-in kept, nothing is asked of the server.
+        QTest::qWait(100);
+        QVERIFY(!sync.signedIn() && !sync.busy());
+        QCOMPARE(sync.health(), QString());
+        QVERIFY(stub.requests().isEmpty());
+        sync.syncNow();
+        QVERIFY(!sync.busy());
+
+        // Signing in sends the browser off, to where the server says.
+        sync.signIn("google");
+        QVERIFY(sync.signingIn());
+        QTRY_COMPARE(desk.opened.size(), 1);
+        QVERIFY(desk.opened.first().toString().startsWith("https://accounts.example/o/auth?"));
+        // Any other address the desktop hands over is not the return.
+        sync.openUrl(QUrl("gsd://something-else?code=good-code&state=state-1"));
+        sync.openUrl(QUrl("https://oauth-callback/?code=good-code&state=state-1"));
+        QTest::qWait(100);
+        QVERIFY(sync.signingIn() && !sync.signedIn());
+        // A return the server does not take leaves the person signed out, and says so.
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=not-this-one"));
+        QTRY_VERIFY(!sync.signingIn());
+        QCOMPARE(sync.problem(), QString("refused"));
+        QVERIFY(!sync.signedIn());
+
+        // The browser's real return signs in, and the first sync follows
+        // by itself: the phone's task comes here, and this one's goes up.
+        sync.signIn("google");
+        QTRY_COMPARE(desk.opened.size(), 2);
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QTRY_VERIFY(sync.signedIn());
+        QCOMPARE(sync.problem(), QString());
+        QCOMPARE(sync.email(), QString("someone@example.com"));
+        QTRY_VERIFY(!sync.busy() && sync.lastSynced().isValid());
+        QCOMPARE(sync.health(), QString("ok"));
+        QCOMPARE(desk.store.tasks().size(), 2);
+        QCOMPARE(sync.pending(), 0);
+        QCOMPARE(desk.cleanRuns, 1);
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            QCOMPARE(pocketbase.server.records.size(), 2);
+            QVERIFY(pocketbase.server.find(here.id));
+        }
+        // The sign-in is kept, and the account is remembered as this device's.
+        QCOMPARE(desk.tokens.load().isEmpty(), false);
+        QCOMPARE(desk.store.syncOwner(), QString("user1"));
+
+        // A change here is sent shortly after, with nothing asked for.
+        Task edited = *desk.store.task(here.id);
+        edited.title = "Edited on this device";
+        QVERIFY(desk.store.update(edited).has_value());
+        QCOMPARE(sync.pending(), 1);
+        QTRY_COMPARE(sync.pending(), 0);
+        QTRY_VERIFY(!sync.busy());
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            QCOMPARE(pocketbase.server.find(here.id)->value("title").toString(), QString("Edited on this device"));
+        }
+
+        // A change on the phone arrives when the window is returned to,
+        // and when asked for.
+        auto phoneEdits = [&](const QString &title) {
+            QMutexLocker lock(&pocketbase.mutex);
+            Task theirs = *desk.store.task(here.id);
+            theirs.title = title;
+            theirs.updatedAt = theirs.updatedAt.addSecs(30);
+            pocketbase.server.put(theirs);
+        };
+        phoneEdits("Edited on the phone");
+        desk.clock = desk.clock.addSecs(120);
+        sync.setActive(true);
+        QTRY_COMPARE(desk.store.task(here.id)->title, QString("Edited on the phone"));
+        sync.setActive(false);
+        QTRY_VERIFY(!sync.busy());
+        phoneEdits("Edited on the phone again");
+        sync.syncNow();
+        QVERIFY(sync.busy());
+        QTRY_COMPARE(desk.store.task(here.id)->title, QString("Edited on the phone again"));
+        QTRY_VERIFY(!sync.busy());
+        QCOMPARE(desk.store.history().first().triggeredBy, QString("user"));
+        // And, with the window in front, by itself every so often.
+        phoneEdits("Edited on the phone once more");
+        sync.setActive(true);
+        QTRY_COMPARE(desk.store.task(here.id)->title, QString("Edited on the phone once more"));
+        sync.setActive(false);
+        QTRY_VERIFY(!sync.busy());
+
+        // A server that cannot take a change is said, and so is one that
+        // has given up: asking again starts those over.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.failTaskIds << here.id;
+        }
+        edited = *desk.store.task(here.id);
+        edited.title = "Will not go";
+        QVERIFY(desk.store.update(edited).has_value());
+        QTRY_VERIFY(!sync.busy() && desk.store.pendingQueue().value(0).retryCount == 1);
+        const QueueItem stuck = desk.store.pendingQueue().first();
+        desk.store.bumpQueueRetry(stuck.id, "HTTP 500", 1, true);
+        sync.setActive(true);
+        QTRY_COMPARE(sync.health(), QString("failed"));
+        QCOMPARE(sync.failed(), 1);
+        sync.setActive(false);
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.failTaskIds.clear();
+        }
+        sync.syncNow();
+        QTRY_COMPARE(sync.health(), QString("ok"));
+        QCOMPARE(sync.failed(), 0);
+        QTRY_VERIFY(!sync.busy());
+
+        // Signing out forgets the sign-in and keeps the tasks.
+        sync.signOut();
+        QVERIFY(!sync.signedIn());
+        QCOMPARE(sync.email(), QString());
+        QTRY_VERIFY(desk.tokens.load().isEmpty());
+        QCOMPARE(desk.store.tasks().size(), 2);
+        stub.forget();
+        desk.store.add([] {
+            Task draft;
+            draft.title = "Made while signed out";
+            return draft;
+        }());
+        QTest::qWait(150);
+        QVERIFY(stub.requests().isEmpty());
+    }
+
+    void theSyncSaysHowItIsDoing() {
+        PocketBaseStub pocketbase;
+        auto stub = std::make_unique<StubServer>(pocketbase.handler());
+        SyncDesk desk(stub->url());
+        // A sign-in kept from the last run syncs at the start.
+        desk.tokens.save(pocketbase.issue());
+        desk.store.setSyncOwner("user1");
+        desk.store.setSetting("sync.email", "someone@example.com");
+        const Task here = *desk.store.add([] {
+            Task draft;
+            draft.title = "Waits for the sync";
+            return draft;
+        }());
+        SyncCoordinator &sync = *desk.sync;
+        sync.start();
+        QTRY_VERIFY(sync.signedIn());
+        QCOMPARE(sync.email(), QString("someone@example.com"));
+        QTRY_COMPARE(sync.health(), QString("ok"));
+        QTRY_VERIFY(!sync.busy());
+        QCOMPARE(desk.cleanRuns, 1);
+
+        // A change that has waited more than an hour says the sync is not
+        // getting through.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.conflictTaskIds << here.id;
+        }
+        Task edited = *desk.store.task(here.id);
+        edited.title = "Cannot get through";
+        QVERIFY(desk.store.update(edited).has_value());
+        QTRY_VERIFY(!sync.busy() && stub->requests().size() > 6);
+        QCOMPARE(sync.health(), QString("ok"));
+        desk.clock = desk.clock.addSecs(3 * 3600);
+        sync.syncNow();
+        QTRY_COMPARE(sync.health(), QString("stale"));
+        QTRY_VERIFY(!sync.busy());
+
+        // With the server out of reach, the app is offline and stays
+        // signed in; the change still waits.
+        stub.reset();
+        sync.syncNow();
+        QTRY_COMPARE(sync.health(), QString("offline"));
+        QVERIFY(sync.signedIn());
+        QCOMPARE(sync.pending(), 1);
+        QTRY_VERIFY(!sync.busy());
+        QCOMPARE(desk.cleanRuns, 3);
+    }
+
+    void aSessionTheServerEndsIsSaid() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        SyncDesk desk(stub.url());
+        desk.tokens.save(pocketbase.issue());
+        desk.store.setSyncOwner("user1");
+        const Task here = *desk.store.add([] {
+            Task draft;
+            draft.title = "Kept through it";
+            return draft;
+        }());
+        SyncCoordinator &sync = *desk.sync;
+        sync.start();
+        QTRY_COMPARE(sync.health(), QString("ok"));
+        QTRY_VERIFY(!sync.busy());
+
+        // The server takes the token no longer. The tasks stay, signed
+        // out, and nothing is deleted on the strength of what a guest sees.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.accepted.clear();
+        }
+        Task edited = *desk.store.task(here.id);
+        edited.title = "Edited as the session ended";
+        QVERIFY(desk.store.update(edited).has_value());
+        QTRY_COMPARE(sync.health(), QString("expired"));
+        QVERIFY(!sync.signedIn());
+        QVERIFY(desk.tokens.load().isEmpty());
+        QCOMPARE(desk.store.tasks().size(), 1);
+        QCOMPARE(sync.pending(), 1);
+
+        // Signing in again sends what waited.
+        sync.signIn("google");
+        QTRY_COMPARE(desk.opened.size(), 1);
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QTRY_COMPARE(sync.health(), QString("ok"));
+        QTRY_COMPARE(sync.pending(), 0);
+        QTRY_VERIFY(!sync.busy());
+        QMutexLocker lock(&pocketbase.mutex);
+        QCOMPARE(pocketbase.server.find(here.id)->value("title").toString(), QString("Edited as the session ended"));
+    }
+
+    void anotherAccountAsksWhatBecomesOfTheTasks() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        auto signIn = [&](SyncDesk &desk) {
+            desk.sync->signIn("google");
+            QTRY_COMPARE(desk.opened.size(), 1);
+            desk.opened.clear();
+            desk.sync->openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+            QTRY_VERIFY(!desk.sync->signingIn());
+        };
+        // A device that last synced with another account, and has tasks:
+        // one already sent, one changed since, one in the trash.
+        auto prepare = [](SyncDesk &desk) {
+            desk.store.setSyncOwner("someone-before");
+            desk.store.setSyncCursor("2026-12-01 00:00:00.000Z");
+            for (const QString &title : {QString("Sent before"), QString("Changed since"), QString("Deleted since")}) {
+                Task draft;
+                draft.title = title;
+                desk.store.add(draft);
+            }
+            for (const QueueItem &item : desk.store.pendingQueue())
+                if (item.payload->title == "Sent before")
+                    desk.store.markQueueItemDone(item.id);
+                else if (item.payload->title == "Deleted since")
+                    desk.store.remove(item.taskId);
+        };
+
+        {
+            // Kept: the tasks go to the new account, the sent one too.
+            SyncDesk desk(stub.url());
+            prepare(desk);
+            desk.sync->start();
+            signIn(desk);
+            QVERIFY(desk.sync->asking());
+            QVERIFY(!desk.sync->signedIn());
+            QCOMPARE(desk.sync->localTasks(), 2);
+            QCOMPARE(desk.sync->email(), QString("someone@example.com"));
+            // Nothing syncs before the person has said.
+            stub.forget();
+            desk.sync->syncNow();
+            QTest::qWait(150);
+            QVERIFY(stub.requests().isEmpty());
+            desk.sync->answer("keep");
+            QVERIFY(desk.sync->signedIn() && !desk.sync->asking());
+            QTRY_VERIFY(!desk.sync->busy() && desk.sync->health() == "ok");
+            QCOMPARE(desk.store.tasks().size(), 2);
+            QCOMPARE(desk.store.syncOwner(), QString("user1"));
+            QMutexLocker lock(&pocketbase.mutex);
+            QCOMPARE(pocketbase.server.records.size(), 2);
+            pocketbase.server.records.clear();
+        }
+        {
+            // The question outlives the app: asked again at the next start,
+            // from the sign-in that was kept, with nothing synced meanwhile.
+            MemoryTokenStore kept;
+            {
+                SyncDesk desk(stub.url());
+                prepare(desk);
+                desk.sync->start();
+                signIn(desk);
+                QVERIFY(desk.sync->asking());
+                kept.save(desk.tokens.load());
+            }
+            SyncDesk desk(stub.url());
+            prepare(desk);
+            desk.tokens.save(kept.load());
+            stub.forget();
+            desk.sync->start();
+            QTRY_VERIFY(desk.sync->asking());
+            QVERIFY(stub.requests().isEmpty());
+            // Started fresh: the tasks leave this device, the trash too,
+            // and the new account's come in their place.
+            {
+                QMutexLocker lock(&pocketbase.mutex);
+                Task theirs;
+                theirs.id = "in-the-new-account-01";
+                theirs.title = "In the new account";
+                theirs.createdAt = theirs.updatedAt = pocketbase.now.addSecs(-3600);
+                pocketbase.server.put(theirs);
+            }
+            desk.sync->answer("fresh");
+            QVERIFY(desk.sync->signedIn());
+            QTRY_VERIFY(!desk.sync->busy() && desk.sync->health() == "ok");
+            QCOMPARE(desk.store.tasks().size(), 1);
+            QCOMPARE(desk.store.tasks().first().title, QString("In the new account"));
+            QVERIFY(desk.store.trashed().isEmpty());
+            QMutexLocker lock(&pocketbase.mutex);
+            QCOMPARE(pocketbase.server.records.size(), 1);
+            pocketbase.server.records.clear();
+        }
+        {
+            // Called off: signed out again, with everything as it was.
+            SyncDesk desk(stub.url());
+            prepare(desk);
+            desk.sync->start();
+            signIn(desk);
+            QVERIFY(desk.sync->asking());
+            desk.sync->answer("cancel");
+            QVERIFY(!desk.sync->asking() && !desk.sync->signedIn());
+            QTRY_VERIFY(desk.tokens.load().isEmpty());
+            QCOMPARE(desk.store.tasks().size(), 2);
+            QCOMPARE(desk.store.syncOwner(), QString("someone-before"));
+            QMutexLocker lock(&pocketbase.mutex);
+            QVERIFY(pocketbase.server.records.isEmpty());
+        }
+        {
+            // With no tasks here there is nothing to ask about.
+            SyncDesk desk(stub.url());
+            desk.store.setSyncOwner("someone-before");
+            desk.store.setSyncCursor("2026-12-01 00:00:00.000Z");
+            desk.sync->start();
+            signIn(desk);
+            QVERIFY(!desk.sync->asking());
+            QVERIFY(desk.sync->signedIn());
+            QCOMPARE(desk.store.syncOwner(), QString("user1"));
+            QTRY_VERIFY(!desk.sync->busy() && desk.sync->health() == "ok");
+        }
+    }
+
+    void aDeleteMadeSignedOutStaysHere() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        SyncDesk desk(stub.url());
+        const Task kept = *desk.store.add([] {
+            Task draft;
+            draft.title = "On the server";
+            return draft;
+        }());
+        auto signIn = [&] {
+            desk.sync->signIn("google");
+            QTRY_COMPARE(desk.opened.size(), 1);
+            desk.opened.clear();
+            desk.sync->openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+            QTRY_VERIFY(desk.sync->signedIn());
+            QTRY_VERIFY(!desk.sync->busy() && desk.sync->health() == "ok");
+        };
+        desk.sync->start();
+        signIn();
+        desk.sync->signOut();
+        // Deleted while signed out: the next sign-in does not carry the
+        // delete to the server, and the server's copy comes back.
+        QVERIFY(desk.store.remove(kept.id));
+        signIn();
+        QVERIFY(desk.store.task(kept.id).has_value());
+        QVERIFY(desk.store.trashed().isEmpty());
+        QMutexLocker lock(&pocketbase.mutex);
+        QVERIFY(pocketbase.server.find(kept.id));
+    }
+
+    void aFileOfTheUsersChoosingNeverSyncs() {
+        TaskStore store(":memory:");
+        SyncCoordinator sync(&store, SyncCoordinator::Options());
+        QVERIFY(!sync.available());
+        sync.start();
+        sync.signIn("google");
+        sync.syncNow();
+        sync.signOut();
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QVERIFY(!sync.signingIn() && !sync.signedIn() && !sync.busy());
+        QCOMPARE(sync.health(), QString());
+    }
+
+    void closingStopsASyncUnderWay() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        QElapsedTimer timer;
+        {
+            SyncDesk desk(stub.url());
+            desk.tokens.save(pocketbase.issue());
+            desk.store.setSyncOwner("user1");
+            for (int i = 0; i < 40; ++i) {
+                Task draft;
+                draft.title = QString("Task %1").arg(i);
+                desk.store.add(draft);
+            }
+            // A server that takes its time over each answer.
+            {
+                QMutexLocker lock(&pocketbase.mutex);
+                pocketbase.holdMs = 50;
+            }
+            desk.sync->start();
+            QTRY_VERIFY(desk.sync->busy());
+            QTRY_VERIFY(stub.requests().size() >= 3);
+            timer.start();
+        }
+        // The app does not wait for forty slow answers to close.
+        QVERIFY(timer.elapsed() < 1500);
+        QMutexLocker lock(&pocketbase.mutex);
+        QVERIFY(pocketbase.server.records.size() < 40);
     }
 
     void anEstimateIsMinutesUpToAWeek() {
