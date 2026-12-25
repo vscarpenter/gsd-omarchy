@@ -37,6 +37,10 @@ class Backend : public QObject {
     // run can arrange that at all.
     Q_PROPERTY(bool remindWhenClosed READ remindWhenClosed WRITE setRemindWhenClosed NOTIFY remindWhenClosedChanged)
     Q_PROPERTY(bool canRemindWhenClosed READ canRemindWhenClosed CONSTANT)
+    // Whether completed tasks go to the archive by themselves, and how
+    // many days after they were completed.
+    Q_PROPERTY(bool autoArchive READ autoArchive WRITE setAutoArchive NOTIFY archiveSettingsChanged)
+    Q_PROPERTY(int archiveAfterDays READ archiveAfterDays WRITE setArchiveAfterDays NOTIFY archiveSettingsChanged)
     // The offset a new task is written with, and the ones offered for it.
     Q_PROPERTY(int defaultReminder READ defaultReminder WRITE setDefaultReminder NOTIFY reminderSettingsChanged)
     Q_PROPERTY(QVariantList defaultReminderOffsets READ defaultReminderOffsets NOTIFY reminderSettingsChanged)
@@ -74,6 +78,10 @@ public:
     QObject *trashed() { return &m_trashed; }
     bool remindersOn() const { return m_store->reminderSettings().enabled; }
     void setRemindersOn(bool on);
+    bool autoArchive() const { return m_store->archiveSettings().enabled; }
+    void setAutoArchive(bool on);
+    int archiveAfterDays() const { return m_store->archiveSettings().afterDays; }
+    void setArchiveAfterDays(int days);
     int defaultReminder() const { return m_store->reminderSettings().defaultReminder; }
     void setDefaultReminder(int minutes);
     QVariantList defaultReminderOffsets() const;
@@ -199,6 +207,7 @@ signals:
     void remindersOnChanged();
     void remindWhenClosedChanged();
     void reminderSettingsChanged();
+    void archiveSettingsChanged();
     // The reminder shown for this task was pressed: the window comes
     // forward with the task selected.
     void reminderOpened(const QString &id);
@@ -247,4 +256,9 @@ private:
     qsizetype m_undone = 0;
     QDate m_today;
     QTimer m_midnight;
+    // Archives what the setting says is due, and returns how many went.
+    // It is a step that can be undone, except at the start, when there
+    // is nothing yet for it to come after.
+    enum class Sweep { AtStart, ByItself };
+    int sweepArchive(Sweep how);
 };

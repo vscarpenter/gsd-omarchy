@@ -92,6 +92,8 @@ QByteArray BackupFile::write(const Backup &backup, const QDateTime &exportedAt) 
 
     if (backup.notificationSettings)
         root["notificationSettings"] = *backup.notificationSettings;
+    if (backup.archiveSettings)
+        root["archiveSettings"] = *backup.archiveSettings;
 
     // Qt sorts the keys and indents by four; the other exporters indent by
     // two. Line breaks inside a string are escaped, so every line's leading
@@ -135,7 +137,13 @@ BackupImport BackupFile::read(const QByteArray &raw, const QDateTime &now) {
     result.version = version.isString()   ? version.toString()
                      : version.isDouble() ? QString::number(version.toDouble())
                                           : QStringLiteral("1");
-    result.leftOut = root.contains("smartViews") || root.contains("archiveSettings") || root.contains("appPreferences");
+    result.leftOut = root.contains("smartViews") || root.contains("appPreferences");
+    // Archiving by itself is taken when it says on or off and one of the
+    // numbers of days the apps offer.
+    if (const QJsonObject archiving = root.value("archiveSettings").toObject();
+        archiving.value("enabled").isBool() && archiving.value("archiveAfterDays").isDouble()
+        && ArchiveSettings::offers(archiving.value("archiveAfterDays").toInt()))
+        result.backup.archiveSettings = archiving;
     // The reminder settings are taken when they say the two things this
     // app goes by; a record that does not is passed over, like a bad row.
     if (const QJsonObject settings = root.value("notificationSettings").toObject();

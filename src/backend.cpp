@@ -53,6 +53,12 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeT
     m_midnight.setSingleShot(true);
     connect(&m_midnight, &QTimer::timeout, this, &Backend::checkDay);
     checkDay();
+    // What came due for the archive while the app was closed goes now. The
+    // window is not up yet to say so, so that waits for it.
+    if (const int swept = sweepArchive(Sweep::AtStart))
+        QTimer::singleShot(0, this, [this, swept] {
+            emit notice(tr("%Ln completed tasks moved to the archive.", "", swept));
+        });
 
     if (notifier) {
         m_reminders = new ReminderScheduler(m_store, notifier, this);
@@ -249,6 +255,9 @@ void Backend::checkDay() {
         // A new day is also the last one for some of the trash.
         m_store->purgeTrash();
         refresh();
+        // And the day some completed tasks have waited long enough.
+        if (const int swept = sweepArchive(Sweep::ByItself))
+            emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", swept));
     }
     // Coming back to the window is also a moment to look at the reminders:
     // the clock may have been set, or the machine may have slept.
@@ -474,6 +483,46 @@ void Backend::archiveCompleted() {
     }
     record(step);
     emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", static_cast<int>(gone.size())));
+}
+
+int Backend::sweepArchive(Sweep how) {
+    const QStringList due = m_store->dueForArchive();
+    if (due.isEmpty())
+        return 0;
+    Step step;
+    for (const QString &id : due)
+        step << Change{m_store->task(id), std::nullopt, Shelf::Archive};
+    const QStringList gone = m_store->archive(due);
+    if (gone.isEmpty()) {
+        emit problem(tr("The tasks could not be archived, so nothing was changed"));
+        return 0;
+    }
+    // A step like any other, so the ones before it still undo in order.
+    if (how != Sweep::AtStart)
+        record(step);
+    return static_cast<int>(gone.size());
+}
+
+void Backend::setAutoArchive(bool on) {
+    ArchiveSettings settings = m_store->archiveSettings();
+    if (settings.enabled == on)
+        return;
+    settings.enabled = on;
+    m_store->setArchiveSettings(settings);
+    emit archiveSettingsChanged();
+    if (const int swept = sweepArchive(Sweep::ByItself))
+        emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", swept));
+}
+
+void Backend::setArchiveAfterDays(int days) {
+    ArchiveSettings settings = m_store->archiveSettings();
+    if (settings.afterDays == days || !ArchiveSettings::offers(days))
+        return;
+    settings.afterDays = days;
+    m_store->setArchiveSettings(settings);
+    emit archiveSettingsChanged();
+    if (const int swept = sweepArchive(Sweep::ByItself))
+        emit notice(tr("%Ln completed tasks archived. Ctrl+Z brings them back.", "", swept));
 }
 
 void Backend::restoreArchived(const QString &id) {
@@ -775,7 +824,8 @@ QVariantMap Backend::pendingImport() const {
             {"tasks", static_cast<int>(m_pending->backup.tasks.size())},
             {"skipped", m_pending->skippedRows},
             {"leftOut", m_pending->leftOut},
-            {"reminderSettings", m_pending->backup.notificationSettings.has_value()},
+            {"settings", m_pending->backup.notificationSettings.has_value()
+                             || m_pending->backup.archiveSettings.has_value()},
             {"removes", replaced.removed},
             {"replaceRefused", replaced.refused}};
 }
@@ -881,12 +931,15 @@ void Backend::applyImport(bool replace) {
     QStringList said{tr("%Ln tasks imported.", "", plan.imported)};
     if (file.skippedRows > 0)
         said << tr("%Ln rows could not be read and were left out.", "", file.skippedRows);
-    if (replace && file.backup.notificationSettings) {
-        // How this device reminds came with the file.
+    if (replace && (file.backup.notificationSettings || file.backup.archiveSettings)) {
+        // How this device reminds and archives came with the file. What
+        // that sends to the archive goes at the next start or the next
+        // day, not on the heels of the import.
         applyWake();
         emit remindersOnChanged();
         emit reminderSettingsChanged();
-        said << tr("Its reminder settings were taken too.");
+        emit archiveSettingsChanged();
+        said << tr("Its settings were taken too.");
     }
     if (file.leftOut)
         said << tr("Smart views and preferences were left out: this app does not have them yet.");

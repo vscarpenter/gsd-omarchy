@@ -35,7 +35,7 @@ ApplicationWindow {
     // typing a title would complete and delete tasks.
     readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
                                    || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
-                                   || reminderSettings.opened
+                                   || settingsDialog.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
 
@@ -121,7 +121,7 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Undo]; enabled: !win.typing && backend.canUndo; onActivated: backend.undo() }
     Shortcut { sequences: [StandardKey.Redo]; enabled: !win.typing && backend.canRedo; onActivated: backend.redo() }
     Shortcut { sequence: "Ctrl+K"; enabled: !win.asking; onActivated: commandPalette.open() }
-    Shortcut { sequence: "Ctrl+,"; enabled: !win.typing; onActivated: reminderSettings.open() }
+    Shortcut { sequence: "Ctrl+,"; enabled: !win.typing; onActivated: settingsDialog.open() }
     Shortcut { sequence: "/"; enabled: !win.typing; onActivated: commandPalette.open() }
     Shortcut { sequence: "Ctrl+O"; enabled: !win.asking && !commandPalette.opened; onActivated: win.startImport() }
     Shortcut { sequence: "Ctrl+E"; enabled: !win.asking && !commandPalette.opened; onActivated: win.startExport() }
@@ -249,7 +249,9 @@ ApplicationWindow {
                 entries: backend.archived
                 inks: win.quadrantInks
                 title: qsTr("Archive")
-                hint: qsTr("Completed tasks, put away")
+                hint: backend.autoArchive
+                          ? qsTr("Completed tasks come here by themselves after %Ln days", "", backend.archiveAfterDays)
+                          : qsTr("Completed tasks, put away")
                 emptyTitle: qsTr("Nothing archived yet")
                 emptyBody: qsTr("Completed tasks you archive live here. A archives the one that is selected in the matrix.")
                 onRestore: taskId => backend.restoreArchived(taskId)
@@ -929,8 +931,8 @@ ApplicationWindow {
             Label {
                 objectName: "importSettingsNote"
                 Layout.fillWidth: true
-                visible: importDialog.pending.reminderSettings === true && importDialog.pending.replaceRefused !== true
-                text: qsTr("Replace also takes its reminder settings; Merge keeps the ones here.")
+                visible: importDialog.pending.settings === true && importDialog.pending.replaceRefused !== true
+                text: qsTr("Replace also takes its settings; Merge keeps the ones here.")
                 wrapMode: Text.Wrap
             }
             Label {
@@ -1070,16 +1072,18 @@ ApplicationWindow {
         }
     }
 
-    // How this device reminds. Each choice takes effect as it is made, so
-    // there is nothing to save and nothing to lose by closing it.
+    // How this device reminds and archives. Each choice takes effect as it
+    // is made, so there is nothing to save and nothing to lose by closing it.
     Dialog {
-        id: reminderSettings
-        objectName: "reminderSettings"
+        id: settingsDialog
+        objectName: "settings"
         anchors.centerIn: Overlay.overlay
         width: Math.min(520, win.width - 48)
+        // Taller than a small window, it scrolls.
+        height: Math.min(implicitHeight, win.height - 48)
         modal: true
         focus: true
-        title: qsTr("Reminders")
+        title: qsTr("Settings")
         Material.roundedScale: theme.radius
         background: Rectangle {
             color: theme.background
@@ -1098,27 +1102,63 @@ ApplicationWindow {
             // so each is set from it again.
             remindersBox.checked = backend.remindersOn
             closedBox.checked = backend.remindWhenClosed
+            archiveBox.checked = backend.autoArchive
             // The times as they are kept, or the usual night when none are.
             quietBox.checked = backend.quietStart !== ""
             quietFrom.text = backend.quietStart !== "" ? backend.quietStart : "22:00"
             quietUntil.text = backend.quietEnd !== "" ? backend.quietEnd : "07:00"
             quietProblem = ""
+            settingsFlick.contentY = 0
         }
         onOpened: remindersBox.forceActiveFocus()
         onClosed: matrix.forceActiveFocus()
 
-        contentItem: ColumnLayout {
-            spacing: 6
+        contentItem: Flickable {
+            id: settingsFlick
+            implicitHeight: settingsRows.implicitHeight
+            contentHeight: settingsRows.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            // Tab can reach a control that is scrolled out of sight, and
+            // then the view follows it.
+            Connections {
+                target: win
+                function onActiveFocusItemChanged() {
+                    const item = win.activeFocusItem
+                    let inside = item
+                    while (inside && inside !== settingsRows)
+                        inside = inside.parent
+                    if (!settingsDialog.opened || !inside)
+                        return
+                    const top = item.mapToItem(settingsRows, 0, 0).y
+                    const room = settingsFlick.contentHeight - settingsFlick.height
+                    // Upwards far enough to bring a section's heading
+                    // along with its first control.
+                    if (top - 8 < settingsFlick.contentY)
+                        settingsFlick.contentY = Math.max(0, top - 36)
+                    else if (top + item.height + 8 > settingsFlick.contentY + settingsFlick.height)
+                        settingsFlick.contentY = Math.min(room, top + item.height + 8 - settingsFlick.height)
+                }
+            }
+
+        ColumnLayout {
+            id: settingsRows
+            width: settingsFlick.width
+            spacing: 4
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
-            Shortcut { sequence: "Ctrl+,"; enabled: reminderSettings.opened; onActivated: reminderSettings.close() }
+            Shortcut { sequence: "Ctrl+,"; enabled: settingsDialog.opened; onActivated: settingsDialog.close() }
 
+            Label {
+                text: qsTr("Reminders")
+                font.bold: true
+            }
             CheckBox {
                 id: remindersBox
                 objectName: "settingsReminders"
                 text: qsTr("Remind me of due tasks")
-                checked: backend.remindersOn
                 onToggled: backend.remindersOn = checked
             }
             CheckBox {
@@ -1127,18 +1167,12 @@ ApplicationWindow {
                 visible: backend.canRemindWhenClosed
                 enabled: backend.remindersOn
                 text: qsTr("Also when GSD is closed")
-                checked: backend.remindWhenClosed
                 onToggled: backend.remindWhenClosed = checked
-            }
-
-            Label {
-                Layout.topMargin: 10
-                text: qsTr("Default reminder")
-                font.bold: true
             }
             Label {
                 Layout.fillWidth: true
-                text: qsTr("For new tasks. A task that has a reminder keeps it.")
+                Layout.topMargin: 4
+                text: qsTr("The reminder a new task starts with. A task that has one keeps it.")
                 color: win.muted
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
@@ -1152,44 +1186,47 @@ ApplicationWindow {
                     delegate: Chip {
                         required property int modelData
                         objectName: "default-" + modelData
-                        text: reminderSettings.offsetText(modelData, translator.language)
+                        text: settingsDialog.offsetText(modelData, translator.language)
                         on: backend.defaultReminder === modelData
                         onClicked: backend.defaultReminder = modelData
                     }
                 }
             }
-
-            CheckBox {
-                id: quietBox
-                objectName: "settingsQuiet"
-                Layout.topMargin: 10
-                text: qsTr("Quiet hours")
-                onToggled: reminderSettings.applyQuiet()
-            }
             RowLayout {
                 Layout.fillWidth: true
+                Layout.topMargin: 6
                 spacing: 12
-                enabled: quietBox.checked
 
+                CheckBox {
+                    id: quietBox
+                    objectName: "settingsQuiet"
+                    text: qsTr("Quiet hours")
+                    onToggled: settingsDialog.applyQuiet()
+                }
+                // The room is between the box and the times, so its label
+                // stays by its tick in a right-to-left language too.
+                Item { Layout.fillWidth: true }
                 TextField {
                     id: quietFrom
                     objectName: "settingsQuietFrom"
-                    Layout.fillWidth: true
-                    placeholderText: qsTr("Quiet from")
+                    Layout.preferredWidth: 120
+                    enabled: quietBox.checked
+                    placeholderText: qsTr("From")
                     maximumLength: 5
                     Material.roundedScale: theme.radius
-                    onTextEdited: reminderSettings.applyQuiet()
-                    onAccepted: reminderSettings.close()
+                    onTextEdited: settingsDialog.applyQuiet()
+                    onAccepted: settingsDialog.close()
                 }
                 TextField {
                     id: quietUntil
                     objectName: "settingsQuietUntil"
-                    Layout.fillWidth: true
-                    placeholderText: qsTr("Quiet until")
+                    Layout.preferredWidth: 120
+                    enabled: quietBox.checked
+                    placeholderText: qsTr("Until")
                     maximumLength: 5
                     Material.roundedScale: theme.radius
-                    onTextEdited: reminderSettings.applyQuiet()
-                    onAccepted: reminderSettings.close()
+                    onTextEdited: settingsDialog.applyQuiet()
+                    onAccepted: settingsDialog.close()
                 }
             }
             // What the hours do, read back in the user's clock, or what is
@@ -1198,12 +1235,40 @@ ApplicationWindow {
                 objectName: "settingsQuietHint"
                 Layout.fillWidth: true
                 visible: quietBox.checked
-                text: reminderSettings.quietProblem !== ""
-                          ? reminderSettings.quietProblem
+                text: settingsDialog.quietProblem !== ""
+                          ? settingsDialog.quietProblem
                           : backend.describeQuietHours(quietFrom.text, quietUntil.text, translator.language)
-                color: reminderSettings.quietProblem !== "" ? (theme.colors.red || theme.accent) : win.muted
+                color: settingsDialog.quietProblem !== "" ? (theme.colors.red || theme.accent) : win.muted
                 font.pixelSize: 12
                 wrapMode: Text.Wrap
+            }
+
+            Label {
+                Layout.topMargin: 14
+                text: qsTr("Archive")
+                font.bold: true
+            }
+            CheckBox {
+                id: archiveBox
+                objectName: "settingsArchive"
+                text: qsTr("Archive completed tasks by themselves")
+                onToggled: backend.autoArchive = checked
+            }
+            // The days can be picked before it is turned on, so that the
+            // first tasks to go are the ones that were meant.
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [30, 60, 90]
+                    delegate: Chip {
+                        required property int modelData
+                        objectName: "archive-" + modelData
+                        text: qsTr("After %Ln days", "", modelData)
+                        on: backend.archiveAfterDays === modelData
+                        onClicked: backend.archiveAfterDays = modelData
+                    }
+                }
             }
 
             RowLayout {
@@ -1216,7 +1281,7 @@ ApplicationWindow {
                     text: qsTr("Done")
                     highlighted: true
                     Material.roundedScale: theme.radius
-                    onClicked: reminderSettings.close()
+                    onClicked: settingsDialog.close()
                     contentItem: Label {
                         text: settingsDone.text
                         font: settingsDone.font
@@ -1226,6 +1291,7 @@ ApplicationWindow {
                     }
                 }
             }
+        }
         }
     }
 
@@ -1365,7 +1431,7 @@ ApplicationWindow {
             { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
-            { key: "reminderSettings", label: qsTr("Reminder settings"), keys: "Ctrl+," },
+            { key: "settings", label: qsTr("Settings"), keys: "Ctrl+," },
             { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
             { key: "closed", label: backend.remindWhenClosed ? qsTr("Remind only while GSD is open") : qsTr("Remind with GSD closed too"), keys: "" },
             { key: "help", label: qsTr("Show the shortcuts"), keys: "?" },
@@ -1403,8 +1469,8 @@ ApplicationWindow {
                     captureField.forceActiveFocus()
                 } else if (ref === "closed") {
                     backend.remindWhenClosed = !backend.remindWhenClosed
-                } else if (ref === "reminderSettings") {
-                    reminderSettings.open()
+                } else if (ref === "settings") {
+                    settingsDialog.open()
                 } else if (ref === "reminders") {
                     backend.remindersOn = !backend.remindersOn
                 } else if (ref === "archiveDone") {
@@ -1602,7 +1668,7 @@ ApplicationWindow {
                     { keys: "Ctrl+K", action: qsTr("Search tasks and commands") },
                     { keys: "Ctrl+O", action: qsTr("Import a backup") },
                     { keys: "Ctrl+E", action: qsTr("Export a backup") },
-                    { keys: "Ctrl+,", action: qsTr("Reminder settings") },
+                    { keys: "Ctrl+,", action: qsTr("Settings") },
                     { keys: "Esc", action: qsTr("Leave the capture bar, the archive or the trash") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },
                     { keys: "Q", action: qsTr("Quit") }

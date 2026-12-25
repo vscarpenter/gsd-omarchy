@@ -43,7 +43,7 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Ctrl+K` or `/` | Search tasks and commands |
 | `Ctrl+O` | Import a backup |
 | `Ctrl+E` | Export a backup |
-| `Ctrl+,` | Reminder settings |
+| `Ctrl+,` | Settings |
 | `Esc` or `M` | Back to the matrix from the archive or the trash; `Esc` also leaves the capture bar |
 | `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
@@ -55,6 +55,8 @@ Two places hold what is out of the matrix, and the foot of the window counts bot
 
 - **The archive** is for finished work. `A` puts the selected completed task there, and "Archive the completed tasks" in the command palette puts all of them there at once. `Ctrl+Z` takes either back.
 - **The trash** is where a deleted task goes. It stays 30 days, and its row counts them down; on the last one it says so.
+
+The archive can also fill by itself. "Archive completed tasks by themselves" in the settings (`Ctrl+,`) sends a task there once it has been completed for 30, 60 or 90 days. GSD looks when it starts and when a new day begins, and says how many went; `Ctrl+Z` takes that back too. A task you restore from the archive stays in the matrix until the next look. It is off to begin with, and the days can be picked before turning it on.
 
 In either, `Up` and `Down` move along the list, `R` restores the task as it was, and `Delete` removes it for good after asking. "Empty the trash" does that for everything in it. What is deleted for good cannot be undone.
 
@@ -73,7 +75,7 @@ A task with a due date reminds you through the desktop's notifications, with but
 
 `Z` snoozes the selected task: 15 or 30 minutes, 1 or 3 hours, until tomorrow or next week. Its row says until when, and `Z` again can end the snooze. "Turn reminders off" in the command palette silences all of them.
 
-`Ctrl+,` opens the reminder settings, and each choice there takes effect as you make it:
+`Ctrl+,` opens the settings, and each choice there takes effect as you make it:
 
 - **Default reminder.** How long before it is due a new task reminds: 15 or 30 minutes, 1 or 2 hours, or a day. A task that already has a reminder keeps it.
 - **Quiet hours.** Two times on the 24-hour clock, 22:00 to 07:00 to begin with. A reminder that falls between them waits until they end. They may run past midnight.
@@ -92,13 +94,13 @@ An import shows what the file holds and asks before it changes anything:
 - **Merge** adds the file's tasks beside yours. A task whose id is already taken gets a new one.
 - **Replace** makes this app match the file, and says first how many of your tasks that removes. A file with nothing GSD can restore is refused, so another app's export can never empty your matrix.
 
-A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. A backup also carries the reminder settings: an export writes them, a Replace takes the file's, and a Merge keeps yours. Smart views and the other apps' preferences are left out, because this app does not have them yet, and it says so when it does.
+A row that cannot be read is left out and counted; it never costs the rest of the file. Archived and deleted tasks in a backup are kept and written back out. A backup also carries the settings, for reminders and for archiving by itself: an export writes them, a Replace takes the file's, and a Merge keeps yours. Smart views and the other apps' preferences are left out, because this app does not have them yet, and it says so when it does.
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive and the trash, reminders, their settings and snooze, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, the command palette, and import and export.
 
-Not here yet: dependencies, time tracking, archiving by itself after 30, 60 or 90 days, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: dependencies, time tracking, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 

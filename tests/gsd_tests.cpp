@@ -1777,16 +1777,19 @@ private slots:
         QCOMPARE(settings.value("soundEnabled"), QJsonValue(true));
         QCOMPARE(settings.value("permissionAsked"), QJsonValue(false));
         QVERIFY(parseIsoDate(settings.value("updatedAt").toString()).isValid());
+        auto archiving = [&] { return QJsonDocument::fromJson(read(dir.filePath("out.json"))).object().value("archiveSettings").toObject(); };
+        QCOMPARE(archiving(), (QJsonObject{{"id", "settings"}, {"enabled", false}, {"archiveAfterDays", 30}}));
 
         // A Merge adds the file's tasks and keeps this device's settings.
         picker.answer = QUrl::fromLocalFile(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json"));
         backend.chooseImport();
         QTRY_VERIFY(!backend.pendingImport().isEmpty());
-        QVERIFY(backend.pendingImport().value("reminderSettings").toBool());
+        QVERIFY(backend.pendingImport().value("settings").toBool());
         backend.applyImport(false);
         QCOMPARE(backend.defaultReminder(), 30);
         QCOMPARE(backend.quietStart(), QString("21:30"));
-        QVERIFY(!notices.last().contains("reminder settings"));
+        QVERIFY(!backend.autoArchive());
+        QVERIFY(!notices.last().contains("settings were taken"));
 
         // A Replace takes them: two hours' warning, quiet from ten to seven.
         backend.chooseImport();
@@ -1795,12 +1798,15 @@ private slots:
         connect(&backend, &Backend::reminderSettingsChanged, this, [&] { ++changes; });
         backend.applyImport(true);
         QCOMPARE(changes, 1);
-        QVERIFY(notices.last().contains("Its reminder settings were taken too."));
+        QVERIFY(notices.last().contains("Its settings were taken too."));
         QVERIFY(notices.last().contains("Smart views and preferences were left out"));
         QCOMPARE(backend.defaultReminder(), 120);
         QCOMPARE(backend.quietStart(), QString("22:00"));
         QCOMPARE(backend.quietEnd(), QString("07:00"));
         QVERIFY(backend.remindersOn());
+        // And archiving by itself, after sixty days.
+        QVERIFY(backend.autoArchive());
+        QCOMPARE(backend.archiveAfterDays(), 60);
         // What the file said that this app has no use for goes back out
         // as it came, and a change made here goes out with it.
         backend.setDefaultReminder(60);
@@ -1809,6 +1815,7 @@ private slots:
         QCOMPARE(settings.value("permissionAsked"), QJsonValue(true));
         QCOMPARE(settings.value("defaultReminder").toInt(), 60);
         QCOMPARE(settings.value("quietHoursStart").toString(), QString("22:00"));
+        QCOMPARE(archiving(), (QJsonObject{{"id", "settings"}, {"enabled", true}, {"archiveAfterDays", 60}}));
         // With quiet hours off, the record has none.
         QCOMPARE(backend.setQuietHours("", ""), QString());
         QVERIFY(!exported().contains("quietHoursStart"));
@@ -1824,6 +1831,14 @@ private slots:
             QVERIFY2(!file.backup.notificationSettings.has_value(), bad.constData());
             QVERIFY(!file.leftOut);
         }
+        for (const QByteArray &bad : {QByteArray("[]"), QByteArray("{\"enabled\":true}"),
+                                      QByteArray("{\"enabled\":true,\"archiveAfterDays\":45}"),
+                                      QByteArray("{\"enabled\":1,\"archiveAfterDays\":30}")}) {
+            const BackupImport file = BackupFile::read("{\"tasks\":[],\"archiveSettings\":" + bad + "}", now);
+            QCOMPARE(file.problem, BackupImport::Problem::None);
+            QVERIFY2(!file.backup.archiveSettings.has_value(), bad.constData());
+            QVERIFY(!file.leftOut);
+        }
         // Quiet hours that do not read come in as off, as elsewhere.
         const BackupImport odd = BackupFile::read(
             "{\"tasks\":[],\"notificationSettings\":{\"enabled\":false,\"defaultReminder\":5,"
@@ -1833,6 +1848,117 @@ private slots:
         QVERIFY(!store.reminderSettings().enabled);
         QCOMPARE(store.reminderSettings().defaultReminder, 5);
         QVERIFY(!store.reminderSettings().quietStart.isValid());
+    }
+
+    void completedTasksGoToTheArchiveByThemselves() {
+        English english;
+        QTemporaryDir dir;
+        const QString path = dir.filePath("tasks.sqlite");
+        QDateTime clock = QDateTime::fromString("2026-10-01T12:00:00.000Z", Qt::ISODateWithMs);
+        auto on = [&](const QString &day) { clock = QDateTime::fromString(day + "T12:00:00.000Z", Qt::ISODateWithMs); };
+        QString old, recent, saved, open;
+        {
+            TaskStore store(path, [&] { return clock; });
+            store.setTimeZone(QTimeZone::UTC);
+            Backend backend(&store);
+            QStringList notices;
+            connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+            auto *archive = qobject_cast<ShelfModel *>(backend.archived());
+            QVERIFY(archive);
+
+            // Off to begin with, at thirty days, as in the other apps.
+            QVERIFY(!backend.autoArchive());
+            QCOMPARE(backend.archiveAfterDays(), 30);
+
+            // One task completed long ago, one lately, one long ago and
+            // saved for later, and one still to do.
+            auto add = [&](const QString &title, const QString &completedOn) {
+                [&] { QCOMPARE(backend.capture(title), QString()); }();
+                const QString id = backend.selectedId();
+                if (!completedOn.isEmpty()) {
+                    on(completedOn);
+                    backend.toggleCompleted(id);
+                }
+                return id;
+            };
+            old = add("Old", "2026-10-01");
+            saved = add("Saved", "2026-10-01");
+            recent = add("Recent", "2026-11-20");
+            open = add("Open", "");
+            Task later = *store.task(saved);
+            later.savedAt = clock;
+            QVERIFY(store.update(later));
+            on("2026-11-25");
+            backend.checkDay();
+            QCOMPARE(archive->count(), 0);
+            QVERIFY(store.dueForArchive().isEmpty());
+
+            // The days can be picked first. Turned on, what has waited that
+            // long goes at once, as one step that can be taken back.
+            int changes = 0;
+            connect(&backend, &Backend::archiveSettingsChanged, this, [&] { ++changes; });
+            backend.setArchiveAfterDays(45);
+            QCOMPARE(changes, 0);
+            backend.setArchiveAfterDays(60);
+            QCOMPARE(changes, 1);
+            QCOMPARE(archive->count(), 0);
+            backend.setAutoArchive(true);
+            QCOMPARE(changes, 2);
+            QCOMPARE(archive->count(), 0); // 55 days is not yet 60
+            backend.setArchiveAfterDays(30);
+            QCOMPARE(archive->count(), 1);
+            QCOMPARE(archive->idAt(0), old);
+            QCOMPARE(notices.last(), QString("1 completed task archived. Ctrl+Z brings it back."));
+            QVERIFY(store.task(saved) && store.task(recent) && store.task(open));
+            backend.undo();
+            QCOMPARE(archive->count(), 0);
+            QVERIFY(store.task(old)->completed);
+
+            // It stays until a new day looks again: exactly thirty days is
+            // not yet longer ago, a moment more is.
+            backend.checkDay();
+            QCOMPARE(archive->count(), 0);
+            on("2026-11-26");
+            backend.checkDay();
+            QCOMPARE(archive->count(), 1);
+            QVERIFY(notices.last().contains("Ctrl+Z"));
+            on("2026-12-20");
+            backend.checkDay();
+            QCOMPARE(archive->count(), 1);
+            QVERIFY(store.task(recent));
+            clock = clock.addSecs(1);
+            QCOMPARE(store.dueForArchive(), QStringList{recent});
+
+            // The setting is kept as the record a backup carries.
+            const QJsonObject kept = QJsonDocument::fromJson(store.setting("archiveSettings").toUtf8()).object();
+            QCOMPARE(kept.value("id").toString(), QString("settings"));
+            QCOMPARE(kept.value("enabled"), QJsonValue(true));
+            QCOMPARE(kept.value("archiveAfterDays").toInt(), 30);
+        }
+
+        // What came due while the app was closed goes when it starts, and
+        // the window is told once it is up. That is no step to take back.
+        on("2026-12-25");
+        TaskStore store(path, [&] { return clock; });
+        store.setTimeZone(QTimeZone::UTC);
+        QVERIFY(store.archiveSettings().enabled);
+        Backend backend(&store);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        QVERIFY(!store.task(recent));
+        QCOMPARE(store.archived().size(), 2);
+        QVERIFY(!backend.canUndo());
+        QTRY_COMPARE(notices.size(), 1);
+        QCOMPARE(notices.last(), QString("1 completed task moved to the archive."));
+        // One brought back from the archive stays for the day.
+        backend.restoreArchived(recent);
+        backend.checkDay();
+        QVERIFY(store.task(recent));
+        // Off, nothing more goes.
+        backend.setAutoArchive(false);
+        on("2026-12-26");
+        backend.checkDay();
+        QVERIFY(store.task(recent) && store.task(saved) && store.task(open));
     }
 
     void aStoreThatWillNotOpenIsSaid() {
@@ -3228,7 +3354,7 @@ private slots:
 
         // Ctrl+, opens how reminders are set. Each choice there takes
         // effect as it is made.
-        auto *settings = window->findChild<QObject *>("reminderSettings");
+        auto *settings = window->findChild<QObject *>("settings");
         QVERIFY(settings);
         QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
         QTRY_VERIFY(settings->property("opened").toBool());
@@ -3274,6 +3400,36 @@ private slots:
         type(window, "21:15");
         QCOMPARE(backend.quietStart(), QString("21:15"));
         snap(window, "reminder-settings-quiet");
+        // Archiving by itself is a box and three chips for the days.
+        auto *archiveBox = item(settingsContent, "settingsArchive");
+        QVERIFY(archiveBox);
+        QVERIFY(!archiveBox->property("checked").toBool());
+        QTRY_VERIFY(item(settingsContent, "archive-90"));
+        QVERIFY(item(settingsContent, "archive-30")->property("on").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(settingsContent, "archive-90"), "clicked"));
+        QCOMPARE(backend.archiveAfterDays(), 90);
+        QVERIFY(QMetaObject::invokeMethod(archiveBox, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(archiveBox, "toggled"));
+        QVERIFY(backend.autoArchive());
+        // The archive says so where its tasks are kept.
+        QCOMPARE(window->findChild<QObject *>("archive")->property("hint").toString(),
+                 QString("Completed tasks come here by themselves after 90 days"));
+        QVERIFY(QMetaObject::invokeMethod(archiveBox, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(archiveBox, "toggled"));
+        QVERIFY(!backend.autoArchive());
+        // In a window too low for it, it keeps inside and scrolls, and the
+        // view follows the keyboard down to the last button.
+        const QSize roomy = window->size();
+        window->resize(roomy.width(), 420);
+        QTRY_VERIFY(settings->property("height").toReal() <= 420 - 48);
+        QCOMPARE(settingsContent->property("contentY").toReal(), 0.0);
+        QVERIFY(settingsContent->property("contentHeight").toReal() > settingsContent->height());
+        QVERIFY(QMetaObject::invokeMethod(item(settingsContent, "settingsDone"), "forceActiveFocus"));
+        QTRY_VERIFY(settingsContent->property("contentY").toReal() > 0.0);
+        QVERIFY(QMetaObject::invokeMethod(remindersBox, "forceActiveFocus"));
+        QTRY_COMPARE(settingsContent->property("contentY").toReal(), 0.0);
+        window->resize(roomy);
+        QTRY_VERIFY(settingsContent->property("contentHeight").toReal() <= settingsContent->height() + 1);
         // Ctrl+, closes it as it opened it; open again, it shows what is set.
         QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
         QTRY_VERIFY(!settings->property("visible").toBool());

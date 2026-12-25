@@ -43,6 +43,7 @@ TaskStore::TaskStore(const QString &path, Clock clock, QObject *parent)
     m_open = migrate() && load();
     if (m_open) {
         loadReminderSettings();
+        loadArchiveSettings();
         purgeTrash();
     }
 }
@@ -117,6 +118,7 @@ bool TaskStore::reload() {
     if (!m_open || !load())
         return false;
     loadReminderSettings();
+    loadArchiveSettings();
     emit changed();
     return true;
 }
@@ -368,6 +370,38 @@ QStringList TaskStore::archive(const QStringList &ids) {
     return gone;
 }
 
+void TaskStore::loadArchiveSettings() {
+    const QJsonObject stored = QJsonDocument::fromJson(setting(QStringLiteral("archiveSettings")).toUtf8()).object();
+    m_archiving = {};
+    m_archiving.enabled = stored.value(QStringLiteral("enabled")).toBool(false);
+    if (const int days = stored.value(QStringLiteral("archiveAfterDays")).toInt(); ArchiveSettings::offers(days))
+        m_archiving.afterDays = days;
+}
+
+void TaskStore::setArchiveSettings(const ArchiveSettings &settings) {
+    if (!ArchiveSettings::offers(settings.afterDays))
+        return;
+    // Kept as the record a backup carries.
+    const QJsonObject stored{{QStringLiteral("id"), QStringLiteral("settings")},
+                             {QStringLiteral("enabled"), settings.enabled},
+                             {QStringLiteral("archiveAfterDays"), settings.afterDays}};
+    setSetting(QStringLiteral("archiveSettings"), QString::fromUtf8(QJsonDocument(stored).toJson(QJsonDocument::Compact)));
+    loadArchiveSettings();
+}
+
+QStringList TaskStore::dueForArchive() const {
+    if (!m_archiving.enabled)
+        return {};
+    // Days as the calendar counts them here, so a changed clock in between
+    // does not move the hour a task goes.
+    const QDateTime cutoff = currentTime().toTimeZone(timeZone()).addDays(-m_archiving.afterDays);
+    QStringList due;
+    for (const Task &task : m_tasks)
+        if (task.completed && task.completedAt.isValid() && !task.savedAt.isValid() && task.completedAt < cutoff)
+            due << task.id;
+    return due;
+}
+
 bool TaskStore::unarchive(const QString &id) {
     if (!m_open)
         return false;
@@ -444,6 +478,9 @@ Backup TaskStore::backup() const {
         settings.remove(QStringLiteral("quietHoursEnd"));
     }
     backup.notificationSettings = settings;
+    backup.archiveSettings = QJsonObject{{QStringLiteral("id"), QStringLiteral("settings")},
+                                         {QStringLiteral("enabled"), m_archiving.enabled},
+                                         {QStringLiteral("archiveAfterDays"), m_archiving.afterDays}};
     return backup;
 }
 
@@ -460,10 +497,15 @@ ImportPlan TaskStore::importBackup(const BackupImport &file, bool replace, bool 
         *applied = written;
     // A Replace makes this app match the file, how it reminds included.
     // A Merge only adds tasks, and leaves this device's settings be.
-    if (written && replace && file.backup.notificationSettings) {
-        setSetting(QStringLiteral("notificationSettings"),
-                   QString::fromUtf8(QJsonDocument(*file.backup.notificationSettings).toJson(QJsonDocument::Compact)));
+    if (written && replace && (file.backup.notificationSettings || file.backup.archiveSettings)) {
+        if (file.backup.notificationSettings)
+            setSetting(QStringLiteral("notificationSettings"),
+                       QString::fromUtf8(QJsonDocument(*file.backup.notificationSettings).toJson(QJsonDocument::Compact)));
+        if (file.backup.archiveSettings)
+            setSetting(QStringLiteral("archiveSettings"),
+                       QString::fromUtf8(QJsonDocument(*file.backup.archiveSettings).toJson(QJsonDocument::Compact)));
         loadReminderSettings();
+        loadArchiveSettings();
         emit changed();
     }
     return plan;

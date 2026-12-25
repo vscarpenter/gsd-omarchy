@@ -16,6 +16,14 @@
 // Interchange.kt), and tests/fixtures/cross-platform holds files the other
 // clients wrote.
 
+// Whether completed tasks go to the archive by themselves, and how many
+// days after they were completed. The apps offer 30, 60 and 90.
+struct ArchiveSettings {
+    bool enabled = false;
+    int afterDays = 30;
+    static bool offers(int days) { return days == 30 || days == 60 || days == 90; }
+};
+
 struct ArchivedTask {
     Task task;
     QDateTime archivedAt;
@@ -36,6 +44,9 @@ struct Backup {
     // default offset, the quiet hours. Nothing when the file has none, or
     // one that does not read.
     std::optional<QJsonObject> notificationSettings;
+    // Whether completed tasks are archived by themselves, and after how
+    // many days, likewise.
+    std::optional<QJsonObject> archiveSettings;
 };
 
 struct BackupImport {
@@ -49,8 +60,8 @@ struct BackupImport {
     // The ids those rows named. A Replace must not take such a task for one
     // the backup leaves out, and delete it.
     QSet<QString> skippedIds;
-    // The file also carries smart views, archive settings or preferences,
-    // which this app does not have and leaves out.
+    // The file also carries smart views or preferences, which this app
+    // does not have and leaves out.
     bool leftOut = false;
 };
 

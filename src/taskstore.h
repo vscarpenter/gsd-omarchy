@@ -64,6 +64,12 @@ public:
     // Puts completed tasks away, all together or not at all. One that is
     // still to do is passed over. Returns the ids that went.
     QStringList archive(const QStringList &ids);
+    // Archiving by itself: the setting, and the tasks it says are due to
+    // go now, which is none while it is off. A task goes once it has been
+    // completed for the days set; one that is saved for later stays.
+    const ArchiveSettings &archiveSettings() const { return m_archiving; }
+    void setArchiveSettings(const ArchiveSettings &settings);
+    QStringList dueForArchive() const;
     // Back among the tasks, as it was when it was put away.
     bool unarchive(const QString &id);
     // Gone for good: there is no bringing these back.
@@ -125,6 +131,8 @@ private:
     Clock m_clock;
     ReminderSettings m_reminders;
     void loadReminderSettings();
+    ArchiveSettings m_archiving;
+    void loadArchiveSettings();
     QTimeZone m_zone{QTimeZone::LocalTime};
     bool m_open = false;
     QString m_error;
