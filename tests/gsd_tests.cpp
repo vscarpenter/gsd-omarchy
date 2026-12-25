@@ -32,6 +32,8 @@
 #include "reminder.h"
 #include "reminders.h"
 #include "shelfmodel.h"
+#include "syncengine.h"
+#include "syncports.h"
 #include "systemdwaketimer.h"
 #include "task.h"
 #include "tasklistmodel.h"
@@ -40,6 +42,7 @@
 #include "theme.h"
 #include "translator.h"
 #include "waketimer.h"
+#include "wire.h"
 
 namespace {
 
@@ -216,6 +219,152 @@ signals:
 // The app's own English for as long as it lives: counted strings take their
 // singular from the catalog, so a test that reads one needs it installed.
 // The language file is a temp one, never the desktop's.
+// A server kept in memory, behaving as the real one does where the sync
+// depends on it: listing by when a record was last written, the guarded
+// writes that compare versions, and a refused token that lists as empty.
+class FakeServer : public SyncRemote {
+public:
+    QList<QJsonObject> records;
+    QString owner = "user1";
+    bool guest = false;
+    bool rateLimited = false;
+    QStringList failTaskIds;
+    QStringList conflictTaskIds;
+    QStringList calls;
+    std::function<void()> onList;
+    QDateTime serverClock = QDateTime::fromString("2026-12-24T11:00:00.000Z", Qt::ISODateWithMs);
+    int nextRecord = 1;
+
+    QString tick() {
+        serverClock = serverClock.addSecs(1);
+        return PbDates::formatSpace(serverClock);
+    }
+    QJsonObject *find(const QString &taskId) {
+        for (QJsonObject &record : records)
+            if (record.value("task_id").toString() == taskId)
+                return &record;
+        return nullptr;
+    }
+    // A record as another device wrote it.
+    void put(const Task &task, const QString &device = "phone") {
+        QJsonObject record = WireMapper::push(task, device, owner, 15);
+        record["updated"] = tick();
+        if (QJsonObject *existing = find(task.id)) {
+            record["id"] = existing->value("id");
+            *existing = record;
+        } else {
+            record["id"] = QString("rec%1").arg(nextRecord++);
+            records << record;
+        }
+    }
+    TaskListPage listTasks(int page, const QString &cursor) override {
+        calls << "list";
+        if (onList)
+            onList();
+        QList<QJsonObject> matching;
+        if (!guest)
+            for (const QJsonObject &record : records)
+                if (record.value("updated").toString() >= cursor)
+                    matching << record;
+        std::sort(matching.begin(), matching.end(), [](const QJsonObject &a, const QJsonObject &b) {
+            return a.value("updated").toString() != b.value("updated").toString()
+                       ? a.value("updated").toString() < b.value("updated").toString()
+                       : a.value("id").toString() < b.value("id").toString();
+        });
+        TaskListPage result;
+        result.page = page;
+        result.totalItems = static_cast<int>(matching.size());
+        result.totalPages = std::max(1, (result.totalItems + 199) / 200);
+        // A record with no task id does not decode, and is still counted.
+        for (const QJsonObject &record : matching.mid((page - 1) * 200, 200))
+            if (record.value("task_id").isString())
+                result.items << record;
+        return result;
+    }
+    void write(const QString &what, const QString &taskId) {
+        calls << what + " " + taskId;
+        if (rateLimited)
+            throw RateLimited();
+        if (guest)
+            throw Unauthorized(401);
+        if (conflictTaskIds.contains(taskId))
+            throw VersionConflict();
+        if (failTaskIds.contains(taskId))
+            throw HttpError(500, "the server is unwell");
+    }
+    QJsonObject createTask(const QJsonObject &wire) override {
+        write("create", wire.value("task_id").toString());
+        QJsonObject record = wire;
+        record["id"] = QString("rec%1").arg(nextRecord++);
+        record["updated"] = tick();
+        records << record;
+        return record;
+    }
+    void updateTaskGuarded(const QString &recordId, const QString &expectedVersion, const QJsonObject &wire) override {
+        write("update", wire.value("task_id").toString());
+        for (QJsonObject &record : records) {
+            if (record.value("id").toString() != recordId)
+                continue;
+            if (record.value("client_updated_at").toString() != expectedVersion)
+                throw VersionConflict();
+            if (wire.value("client_updated_at").toString() == expectedVersion)
+                throw HttpError(400, "the version did not change");
+            QJsonObject next = wire;
+            next["id"] = recordId;
+            next["updated"] = tick();
+            record = next;
+            return;
+        }
+        throw HttpError(404, "no such record");
+    }
+    void deleteTaskGuarded(const QString &recordId, const QString &expectedVersion) override {
+        for (qsizetype i = 0; i < records.size(); ++i) {
+            if (records[i].value("id").toString() != recordId)
+                continue;
+            write("delete", records[i].value("task_id").toString());
+            if (records[i].value("client_updated_at").toString() != expectedVersion)
+                throw VersionConflict();
+            records.removeAt(i);
+            return;
+        }
+        throw HttpError(404, "no such record");
+    }
+    void confirmIdentity(const QString &ownerId) override {
+        calls << "identity";
+        if (guest)
+            throw Unauthorized(401);
+        if (owner != ownerId)
+            throw IdentityMismatch();
+    }
+};
+
+// A store, a server and an engine between them, on one clock that moves
+// only when a test moves it.
+struct SyncBench {
+    QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+    TaskStore store{":memory:", [this] { return clock; }};
+    FakeServer server;
+    QString owner = "user1";
+    SyncEngine engine{server, [this](const std::function<void(TaskStore &)> &work) { work(store); },
+                      [this] { return clock; }, [this] { return owner; }, 0};
+
+    Task add(const QString &title) {
+        Task draft;
+        draft.title = title;
+        return *store.add(draft);
+    }
+    // A task another device made an hour ago.
+    Task remote(const QString &id, const QString &title) {
+        Task task;
+        task.id = id;
+        task.title = title;
+        task.createdAt = task.updatedAt = clock.addSecs(-3600);
+        server.put(task);
+        return task;
+    }
+    void wait(int seconds) { clock = clock.addSecs(seconds); }
+};
+
 struct English {
     QTemporaryDir dir;
     Translator translator{dir.path() + "/language"};
@@ -2902,6 +3051,601 @@ private slots:
         QCOMPARE(store.syncCursor(), QString());
         QVERIFY(store.resurrectOnSight().isEmpty());
         QCOMPARE(store.syncOwner(), QString("user1"));
+    }
+
+    void aTaskGoesToTheWireAndBack() {
+        // The server's dates read leniently, and are written one way.
+        const QDateTime stamp = QDateTime::fromString("2026-06-10T12:00:00.123Z", Qt::ISODateWithMs);
+        QCOMPARE(PbDates::parse("2026-06-10 12:00:00.123Z"), stamp);
+        QCOMPARE(PbDates::parse("2026-06-10T07:00:00.123-05:00"), stamp);
+        QCOMPARE(PbDates::parse(" 2026-06-10 12:00:00Z "), stamp.addMSecs(-123));
+        QCOMPARE(PbDates::parse("2026-06-10 12:00:00.123"), stamp);
+        QVERIFY(!PbDates::parse("").isValid() && !PbDates::parse("soon").isValid());
+        QCOMPARE(PbDates::formatWire(stamp), QString("2026-06-10T12:00:00.123Z"));
+        QCOMPARE(PbDates::formatWire({}), QString());
+        QCOMPARE(PbDates::cursorAfter(stamp), QString("2026-06-10 11:59:55.123Z"));
+
+        // A stamp more than five minutes ahead is not trusted.
+        QVERIFY(!RemoteStamp::isPastCeiling(stamp.addSecs(300), stamp));
+        QVERIFY(RemoteStamp::isPastCeiling(stamp.addSecs(301), stamp));
+        QCOMPARE(RemoteStamp::capped(stamp.addYears(70), stamp), stamp.addSecs(300));
+        QVERIFY(RemoteStamp::isNewer(stamp.addSecs(1), stamp.toMSecsSinceEpoch(), stamp));
+        QVERIFY(!RemoteStamp::isNewer(stamp, stamp.toMSecsSinceEpoch(), stamp));
+        QVERIFY(!RemoteStamp::isNewer(stamp.addYears(70), stamp.toMSecsSinceEpoch(), stamp));
+        QCOMPARE(RemoteStamp::guardedVersion("2026-06-10T12:00:00.123Z", "2026-06-10T12:00:00.123Z"),
+                 QString("2026-06-10T12:00:00.124Z"));
+        QCOMPARE(RemoteStamp::guardedVersion("2026-06-10T12:00:00.500Z", "2026-06-10T12:00:00.123Z"),
+                 QString("2026-06-10T12:00:00.500Z"));
+
+        Task task;
+        task.id = "wire-task-00000000001";
+        task.title = "Ship the parity fixes";
+        task.description = "Both ends";
+        task.urgent = true;
+        task.completed = true;
+        task.completedAt = stamp.addSecs(60);
+        task.createdAt = stamp;
+        task.updatedAt = stamp.addSecs(90);
+        task.dueDate = stamp.addDays(1);
+        task.recurrence = "weekly";
+        task.tags = {"work"};
+        task.subtasks = {Subtask{"s1", "One end", true}};
+        task.dependencies = {"other-task-0000000001"};
+        task.parentTaskId = "parent-task-000000001";
+        task.notificationSent = true;
+        task.lastNotificationAt = stamp.addSecs(30);
+        task.snoozedUntil = stamp.addSecs(600);
+        task.estimatedMinutes = 45;
+        task.timeEntries = {TimeEntry{"e1", stamp, stamp.addSecs(150), QString("With notes")},
+                            TimeEntry{"e2", stamp.addSecs(200), {}, std::nullopt}};
+        task.savedAt = stamp.addSecs(70);
+        task.focusDate = "2026-06-10";
+        task.focusRank = 2;
+
+        const QJsonObject wire = WireMapper::push(task, "this-device", "user1", 15);
+        QCOMPARE(wire.value("task_id").toString(), task.id);
+        QCOMPARE(wire.value("owner").toString(), QString("user1"));
+        QCOMPARE(wire.value("quadrant").toString(), QString("urgent-not-important"));
+        QCOMPARE(wire.value("client_updated_at").toString(), QString("2026-06-10T12:01:30.123Z"));
+        QCOMPARE(wire.value("client_created_at").toString(), QString("2026-06-10T12:00:00.123Z"));
+        QCOMPARE(wire.value("device_id").toString(), QString("this-device"));
+        // An offset is always a number, this device's default when the task has none.
+        QCOMPARE(wire.value("notify_before").toInt(-1), 15);
+        QCOMPARE(wire.value("estimated_minutes").toInt(), 45);
+        QCOMPARE(wire.value("time_spent").toInt(), 2);
+        // Entries go as whole minutes, and one that still runs as none.
+        const QJsonArray entries = wire.value("time_entries").toArray();
+        QCOMPARE(entries.at(0).toObject().value("minutes").toInt(), 2);
+        QCOMPARE(entries.at(0).toObject().value("startedAt").toString(), QString("2026-06-10T12:00:00.123Z"));
+        QVERIFY(!entries.at(0).toObject().contains("notes"));
+        QCOMPARE(entries.at(1).toObject().value("minutes").toInt(-1), 0);
+        QCOMPARE(wire.value("focus_rank").toInt(), 2);
+        // The record's own id and the server's dates are never written, and
+        // the parent link stays on the device.
+        for (const char *key : {"id", "created", "updated", "parentTaskId", "parent_task_id"})
+            QVERIFY2(!wire.contains(key), key);
+
+        // No date is sent as empty, which is what clears it on the server.
+        Task bare;
+        bare.id = "bare-task-00000000001";
+        bare.createdAt = bare.updatedAt = stamp;
+        const QJsonObject plain = WireMapper::push(bare, "this-device", "user1", 30);
+        QCOMPARE(plain.value("due_date").toString("x"), QString());
+        QCOMPARE(plain.value("saved_at").toString("x"), QString());
+        QCOMPARE(plain.value("focus_date").toString("x"), QString());
+        QCOMPARE(plain.value("focus_rank").toInt(-1), 0);
+        QCOMPARE(plain.value("notify_before").toInt(), 30);
+        QVERIFY(!plain.contains("estimated_minutes"));
+        // With no row to read where the task is placed, that is left off.
+        const QJsonObject unplaced = WireMapper::push(bare, "this-device", "user1", 30, false);
+        QVERIFY(!unplaced.contains("saved_at") && !unplaced.contains("focus_date") && !unplaced.contains("focus_rank"));
+
+        // Back with no copy here: everything from the wire, the entries
+        // rebuilt from their minutes, and this device's reminder state new.
+        const Task back = *WireMapper::pull(wire, nullptr);
+        QCOMPARE(back.title, task.title);
+        QCOMPARE(back.updatedAt, task.updatedAt);
+        QCOMPARE(back.createdAt, task.createdAt);
+        QCOMPARE(back.dueDate, task.dueDate);
+        QCOMPARE(back.completedAt, task.completedAt);
+        QCOMPARE(back.recurrence, QString("weekly"));
+        QCOMPARE(back.tags, task.tags);
+        QCOMPARE(back.subtasks.first().title, QString("One end"));
+        QCOMPARE(back.dependencies, task.dependencies);
+        QCOMPARE(back.estimatedMinutes, std::optional<int>(45));
+        QCOMPARE(back.savedAt, task.savedAt);
+        QCOMPARE(back.focusRank, std::optional<int>(2));
+        QVERIFY(!back.parentTaskId.has_value());
+        QVERIFY(!back.notificationSent && !back.snoozedUntil.isValid());
+        QCOMPARE(back.timeEntries.size(), 2);
+        QCOMPARE(back.timeEntries.first().endedAt, stamp.addSecs(120));
+        QVERIFY(!back.timeEntries.first().notes.has_value());
+
+        // What the server sends loosely still reads; what cannot be used does not.
+        QJsonObject loose{{"task_id", "loose-task-0000000001"}, {"client_updated_at", "2026-06-10 12:00:00.123Z"},
+                          {"estimated_minutes", 0}, {"focus_date", "2026-02-30"}, {"focus_rank", 1},
+                          {"recurrence", "yearly"}, {"quadrant", "urgent-important"}};
+        const Task lenient = *WireMapper::pull(loose, nullptr);
+        QCOMPARE(lenient.createdAt, stamp);
+        QVERIFY(!lenient.estimatedMinutes.has_value() && !lenient.focusDate.has_value());
+        QCOMPARE(lenient.recurrence, QString("none"));
+        // The quadrant is worked out from the flags, never read.
+        QCOMPARE(lenient.quadrant(), Quadrant::Eliminate);
+        QVERIFY(!lenient.notifyBefore.has_value());
+        loose["focus_rank"] = 2.5;
+        loose["focus_date"] = "2026-06-10";
+        QVERIFY(!WireMapper::pull(loose, nullptr)->focusRank.has_value());
+        loose["client_updated_at"] = "";
+        QVERIFY(!WireMapper::pull(loose, nullptr).has_value());
+        QVERIFY(!WireMapper::pull(QJsonObject{{"task_id", "abc"}, {"client_updated_at", "2026-06-10 12:00:00.123Z"}}, nullptr));
+    }
+
+    void aFirstSyncUploadsAndDownloads() {
+        SyncBench b;
+        Task draft;
+        draft.title = "Made here";
+        draft.urgent = true;
+        const Task here = *b.store.add(draft);
+        const Task there = b.remote("made-on-the-phone-0001", "Made on the phone");
+
+        const SyncResult first = b.engine.run(true);
+        QCOMPARE(first.error, QString());
+        QCOMPARE(first.status, QString("success"));
+        QVERIFY(first.clean() && !first.notSignedIn);
+        QCOMPARE(first.pulled, 1);
+        QCOMPARE(first.pushed, 1);
+        QCOMPARE(first.conflicts, 0);
+        // The phone's task is here as the phone stamped it, and nothing waits.
+        QCOMPARE(b.store.tasks().size(), 2);
+        QCOMPARE(b.store.task(there.id)->title, QString("Made on the phone"));
+        QCOMPARE(b.store.task(there.id)->updatedAt, there.updatedAt);
+        QVERIFY(b.store.pendingQueue().isEmpty());
+        // This device's task is on the server, under this account and device.
+        QCOMPARE(b.server.records.size(), 2);
+        const QJsonObject sent = *b.server.find(here.id);
+        QCOMPARE(sent.value("owner").toString(), QString("user1"));
+        QCOMPARE(sent.value("device_id").toString(), b.store.deviceId());
+        QCOMPARE(sent.value("quadrant").toString(), QString("urgent-not-important"));
+        QCOMPARE(sent.value("client_updated_at").toString(), PbDates::formatWire(here.updatedAt));
+        // A task the server did not list is created only once the server
+        // has said whose session this is.
+        QCOMPARE(b.server.calls, (QStringList{"list", "list", "identity", "create " + here.id, "list"}));
+        // The next pull starts five seconds before the last record applied.
+        QCOMPARE(b.store.syncCursor(),
+                 PbDates::cursorAfter(PbDates::parse(b.server.find(there.id)->value("updated").toString())));
+        QCOMPARE(b.store.pullContractVersion(), SyncEngine::pullContractVersion);
+        QCOMPARE(b.store.history().size(), 1);
+        QCOMPARE(b.store.history().first().triggeredBy, QString("user"));
+        QCOMPARE(b.store.history().first().pushedCount, 1);
+        QCOMPARE(b.store.history().first().deviceId, b.store.deviceId());
+
+        // With nothing new on either side a run lists twice and writes nothing.
+        b.server.calls.clear();
+        const SyncResult second = b.engine.run(false);
+        QCOMPARE(second.status, QString("success"));
+        QCOMPARE(second.pulled + second.pushed + second.conflicts, 0);
+        QCOMPARE(b.server.calls, (QStringList{"list", "list"}));
+        QCOMPARE(b.store.history().first().triggeredBy, QString("auto"));
+
+        // More than one page of tasks all arrive.
+        for (int i = 0; i < 450; ++i)
+            b.remote(QString("bulk-task-%1").arg(i, 11, 10, QChar('0')), QString("Bulk %1").arg(i));
+        b.server.calls.clear();
+        QCOMPARE(b.engine.run(false).pulled, 450);
+        QCOMPARE(b.store.tasks().size(), 452);
+        QCOMPARE(b.server.calls.count("list"), 3 + 3);
+    }
+
+    void theNewerWriteWins() {
+        SyncBench b;
+        const Task shared = b.remote("shared-task-000000001", "First wording");
+        QCOMPARE(b.engine.run(false).pulled, 1);
+        QStringList touched;
+        connect(&b.store, &TaskStore::remoteChanged, this, [&](const QStringList &ids) { touched = ids; });
+
+        // Edited here, then on the phone: the phone's is the newer and
+        // wins, and the edit that waited here is dropped.
+        b.wait(10);
+        Task mine = *b.store.task(shared.id);
+        mine.title = "Edited here";
+        QVERIFY(b.store.update(mine).has_value());
+        Task theirs = shared;
+        theirs.title = "Edited on the phone";
+        theirs.updatedAt = b.clock.addSecs(20);
+        b.server.put(theirs);
+        b.wait(60);
+        SyncResult result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.conflicts, 1);
+        QCOMPARE(result.pulled, 1);
+        QCOMPARE(result.pushed, 0);
+        QCOMPARE(b.store.task(shared.id)->title, QString("Edited on the phone"));
+        QCOMPARE(b.store.task(shared.id)->updatedAt, theirs.updatedAt);
+        QVERIFY(b.store.pendingQueue().isEmpty());
+        QCOMPARE(b.server.find(shared.id)->value("title").toString(), QString("Edited on the phone"));
+        // The run says which tasks it changed, once.
+        QCOMPARE(touched, QStringList{shared.id});
+
+        // Edited here again: now this is the newer, and the server takes
+        // it through the guarded route, against the version it listed.
+        b.wait(60);
+        mine = *b.store.task(shared.id);
+        mine.title = "Edited here last";
+        QVERIFY(b.store.update(mine).has_value());
+        b.server.calls.clear();
+        result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pushed, 1);
+        QCOMPARE(result.conflicts, 0);
+        QCOMPARE(b.server.find(shared.id)->value("title").toString(), QString("Edited here last"));
+        QCOMPARE(b.server.find(shared.id)->value("id").toString(), QString("rec1"));
+        QCOMPARE(b.server.calls, (QStringList{"list", "list", "update " + shared.id, "list"}));
+
+        // The same stamp on both sides and a write that waits: it is sent
+        // one millisecond on, and the row here takes that stamp too.
+        const Task same = *b.store.task(shared.id);
+        QVERIFY(b.store.enqueueUpdate(same));
+        result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pushed, 1);
+        QCOMPARE(b.store.task(shared.id)->updatedAt, same.updatedAt.addMSecs(1));
+        QCOMPARE(b.server.find(shared.id)->value("client_updated_at").toString(),
+                 PbDates::formatWire(same.updatedAt.addMSecs(1)));
+        QCOMPARE(b.engine.run(false).pulled, 0);
+
+        // A stamp from the far future is taken in at five minutes ahead.
+        Task skewed = b.remote("skewed-task-000000001", "From a broken clock");
+        skewed.updatedAt = QDateTime::fromString("2099-01-01T00:00:00.000Z", Qt::ISODateWithMs);
+        b.server.put(skewed);
+        QCOMPARE(b.engine.run(false).pulled, 1);
+        QCOMPARE(b.store.task(skewed.id)->updatedAt, b.clock.addSecs(300));
+        // An edit here then heals the record: the far stamp does not
+        // overrule a write that waits, and is never the newer one.
+        b.wait(10);
+        Task healed = *b.store.task(skewed.id);
+        healed.title = "Set right here";
+        const Task written = *b.store.update(healed);
+        result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pushed, 1);
+        QCOMPARE(b.store.task(skewed.id)->title, QString("Set right here"));
+        QCOMPARE(b.server.find(skewed.id)->value("title").toString(), QString("Set right here"));
+        QCOMPARE(b.server.find(skewed.id)->value("client_updated_at").toString(), PbDates::formatWire(written.updatedAt));
+    }
+
+    void whatIsThisDevicesOwnSurvivesAPull() {
+        SyncBench b;
+        Task draft;
+        draft.title = "Call the bank";
+        draft.dueDate = b.clock.addDays(1);
+        const Task made = *b.store.add(draft);
+        // This device has shown its reminder, tracked ten minutes with a
+        // note, and knows which task this one followed.
+        QVERIFY(b.store.markReminderSent(made.id));
+        QVERIFY(b.store.startTimer(made.id).has_value());
+        b.wait(600);
+        QVERIFY(b.store.stopTimer(made.id).has_value());
+        Task own = *b.store.task(made.id);
+        own.parentTaskId = "parent-task-000000001";
+        own.timeEntries[0].notes = "At the branch";
+        own.snoozedUntil = b.clock.addSecs(3600);
+        QVERIFY(b.store.update(own).has_value());
+        QCOMPARE(b.engine.run(false).pushed, 1);
+
+        // The phone rewords it. Its record says nothing of all that.
+        Task theirs = *b.store.task(made.id);
+        theirs.title = "Call the bank today";
+        theirs.updatedAt = b.clock.addSecs(30);
+        b.server.put(theirs);
+        QJsonObject *record = b.server.find(made.id);
+        (*record)["notification_sent"] = false;
+        (*record)["snoozed_until"] = "";
+        (*record)["time_entries"] = QJsonArray{QJsonObject{{"id", "e"}, {"startedAt", "2026-12-24T12:00:00.000Z"}, {"minutes", 10}}};
+        b.wait(60);
+        QCOMPARE(b.engine.run(false).pulled, 1);
+        Task after = *b.store.task(made.id);
+        QCOMPARE(after.title, QString("Call the bank today"));
+        QVERIFY(after.notificationSent);
+        QVERIFY(after.lastNotificationAt.isValid());
+        QVERIFY(after.snoozedUntil.isValid());
+        QCOMPARE(after.parentTaskId, std::optional<QString>("parent-task-000000001"));
+        QCOMPARE(after.timeEntries.size(), 1);
+        QCOMPARE(after.timeEntries.first().notes, std::optional<QString>("At the branch"));
+
+        // The phone then moves the due date: a new date is a new reminder,
+        // so this device's reminder state starts over. The entries stay.
+        theirs.dueDate = b.clock.addDays(3);
+        theirs.updatedAt = b.clock.addSecs(30);
+        b.server.put(theirs);
+        b.wait(60);
+        QCOMPARE(b.engine.run(false).pulled, 1);
+        after = *b.store.task(made.id);
+        QCOMPARE(after.dueDate, theirs.dueDate);
+        QVERIFY(!after.notificationSent && !after.lastNotificationAt.isValid() && !after.snoozedUntil.isValid());
+        QCOMPARE(after.timeEntries.first().notes, std::optional<QString>("At the branch"));
+    }
+
+    void whatIsPutAwayStaysAwayUnlessEditedSince() {
+        SyncBench b;
+        const Task win = b.add("Old win");
+        QVERIFY(b.store.setCompleted(win.id, true).has_value());
+        const Task rent = b.add("Pay the rent");
+        const Task plan = b.add("Plan the trip");
+        QCOMPARE(b.engine.run(false).pushed, 3);
+
+        // Archived here: the server's copy, no newer than the archiving,
+        // does not bring it back, and the archive's delete removes it there.
+        b.wait(100);
+        QCOMPARE(b.store.archive({win.id}), QStringList{win.id});
+        SyncResult result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pushed, 1);
+        QVERIFY(!b.server.find(win.id));
+        QCOMPARE(b.store.archived().size(), 1);
+        QVERIFY(!b.store.task(win.id).has_value());
+
+        // Deleted here, then edited on the phone: the edit is the later
+        // word. The task comes back out of the trash, and the delete that
+        // waited is dropped.
+        b.wait(100);
+        QVERIFY(b.store.remove(rent.id));
+        Task theirs = rent;
+        theirs.title = "Pay the rent early";
+        theirs.updatedAt = b.clock.addSecs(50);
+        b.server.put(theirs);
+        b.wait(100);
+        result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(b.store.task(rent.id)->title, QString("Pay the rent early"));
+        QVERIFY(b.store.trashed().isEmpty());
+        QVERIFY(b.store.pendingQueue().isEmpty());
+        QVERIFY(b.server.find(rent.id));
+
+        // Archived here from a copy the phone had since edited: the phone's
+        // edit is not deleted with it.
+        b.wait(100);
+        QVERIFY(b.store.setCompleted(plan.id, true).has_value());
+        QCOMPARE(b.engine.run(false).pushed, 1);
+        Task replanned = *b.store.task(plan.id);
+        replanned.title = "Plan the longer trip";
+        replanned.completed = false;
+        replanned.updatedAt = b.clock.addSecs(40);
+        b.server.put(replanned);
+        b.wait(10);
+        QCOMPARE(b.store.archive({plan.id}), QStringList{plan.id});
+        b.wait(100);
+        result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QVERIFY(b.server.find(plan.id));
+        // The phone's edit is newer than the archiving, so it is back here too.
+        QCOMPARE(b.store.task(plan.id)->title, QString("Plan the longer trip"));
+        QCOMPARE(b.store.archived().size(), 1);
+    }
+
+    void deletesReachTheServerAndComeFromIt() {
+        SyncBench b;
+        const Task stays = b.add("Stays");
+        const Task goesHere = b.add("Deleted here");
+        const Task goesThere = b.add("Deleted on the phone");
+        QCOMPARE(b.engine.run(false).pushed, 3);
+
+        QVERIFY(b.store.remove(goesHere.id));
+        b.server.records.removeIf([&](const QJsonObject &record) { return record.value("task_id") == goesThere.id; });
+        b.server.calls.clear();
+        SyncResult result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pushed, 1);
+        QCOMPARE(b.server.records.size(), 1);
+        // The one deleted here is in the trash; the one deleted on the
+        // phone is simply gone, once the server has confirmed the account.
+        QCOMPARE(b.store.tasks().size(), 1);
+        QCOMPARE(b.store.tasks().first().id, stays.id);
+        QCOMPARE(b.store.trashed().size(), 1);
+        QCOMPARE(b.store.trashed().first().task.id, goesHere.id);
+        QVERIFY(b.server.calls.contains("identity"));
+
+        // A task whose upload has not got through is kept: the server not
+        // having it means nothing yet.
+        const Task waiting = b.add("Not sent yet");
+        b.server.failTaskIds << waiting.id;
+        result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QVERIFY(b.store.task(waiting.id).has_value());
+        QCOMPARE(b.store.pendingQueue().size(), 1);
+        QCOMPARE(b.store.pendingQueue().first().retryCount, 1);
+        QVERIFY(b.store.pendingQueue().first().lastError.contains("HTTP 500"));
+        // It is not tried again before its wait is over.
+        b.server.calls.clear();
+        b.engine.run(false);
+        QVERIFY(!b.server.calls.contains("create " + waiting.id));
+        // Five failures set it aside, and the run is partly done. Its
+        // content never reached the server, so the task goes to the trash,
+        // where it can be had back, and not away.
+        for (const int seconds : {6, 11, 31, 61}) {
+            b.wait(seconds);
+            result = b.engine.run(false);
+        }
+        QCOMPARE(result.status, QString("partial"));
+        QVERIFY(result.clean());
+        QVERIFY(!b.store.task(waiting.id).has_value());
+        QCOMPARE(b.store.trashed().size(), 2);
+        QVERIFY(b.store.pendingQueue().isEmpty() && b.store.failedQueue().isEmpty());
+
+        // A token the server refuses lists as an empty account. Nothing is
+        // deleted on the strength of that: the run stops and says the
+        // session is over.
+        b.server.guest = true;
+        result = b.engine.run(false);
+        QCOMPARE(result.status, QString("error"));
+        QVERIFY(result.notSignedIn);
+        QCOMPARE(b.store.tasks().size(), 1);
+        // The same for an account that is not this one, though that session stands.
+        b.server.guest = false;
+        b.server.owner = "someone-else";
+        b.server.records.clear();
+        result = b.engine.run(false);
+        QCOMPARE(result.status, QString("error"));
+        QVERIFY(!result.notSignedIn);
+        QCOMPARE(b.store.tasks().size(), 1);
+    }
+
+    void aPushThatIsRefusedLosesNothing() {
+        SyncBench b;
+        const Task one = b.add("One");
+        const Task two = b.add("Two");
+
+        // Told to slow down, the push stops: nothing is charged a try.
+        b.server.rateLimited = true;
+        SyncResult result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pushed, 0);
+        QCOMPARE(b.store.pendingQueue().size(), 2);
+        QCOMPARE(b.store.pendingQueue().first().retryCount, 0);
+        QCOMPARE(b.server.calls.count("create " + two.id), 0);
+        b.server.rateLimited = false;
+        QCOMPARE(b.engine.run(false).pushed, 2);
+
+        // Another device wrote since the listing: the change stays queued,
+        // uncharged, for the next run to decide.
+        b.wait(10);
+        Task edited = *b.store.task(one.id);
+        edited.title = "One, edited";
+        QVERIFY(b.store.update(edited).has_value());
+        b.server.conflictTaskIds << one.id;
+        result = b.engine.run(false);
+        QCOMPARE(result.status, QString("success"));
+        QCOMPARE(b.store.pendingQueue().size(), 1);
+        QCOMPARE(b.store.pendingQueue().first().retryCount, 0);
+        b.server.conflictTaskIds.clear();
+
+        // A record whose version cannot be read is never written over.
+        (*b.server.find(one.id))["client_updated_at"] = "";
+        b.server.calls.clear();
+        result = b.engine.run(false);
+        QVERIFY(!b.server.calls.contains("update " + one.id));
+        QCOMPARE(b.store.pendingQueue().first().retryCount, 1);
+        QCOMPARE(b.store.pendingQueue().first().lastError, QString("Remote task version is missing or malformed"));
+        QCOMPARE(b.store.task(one.id)->title, QString("One, edited"));
+
+        // A task that was made and deleted before it was ever sent is not
+        // created on the server only to be deleted.
+        const Task brief = b.add("Brief");
+        QVERIFY(b.store.remove(brief.id));
+        b.server.calls.clear();
+        b.engine.run(false);
+        QVERIFY(!b.server.calls.contains("create " + brief.id) && !b.server.calls.contains("delete " + brief.id));
+        for (const QueueItem &item : b.store.pendingQueue())
+            QVERIFY(item.taskId != brief.id);
+    }
+
+    void aRunNeedsItsAccountThroughout() {
+        SyncBench b;
+        const Task waiting = b.add("Waits for a sign-in");
+
+        // Signed out, a run does nothing at all, and says why.
+        b.owner.clear();
+        SyncResult result = b.engine.run(false);
+        QCOMPARE(result.status, QString("error"));
+        QVERIFY(result.notSignedIn);
+        QVERIFY(b.server.calls.isEmpty());
+        QCOMPARE(b.store.pendingQueue().size(), 1);
+        QCOMPARE(b.store.history().first().status, QString("error"));
+
+        // Signed out while a run is under way: it stops before its next
+        // write, and no change is charged a try.
+        b.owner = "user1";
+        int lists = 0;
+        b.server.onList = [&] {
+            if (++lists == 2)
+                b.owner.clear();
+        };
+        result = b.engine.run(false);
+        QCOMPARE(result.status, QString("error"));
+        QVERIFY(result.error.contains("session ended"));
+        QVERIFY(b.server.records.isEmpty());
+        QCOMPARE(b.store.pendingQueue().first().retryCount, 0);
+        QCOMPARE(b.store.pullContractVersion(), 0);
+        b.server.onList = {};
+        b.owner = "user1";
+        QCOMPARE(b.engine.run(false).pushed, 1);
+
+        // A listing that cannot be trusted end to end stops the run, and
+        // nothing is deleted on the strength of part of one.
+        const Task other = b.add("Another");
+        QCOMPARE(b.engine.run(false).pushed, 1);
+        QJsonObject twin = *b.server.find(other.id);
+        twin["id"] = "rec-twin";
+        b.server.records << twin;
+        result = b.engine.run(false);
+        QCOMPARE(result.status, QString("error"));
+        QVERIFY(result.error.contains("duplicate"));
+        b.server.records.removeLast();
+        // A record that does not read is counted and not listed.
+        b.server.records << QJsonObject{{"id", "rec-odd"}, {"updated", b.server.tick()}};
+        b.server.records.removeIf([&](const QJsonObject &record) { return record.value("task_id") == waiting.id; });
+        result = b.engine.run(false);
+        QCOMPARE(result.status, QString("error"));
+        QVERIFY(result.error.contains("listed"));
+        QVERIFY(b.store.task(waiting.id).has_value());
+    }
+
+    void deletesDroppedAtASignInComeBack() {
+        SyncBench b;
+        const Task kept = b.add("Deleted while signed out");
+        QCOMPARE(b.engine.run(false).pushed, 1);
+
+        // Deleted while signed out; then a sign-in drops the delete that
+        // waited and remembers the task.
+        b.wait(10);
+        QVERIFY(b.store.remove(kept.id));
+        b.store.rememberResurrectOnSight(b.store.dropQueuedDeletes());
+        QCOMPARE(b.store.resurrectOnSight(), QStringList{kept.id});
+        const SyncResult result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        QCOMPARE(result.pulled, 1);
+        // The server's copy is back in the matrix, and it is forgotten.
+        QVERIFY(b.store.task(kept.id).has_value());
+        QVERIFY(b.store.trashed().isEmpty());
+        QVERIFY(b.store.resurrectOnSight().isEmpty());
+        QVERIFY(b.server.find(kept.id));
+    }
+
+    void aFieldAnOlderBuildNeverReadIsFetchedOnce() {
+        SyncBench b;
+        const Task picked = b.add("Picked on the phone");
+        const Task newer = b.add("Newer here");
+        QCOMPARE(b.engine.run(false).pushed, 2);
+        QCOMPARE(b.store.pullContractVersion(), 4);
+
+        // As if an older build had synced this store: the server has a
+        // pick for each task that this device never read. One task is
+        // otherwise the same on both sides; the other was edited here since.
+        b.store.setPullContractVersion(3);
+        for (const Task &task : {picked, newer}) {
+            (*b.server.find(task.id))["focus_date"] = "2026-12-24";
+            (*b.server.find(task.id))["focus_rank"] = 1;
+        }
+        b.wait(10);
+        Task edited = *b.store.task(newer.id);
+        edited.title = "Newer here, edited";
+        const Task written = *b.store.update(edited);
+        const QString cursor = b.store.syncCursor();
+
+        const SyncResult result = b.engine.run(false);
+        QCOMPARE(result.error, QString());
+        // The same version is taken whole, and is no conflict.
+        QCOMPARE(result.conflicts, 0);
+        QCOMPARE(b.store.task(picked.id)->focusRank, std::optional<int>(1));
+        // The task that is newer here keeps its words and its stamp and
+        // gains only the pick, which its push then does not clear.
+        QCOMPARE(b.store.task(newer.id)->title, QString("Newer here, edited"));
+        QCOMPARE(b.store.task(newer.id)->updatedAt, written.updatedAt);
+        QCOMPARE(b.store.task(newer.id)->focusDate, std::optional<QString>("2026-12-24"));
+        QCOMPARE(b.server.find(newer.id)->value("title").toString(), QString("Newer here, edited"));
+        QCOMPARE(b.server.find(newer.id)->value("focus_rank").toInt(), 1);
+        QCOMPARE(b.store.pullContractVersion(), 4);
+        // The cursor did not move back for it.
+        QVERIFY(b.store.syncCursor() >= cursor);
     }
 
     void anEstimateIsMinutesUpToAWeek() {
