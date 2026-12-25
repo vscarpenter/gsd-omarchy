@@ -5711,9 +5711,12 @@ private slots:
 
         auto *doFirst = item(window->contentItem(), "pane0");
         QVERIFY(doFirst);
+        QVERIFY(item(doFirst, "list") && item(doFirst, "count"));
         QCOMPARE(item(doFirst, "list")->property("count").toInt(), 1);
         QCOMPARE(item(doFirst, "count")->property("text").toString(), QString("1"));
-        QCOMPARE(item(item(window->contentItem(), "pane3"), "list")->property("count").toInt(), 1);
+        auto *eliminate = item(window->contentItem(), "pane3");
+        QVERIFY(eliminate && item(eliminate, "list"));
+        QCOMPARE(item(eliminate, "list")->property("count").toInt(), 1);
 
         // Escape hands the keyboard back to the matrix.
         QTest::keyClick(window, Qt::Key_Escape);
@@ -5761,12 +5764,14 @@ private slots:
         auto *subtask = editor->findChild<QObject *>("editorSubtask");
         auto *confirm = editor->findChild<QObject *>("editorConfirm");
         QVERIFY(date && today && weekly && subtask && confirm);
+        QVERIFY(editor->findChild<QObject *>("dueNone"));
         QVERIFY(editor->findChild<QObject *>("dueNone")->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(today, "clicked"));
         QCOMPARE(date->property("text").toString(), store.today().toString(Qt::ISODate));
         QVERIFY(today->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(weekly, "clicked"));
         QVERIFY(weekly->property("on").toBool());
+        QVERIFY(item(form, "repeat-none"));
         QVERIFY(!item(form, "repeat-none")->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(subtask, "forceActiveFocus"));
         QTRY_VERIFY(subtask->property("activeFocus").toBool());
@@ -5789,6 +5794,7 @@ private slots:
         QTRY_VERIFY(subtask->property("activeFocus").toBool());
         // Ctrl+S saves from wherever the keyboard is.
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QVERIFY(editor->findChild<QObject *>("editorProblem"));
         QCOMPARE(editor->findChild<QObject *>("editorProblem")->property("text").toString(), QString());
         QTRY_VERIFY(!editor->property("visible").toBool());
         const Task planned = *store.task(id);
@@ -5800,7 +5806,7 @@ private slots:
         // Its row in the matrix says all three.
         auto *schedule = item(window->contentItem(), "pane1");
         QVERIFY(schedule);
-        QTRY_VERIFY(item(schedule, "due"));
+        QTRY_VERIFY(item(schedule, "due") && item(schedule, "repeats") && item(schedule, "progress"));
         QCOMPARE(item(schedule, "due")->property("text").toString(), QString("Due today"));
         QCOMPARE(item(schedule, "repeats")->property("text").toString(), QString("Weekly"));
         QCOMPARE(item(schedule, "progress")->property("text").toString(), QString("0/2"));
@@ -5823,9 +5829,11 @@ private slots:
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(editor->property("opened").toBool());
         auto *note = editor->findChild<QObject *>("editorNote");
+        QVERIFY(note);
         QVERIFY(QMetaObject::invokeMethod(note, "forceActiveFocus"));
         // Tab moves on from the note and back, rather than writing a tab.
         QTest::keyClick(window, Qt::Key_Tab);
+        QVERIFY(editor->findChild<QObject *>("editorUrgent"));
         QVERIFY(editor->findChild<QObject *>("editorUrgent")->property("activeFocus").toBool());
         QTest::keyClick(window, Qt::Key_Backtab, Qt::ShiftModifier);
         QVERIFY(note->property("activeFocus").toBool());
@@ -5858,21 +5866,23 @@ private slots:
         // The Save caption reads on the accent: black on the fallback yellow.
         auto *button = editor->findChild<QObject *>("editorSave");
         QVERIFY(button);
-        QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
-                 theme.accentForeground());
+        auto *caption = button->property("contentItem").value<QQuickItem *>();
+        QVERIFY(caption);
+        QCOMPARE(caption->property("color").value<QColor>(), theme.accentForeground());
 
         // Ctrl+K opens the palette on its commands; typing finds the task,
         // and Return opens it in the editor.
         auto *palette = window->findChild<QObject *>("palette");
         auto *paletteList = window->findChild<QObject *>("paletteList");
-        QVERIFY(palette && paletteList);
+        auto *paletteField = window->findChild<QObject *>("paletteField");
+        QVERIFY(palette && paletteList && paletteField);
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
         // Every command, the one about reminding with the app closed among
         // them, since this window has a wake timer, and of the sync's the
         // one that fits: signing in.
         QCOMPARE(paletteList->property("count").toInt(), 18);
-        QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
+        QTRY_VERIFY(paletteField->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
         QTest::keyClick(window, Qt::Key_Return);
@@ -5888,6 +5898,7 @@ private slots:
         QTRY_VERIFY(palette->property("opened").toBool());
         type(window, "zzz");
         QCOMPARE(paletteList->property("count").toInt(), 0);
+        QVERIFY(window->findChild<QObject *>("paletteEmpty"));
         QVERIFY(window->findChild<QObject *>("paletteEmpty")->property("visible").toBool());
         for (int i = 0; i < 3; ++i)
             QTest::keyClick(window, Qt::Key_Backspace);
@@ -5905,11 +5916,13 @@ private slots:
         picker.answer = QUrl::fromLocalFile(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json"));
         QTest::keyClick(window, Qt::Key_O, Qt::ControlModifier);
         QTRY_VERIFY(importDialog->property("opened").toBool());
-        QCOMPARE(importDialog->findChild<QObject *>("importFile")->property("text").toString(),
-                 QString("web-backup-2.1.0.json"));
-        QCOMPARE(importDialog->findChild<QObject *>("importCount")->property("text").toString(),
-                 QString("2 tasks in this file."));
-        QVERIFY(importDialog->findChild<QObject *>("importReplaceNote")->property("text").toString().contains("2 tasks"));
+        auto *importFile = importDialog->findChild<QObject *>("importFile");
+        auto *importCount = importDialog->findChild<QObject *>("importCount");
+        auto *importReplaceNote = importDialog->findChild<QObject *>("importReplaceNote");
+        QVERIFY(importFile && importCount && importReplaceNote);
+        QCOMPARE(importFile->property("text").toString(), QString("web-backup-2.1.0.json"));
+        QCOMPARE(importCount->property("text").toString(), QString("2 tasks in this file."));
+        QVERIFY(importReplaceNote->property("text").toString().contains("2 tasks"));
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!importDialog->property("visible").toBool());
         QVERIFY(backend.pendingImport().isEmpty());
@@ -5953,6 +5966,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Z);
         QTRY_VERIFY(snoozeMenu->property("opened").toBool());
         auto *snoozeList = snoozeMenu->findChild<QObject *>("snoozeList");
+        QVERIFY(snoozeList);
         QCOMPARE(snoozeList->property("count").toInt(), 6);
         QTRY_VERIFY(snoozeList->property("activeFocus").toBool());
         snap(window, "snooze");
@@ -5988,6 +6002,7 @@ private slots:
         // Space completes the task and A puts it away; the footer counts it.
         auto *archive = qobject_cast<ShelfModel *>(backend.archived());
         auto *trash = qobject_cast<ShelfModel *>(backend.trashed());
+        QVERIFY(archive && trash);
         QTest::keyClick(window, Qt::Key_C);
         QVERIFY(backend.showCompleted());
         backend.select(id);
@@ -6046,10 +6061,13 @@ private slots:
         QCOMPARE(item(trashPane, "when")->property("text").toString(), QString("30 days left"));
         auto *confirmDialog = window->findChild<QObject *>("confirm");
         QVERIFY(confirmDialog);
+        auto *confirmQuestion = confirmDialog->findChild<QObject *>("confirmQuestion");
+        auto *confirmCancel = confirmDialog->findChild<QObject *>("confirmCancel");
+        QVERIFY(confirmQuestion && confirmCancel);
         QTest::keyClick(window, Qt::Key_Delete);
         QTRY_VERIFY(confirmDialog->property("opened").toBool());
-        QVERIFY(confirmDialog->findChild<QObject *>("confirmQuestion")->property("text").toString().contains("Ship the deck"));
-        QTRY_VERIFY(confirmDialog->findChild<QObject *>("confirmCancel")->property("activeFocus").toBool());
+        QVERIFY(confirmQuestion->property("text").toString().contains("Ship the deck"));
+        QTRY_VERIFY(confirmCancel->property("activeFocus").toBool());
         snap(window, "trash-confirm");
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!confirmDialog->property("visible").toBool());
@@ -6062,6 +6080,7 @@ private slots:
         QTRY_VERIFY(!confirmDialog->property("visible").toBool());
         QCOMPARE(trash->count(), 0);
         QVERIFY(!store.task(id).has_value());
+        QVERIFY(item(trashPane, "empty"));
         QVERIFY(item(trashPane, "empty")->property("visible").toBool());
         // N goes back to the matrix to capture.
         QTest::keyClick(window, Qt::Key_N);
@@ -6096,7 +6115,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_Space);
         QVERIFY(backend.remindersOn());
         // A default is picked by its chip.
-        QTRY_VERIFY(item(settingsContent, "default-60"));
+        QTRY_VERIFY(item(settingsContent, "default-15") && item(settingsContent, "default-60"));
         QVERIFY(item(settingsContent, "default-15")->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(item(settingsContent, "default-60"), "clicked"));
         QCOMPARE(backend.defaultReminder(), 60);
@@ -6122,7 +6141,7 @@ private slots:
         auto *archiveBox = item(settingsContent, "settingsArchive");
         QVERIFY(archiveBox);
         QVERIFY(!archiveBox->property("checked").toBool());
-        QTRY_VERIFY(item(settingsContent, "archive-90"));
+        QTRY_VERIFY(item(settingsContent, "archive-30") && item(settingsContent, "archive-90"));
         QVERIFY(item(settingsContent, "archive-30")->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(item(settingsContent, "archive-90"), "clicked"));
         QCOMPARE(backend.archiveAfterDays(), 90);
@@ -6130,6 +6149,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(archiveBox, "toggled"));
         QVERIFY(backend.autoArchive());
         // The archive says so where its tasks are kept.
+        QVERIFY(window->findChild<QObject *>("archive"));
         QCOMPARE(window->findChild<QObject *>("archive")->property("hint").toString(),
                  QString("Completed tasks come here by themselves after 90 days"));
         QVERIFY(QMetaObject::invokeMethod(archiveBox, "toggle"));
@@ -6162,6 +6182,7 @@ private slots:
         QTRY_VERIFY(!settings->property("visible").toBool());
 
         auto *help = window->findChild<QObject *>("help");
+        QVERIFY(help);
         QTest::keyClick(window, '?');
         QTRY_VERIFY(help->property("opened").toBool());
         // A Material popup animates out: `opened` drops at once, `visible` after.
@@ -6197,6 +6218,8 @@ private slots:
         QVERIFY(item(form, "blockerChoice-0")->property("highlighted").toBool());
         // What is found shows without scrolling for it.
         auto inView = [&](QQuickItem *row) {
+            if (!row)
+                return false;
             const qreal top = row->mapToItem(form, QPointF(0, 0)).y();
             return top >= 0 && top + row->height() <= form->height() + 0.5;
         };
@@ -6235,6 +6258,7 @@ private slots:
         backend.select(brackets);
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(editor->property("opened").toBool());
+        QVERIFY(editor->findChild<QObject *>("editorBlocking"));
         QCOMPARE(editor->findChild<QObject *>("editorBlocking")->property("text").toString(),
                  QString("Blocking: Mount the zinc shelf"));
         QVERIFY(QMetaObject::invokeMethod(blockerField, "forceActiveFocus"));
@@ -6327,6 +6351,7 @@ private slots:
         QTRY_VERIFY(!views->property("visible").toBool());
         QCOMPARE(backend.viewId(), QString("overdue"));
         QCOMPARE(window->property("mode").toInt(), 3);
+        QVERIFY(item(viewPane, "list") && qobject_cast<TaskListModel *>(backend.viewTasks()));
         QCOMPARE(item(viewPane, "list")->property("count").toInt(),
                  qobject_cast<TaskListModel *>(backend.viewTasks())->count());
         snap(window, "view-overdue");
@@ -6354,10 +6379,11 @@ private slots:
         QVERIFY(viewEditor->property("opened").toBool());
         // A letter is text here and no shortcut.
         type(window, "Still to do");
-        QTRY_VERIFY(item(viewContent, "viewStatus-active"));
+        QTRY_VERIFY(item(viewContent, "viewStatus-all") && item(viewContent, "viewStatus-active"));
         QVERIFY(item(viewContent, "viewStatus-all")->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewStatus-active"), "clicked"));
         QVERIFY(item(viewContent, "viewStatus-active")->property("on").toBool());
+        QVERIFY(item(viewContent, "viewQuadrant-0") && item(viewContent, "viewQuadrant-3"));
         QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewQuadrant-0"), "clicked"));
         QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewQuadrant-3"), "clicked"));
         QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewQuadrant-3"), "clicked"));
@@ -6375,6 +6401,7 @@ private slots:
         QVERIFY(mine.criteria.noDueDate);
         QCOMPARE(backend.viewId(), mine.id);
         QCOMPARE(window->property("mode").toInt(), 3);
+        QVERIFY(item(viewPane, "list") && qobject_cast<TaskListModel *>(backend.viewTasks()));
         QCOMPARE(item(viewPane, "list")->property("count").toInt(),
                  qobject_cast<TaskListModel *>(backend.viewTasks())->count());
         const int shown = item(viewPane, "list")->property("count").toInt();
@@ -6395,7 +6422,7 @@ private slots:
         // The palette finds a view by its name.
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
-        QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
+        QTRY_VERIFY(paletteField->property("activeFocus").toBool());
         type(window, "wins");
         QCOMPARE(paletteList->property("count").toInt(), 1);
         QTest::keyClick(window, Qt::Key_Return);
@@ -6418,6 +6445,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_E);
         QTRY_VERIFY(viewEditor->property("opened").toBool());
         QCOMPARE(viewName->property("text").toString(), QString("Still to do"));
+        QVERIFY(item(viewContent, "viewStatus-active") && item(viewContent, "viewFlag-noDueDate"));
         QVERIFY(item(viewContent, "viewStatus-active")->property("on").toBool());
         QVERIFY(item(viewContent, "viewFlag-noDueDate")->property("on").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
@@ -6431,8 +6459,8 @@ private slots:
             QTest::keyClick(window, Qt::Key_J);
         QTest::keyClick(window, Qt::Key_D);
         QTRY_VERIFY(confirmDialog->property("opened").toBool());
-        QVERIFY(confirmDialog->findChild<QObject *>("confirmQuestion")->property("text").toString().contains("Still to do"));
-        QTRY_VERIFY(confirmDialog->findChild<QObject *>("confirmCancel")->property("activeFocus").toBool());
+        QVERIFY(confirmQuestion->property("text").toString().contains("Still to do"));
+        QTRY_VERIFY(confirmCancel->property("activeFocus").toBool());
         // Escape keeps it.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!confirmDialog->property("visible").toBool());
@@ -6459,13 +6487,17 @@ private slots:
         QVERIFY(!syncWord->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
-        QTRY_VERIFY(window->findChild<QObject *>("paletteField")->property("activeFocus").toBool());
+        QTRY_VERIFY(paletteField->property("activeFocus").toBool());
         type(window, "sign in to sync");
         QCOMPARE(paletteList->property("count").toInt(), 1);
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(settingsPanel->property("opened").toBool());
         auto *panel = settingsPanel->property("contentItem").value<QQuickItem *>();
         QVERIFY(panel);
+        // Its parts are all there from the start, shown or not.
+        for (const char *name : {"signIn-google", "signIn-github", "signInCancel", "signOut", "syncIntro",
+                                 "syncProblem", "syncAccount", "syncStatus", "syncNow"})
+            QVERIFY2(item(panel, name), name);
         // The dialog opens at its sync section, on the first way to sign in.
         QTRY_VERIFY(item(panel, "signIn-google")->property("activeFocus").toBool());
         QVERIFY(item(panel, "syncIntro")->property("text").toString().startsWith("Sync your tasks with GSD"));
@@ -6543,6 +6575,7 @@ private slots:
         QTRY_VERIFY(account->property("opened").toBool());
         auto *question = account->property("contentItem").value<QQuickItem *>();
         QVERIFY(question);
+        QVERIFY(item(question, "accountQuestion") && item(question, "accountCancel") && item(question, "accountKeep"));
         QCOMPARE(item(question, "accountQuestion")->property("text").toString(), QString("Different account"));
         // Cancel has the keyboard, and Escape is Cancel: signed out again,
         // with nothing changed.
