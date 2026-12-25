@@ -13,10 +13,16 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QMutex>
 #include <QRegularExpression>
+#include <QSemaphore>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThread>
+#include <QUrlQuery>
 #include <QtTest>
 
 #include "applink.h"
@@ -28,10 +34,12 @@
 #include "desktopnotifier.h"
 #include "filepicker.h"
 #include "notifier.h"
+#include "pocketbase.h"
 #include "recurrence.h"
 #include "reminder.h"
 #include "reminders.h"
 #include "shelfmodel.h"
+#include "syncauth.h"
 #include "syncengine.h"
 #include "syncports.h"
 #include "systemdwaketimer.h"
@@ -40,6 +48,7 @@
 #include "timetracking.h"
 #include "taskstore.h"
 #include "theme.h"
+#include "tokenstore.h"
 #include "translator.h"
 #include "waketimer.h"
 #include "wire.h"
@@ -363,6 +372,207 @@ struct SyncBench {
         return task;
     }
     void wait(int seconds) { clock = clock.addSecs(seconds); }
+};
+
+// A token shaped as the server's are: three parts, the middle one saying
+// whose it is and when it ends. The last part tells two tokens apart.
+QString makeJwt(const QString &userId, const QDateTime &expires, const QString &mark = "sig") {
+    auto part = [](const QJsonObject &object) {
+        return QString::fromLatin1(QJsonDocument(object).toJson(QJsonDocument::Compact)
+                                       .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+    };
+    return part({{"alg", "HS256"}}) + "." + part({{"id", userId}, {"exp", expires.toSecsSinceEpoch()}, {"type", "auth"}}) + "."
+           + mark;
+}
+
+struct StubRequest {
+    QByteArray verb;
+    QString path;
+    QUrlQuery query;
+    QByteArray authorization;
+    QByteArray contentType;
+    QByteArray body;
+    QJsonObject json() const { return QJsonDocument::fromJson(body).object(); }
+};
+
+struct StubResponse {
+    int status = 200;
+    QByteArray body = "{}";
+};
+
+// An HTTP server on this machine alone, on a thread of its own, since the
+// client under test blocks the thread that calls it. No request of a test
+// leaves the machine.
+class StubServer : public QThread {
+public:
+    using Handler = std::function<StubResponse(const StubRequest &)>;
+
+    explicit StubServer(Handler handler) : m_handler(std::move(handler)) {
+        start();
+        m_ready.acquire();
+    }
+    ~StubServer() override {
+        quit();
+        wait();
+    }
+    QString url() const { return QString("http://127.0.0.1:%1").arg(m_port); }
+    QList<StubRequest> requests() {
+        QMutexLocker lock(&m_mutex);
+        return m_requests;
+    }
+    void forget() {
+        QMutexLocker lock(&m_mutex);
+        m_requests.clear();
+    }
+
+protected:
+    void run() override {
+        QTcpServer server;
+        server.listen(QHostAddress::LocalHost, 0);
+        m_port = server.serverPort();
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+            while (QTcpSocket *socket = server.nextPendingConnection()) {
+                auto buffer = std::make_shared<QByteArray>();
+                auto answered = std::make_shared<bool>(false);
+                QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+                QObject::connect(socket, &QTcpSocket::readyRead, socket, [this, socket, buffer, answered] {
+                    buffer->append(socket->readAll());
+                    const qsizetype head = buffer->indexOf("\r\n\r\n");
+                    if (head < 0 || *answered)
+                        return;
+                    const QList<QByteArray> lines = buffer->left(head).split('\n');
+                    StubRequest request;
+                    qsizetype length = 0;
+                    for (qsizetype i = 1; i < lines.size(); ++i) {
+                        const qsizetype colon = lines[i].indexOf(':');
+                        const QByteArray name = lines[i].left(colon).trimmed().toLower();
+                        const QByteArray value = lines[i].mid(colon + 1).trimmed();
+                        if (name == "content-length")
+                            length = value.toLongLong();
+                        else if (name == "authorization")
+                            request.authorization = value;
+                        else if (name == "content-type")
+                            request.contentType = value;
+                    }
+                    if (buffer->size() < head + 4 + length)
+                        return;
+                    *answered = true;
+                    const QList<QByteArray> first = lines[0].trimmed().split(' ');
+                    request.verb = first.value(0);
+                    const QUrl target = QUrl::fromEncoded(first.value(1));
+                    request.path = target.path();
+                    request.query = QUrlQuery(target);
+                    request.body = buffer->mid(head + 4, length);
+                    {
+                        QMutexLocker lock(&m_mutex);
+                        m_requests << request;
+                    }
+                    const StubResponse response = m_handler(request);
+                    socket->write("HTTP/1.1 " + QByteArray::number(response.status) + " Stub\r\nContent-Type: application/json\r\n"
+                                  "Content-Length: " + QByteArray::number(response.body.size()) + "\r\nConnection: close\r\n\r\n"
+                                  + response.body);
+                    socket->disconnectFromHost();
+                });
+            }
+        });
+        m_ready.release();
+        exec();
+    }
+
+private:
+    Handler m_handler;
+    QSemaphore m_ready;
+    quint16 m_port = 0;
+    QMutex m_mutex;
+    QList<StubRequest> m_requests;
+};
+
+// The stand-in server behind real HTTP: the routes the sync and the
+// sign-in use, answering as the GSD server does.
+struct PocketBaseStub {
+    QMutex mutex;
+    FakeServer server;
+    QStringList accepted; // the tokens it takes for the owner's
+    QString email = "someone@example.com";
+    QString state = "state-1";
+    QDateTime now = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+    int issued = 0;
+    int refreshes = 0;
+    int holdMs = 0; // how long each answer is kept back
+
+    QString issue() {
+        const QString token = makeJwt(server.owner, now.addDays(14), QString("issue%1").arg(++issued));
+        accepted << token;
+        return token;
+    }
+    QByteArray auth(const QString &token) {
+        return QJsonDocument(QJsonObject{{"token", token}, {"record", QJsonObject{{"id", server.owner}, {"email", email}}}})
+            .toJson(QJsonDocument::Compact);
+    }
+    StubResponse handle(const StubRequest &request) {
+        if (holdMs > 0)
+            QThread::msleep(static_cast<unsigned long>(holdMs));
+        QMutexLocker lock(&mutex);
+        const bool known = accepted.contains(QString::fromUtf8(request.authorization));
+        server.guest = !known;
+        try {
+            if (request.path == "/api/collections/users/auth-methods")
+                return {200, QJsonDocument(QJsonObject{{"oauth2", QJsonObject{{"providers", QJsonArray{QJsonObject{
+                    {"name", "google"}, {"displayName", "Google"}, {"state", state},
+                    {"authURL", "https://accounts.example/o/auth?client_id=abc&state=" + state + "&redirect_uri="},
+                    {"codeVerifier", "verifier-1"}, {"codeChallenge", "challenge-1"}, {"codeChallengeMethod", "S256"}}}}}}})
+                                 .toJson(QJsonDocument::Compact)};
+            if (request.path == "/api/collections/users/auth-with-oauth2") {
+                const QJsonObject body = request.json();
+                if (body.value("provider") != "google" || body.value("code") != "good-code"
+                    || body.value("codeVerifier") != "verifier-1"
+                    || body.value("redirectURL") != "https://api.vinny.io/ios-oauth-redirect/")
+                    return {400, "{\"message\":\"Failed to authenticate.\"}"};
+                return {200, auth(issue())};
+            }
+            if (request.path == "/api/collections/users/auth-refresh") {
+                if (!known)
+                    return {401, "{}"};
+                ++refreshes;
+                return {200, auth(issue())};
+            }
+            if (request.path == "/api/collections/tasks/records" && request.verb == "GET") {
+                const QString filter = request.query.queryItemValue("filter", QUrl::FullyDecoded);
+                const TaskListPage page = server.listTasks(request.query.queryItemValue("page").toInt(), filter.section('"', 1, 1));
+                QJsonArray items;
+                for (const QJsonObject &item : page.items)
+                    items << item;
+                return {200, QJsonDocument(QJsonObject{{"page", page.page}, {"perPage", 200}, {"totalPages", page.totalPages},
+                                                       {"totalItems", page.totalItems}, {"items", items}})
+                                 .toJson(QJsonDocument::Compact)};
+            }
+            if (request.path == "/api/collections/tasks/records" && request.verb == "POST")
+                return {200, QJsonDocument(server.createTask(request.json())).toJson(QJsonDocument::Compact)};
+            if (request.path.startsWith("/api/gsd/tasks/")) {
+                const QString recordId = request.path.section('/', -1);
+                const QString expected = request.json().value("expected_version").toString();
+                if (request.verb == "PATCH")
+                    server.updateTaskGuarded(recordId, expected, request.json().value("data").toObject());
+                else if (request.verb == "DELETE")
+                    server.deleteTaskGuarded(recordId, expected);
+                else
+                    return {405, "{}"};
+                return {200, "{}"};
+            }
+        } catch (const RateLimited &) {
+            return {429, "{}"};
+        } catch (const VersionConflict &) {
+            return {412, "{}"};
+        } catch (const Unauthorized &refused) {
+            return {refused.code, "{}"};
+        } catch (const HttpError &failure) {
+            return {failure.code, "{}"};
+        }
+        return {404, "{}"};
+    }
+    StubServer::Handler handler() {
+        return [this](const StubRequest &request) { return handle(request); };
+    }
 };
 
 struct English {
@@ -3646,6 +3856,284 @@ private slots:
         QCOMPARE(b.store.pullContractVersion(), 4);
         // The cursor did not move back for it.
         QVERIFY(b.store.syncCursor() >= cursor);
+    }
+
+    void theServerIsAskedAsItExpects() {
+        QMutex mutex;
+        StubResponse next;
+        StubServer stub([&](const StubRequest &) {
+            QMutexLocker lock(&mutex);
+            return next;
+        });
+        auto answer = [&](int status, const QByteArray &body) {
+            QMutexLocker lock(&mutex);
+            next = {status, body};
+        };
+        QString token = "the-raw-token";
+        PocketBaseApi api(stub.url(), [&] { return token; });
+
+        // A listing: the page, 200 to a page, oldest write first, from the cursor on.
+        answer(200, "{\"page\":2,\"perPage\":200,\"totalPages\":3,\"totalItems\":401,\"items\":["
+                    "{\"id\":\"rec1\",\"task_id\":\"task-000000000000001\",\"title\":\"One\",\"updated\":\"2026-12-24 11:00:01.000Z\"},"
+                    "{\"id\":\"rec2\",\"title\":\"No task id\"}]}");
+        const TaskListPage page = api.listTasks(2, "2026-12-01 00:00:00.000Z");
+        QCOMPARE(page.page, 2);
+        QCOMPARE(page.totalPages, 3);
+        QCOMPARE(page.totalItems, 401);
+        // A record that does not read is left out, and still counted above.
+        QCOMPARE(page.items.size(), 1);
+        QCOMPARE(page.items.first().value("updated").toString(), QString("2026-12-24 11:00:01.000Z"));
+        StubRequest sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("GET"));
+        QCOMPARE(sent.path, QString("/api/collections/tasks/records"));
+        QCOMPARE(sent.query.queryItemValue("page"), QString("2"));
+        QCOMPARE(sent.query.queryItemValue("perPage"), QString("200"));
+        QCOMPARE(sent.query.queryItemValue("sort"), QString("updated,id"));
+        QCOMPARE(sent.query.queryItemValue("filter", QUrl::FullyDecoded), QString("updated >= \"2026-12-01 00:00:00.000Z\""));
+        // The token goes as it is.
+        QCOMPARE(sent.authorization, QByteArray("the-raw-token"));
+
+        // A new record goes without an id of its own; the server gives one.
+        answer(200, "{\"id\":\"rec9\",\"task_id\":\"task-000000000000002\",\"client_updated_at\":\"2026-12-24T12:00:00.000Z\"}");
+        const QJsonObject wire{{"id", "never-sent"}, {"task_id", "task-000000000000002"}, {"title", "Two"},
+                               {"client_updated_at", "2026-12-24T12:00:00.000Z"}, {"created", "x"}, {"updated", "y"}};
+        QCOMPARE(api.createTask(wire).value("id").toString(), QString("rec9"));
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("POST"));
+        QCOMPARE(sent.path, QString("/api/collections/tasks/records"));
+        QCOMPARE(sent.contentType, QByteArray("application/json"));
+        QVERIFY(!sent.json().contains("id"));
+        QCOMPARE(sent.json().value("title").toString(), QString("Two"));
+        // An answer that is no record is no success.
+        answer(200, "not json");
+        QVERIFY_THROWS_EXCEPTION(HttpError, api.createTask(wire));
+
+        // A change goes through the guarded route, with the version it
+        // expects to find and only the keys the server lets be written.
+        answer(200, "{}");
+        api.updateTaskGuarded("rec 9", "2026-12-24T11:00:00.000Z", wire);
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("PATCH"));
+        QCOMPARE(sent.path, QString("/api/gsd/tasks/rec 9"));
+        QCOMPARE(sent.json().value("expected_version").toString(), QString("2026-12-24T11:00:00.000Z"));
+        const QJsonObject data = sent.json().value("data").toObject();
+        QCOMPARE(data.value("task_id").toString(), QString("task-000000000000002"));
+        QVERIFY(!data.contains("id") && !data.contains("created") && !data.contains("updated"));
+        // And so does a delete, which says what it expects in a body.
+        api.deleteTaskGuarded("rec9", "2026-12-24T11:00:00.000Z");
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("DELETE"));
+        QCOMPARE(sent.path, QString("/api/gsd/tasks/rec9"));
+        QCOMPARE(sent.json().value("expected_version").toString(), QString("2026-12-24T11:00:00.000Z"));
+
+        // Each refusal is told apart, since each means something else.
+        answer(429, "{}");
+        QVERIFY_THROWS_EXCEPTION(RateLimited, api.listTasks(1, PbDates::epochCursor));
+        answer(412, "{}");
+        QVERIFY_THROWS_EXCEPTION(VersionConflict, api.deleteTaskGuarded("rec9", "v"));
+        for (const int status : {401, 403}) {
+            answer(status, "{}");
+            try {
+                api.listTasks(1, PbDates::epochCursor);
+                QFAIL("A refused request went through.");
+            } catch (const Unauthorized &refused) {
+                // Only the server refusing the token ends the session.
+                QCOMPARE(refused.endsSession(), status == 401);
+            }
+        }
+        answer(500, "{\"message\":\"Something went wrong.\"}");
+        try {
+            api.listTasks(1, PbDates::epochCursor);
+            QFAIL("A failed request went through.");
+        } catch (const HttpError &failure) {
+            QCOMPARE(failure.code, 500);
+            QVERIFY(QString::fromStdString(failure.what()).contains("Something went wrong."));
+        }
+
+        // Who the server takes this session for.
+        answer(200, "{\"token\":\"fresh\",\"record\":{\"id\":\"user1\",\"email\":\"someone@example.com\"}}");
+        api.confirmIdentity("user1");
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("POST"));
+        QCOMPARE(sent.path, QString("/api/collections/users/auth-refresh"));
+        QCOMPARE(sent.authorization, QByteArray("the-raw-token"));
+        QVERIFY_THROWS_EXCEPTION(IdentityMismatch, api.confirmIdentity("someone-else"));
+
+        // What is asked before there is a sign-in carries no token, and
+        // with none held, none is sent.
+        answer(200, "{\"oauth2\":{\"providers\":[{\"name\":\"github\",\"displayName\":\"GitHub\",\"state\":\"s\","
+                    "\"authURL\":\"https://example.com/auth?redirect_uri=\",\"codeVerifier\":\"v\"},{\"displayName\":\"Nameless\"}]}}");
+        const QList<OAuthProvider> providers = api.authMethods();
+        QCOMPARE(providers.size(), 1);
+        QCOMPARE(providers.first().name, QString("github"));
+        QCOMPARE(providers.first().codeVerifier, QString("v"));
+        QVERIFY(stub.requests().last().authorization.isEmpty());
+        token.clear();
+        answer(200, "{\"items\":[]}");
+        api.listTasks(1, PbDates::epochCursor);
+        QVERIFY(stub.requests().last().authorization.isEmpty());
+
+        // With no server there, the network is what failed.
+        PocketBaseApi nowhere("http://127.0.0.1:1", [] { return QString(); });
+        QVERIFY_THROWS_EXCEPTION(NetworkError, nowhere.listTasks(1, PbDates::epochCursor));
+    }
+
+    void aSignInIsMadeKeptAndRefreshed() {
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        QDateTime clock = pocketbase.now;
+        SyncSession session;
+        MemoryTokenStore tokens;
+        PocketBaseApi api(stub.url(), [&] { return session.token(); });
+        SyncAuth auth(api, tokens, session, [&] { return clock; });
+
+        // A token says whose it is and when it ends, or it is no token.
+        const QString sample = makeJwt("user1", clock.addDays(14));
+        QCOMPARE(Jwt::decode(sample)->userId, QString("user1"));
+        QCOMPARE(Jwt::decode(sample)->expiresAt, clock.addDays(14));
+        QVERIFY(!Jwt::decode("").has_value() && !Jwt::decode("a.b").has_value() && !Jwt::decode("a.b.c").has_value());
+        QVERIFY(session.ownerId().isEmpty());
+
+        // The server says where the browser should go, and the address of
+        // the page that brings the person back is added to it.
+        QVERIFY_THROWS_EXCEPTION(AuthError, auth.begin("myspace"));
+        QVERIFY(!auth.pending());
+        const QUrl page = auth.begin("google");
+        QCOMPARE(page.toString(QUrl::FullyEncoded),
+                 QString("https://accounts.example/o/auth?client_id=abc&state=state-1"
+                         "&redirect_uri=https%3A%2F%2Fapi.vinny.io%2Fios-oauth-redirect%2F"));
+        QVERIFY(auth.pending());
+
+        // A return that this sign-in did not start is refused, and so is
+        // one with no code; neither reaches the server.
+        stub.forget();
+        QVERIFY_THROWS_EXCEPTION(AuthError, auth.complete(QUrl("gsd://oauth-callback?code=good-code&state=someone-elses")));
+        QVERIFY_THROWS_EXCEPTION(AuthError, auth.complete(QUrl("gsd://oauth-callback?state=state-1")));
+        QVERIFY(stub.requests().isEmpty());
+        QVERIFY(session.token().isEmpty());
+        // A code the server does not take leaves the person signed out.
+        auth.begin("google");
+        QVERIFY_THROWS_EXCEPTION(HttpError, auth.complete(QUrl("gsd://oauth-callback?code=bad-code&state=state-1")));
+        QVERIFY(session.token().isEmpty() && tokens.load().isEmpty());
+
+        // The real return trades its code for a token, which is kept.
+        auth.begin("google");
+        const AuthResult signedIn = auth.complete(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        QCOMPARE(signedIn.userId, QString("user1"));
+        QCOMPARE(signedIn.email, QString("someone@example.com"));
+        QCOMPARE(session.ownerId(), QString("user1"));
+        QCOMPARE(tokens.load(), session.token());
+        QVERIFY(!auth.pending());
+        const StubRequest trade = stub.requests().last();
+        QCOMPARE(trade.json().value("codeVerifier").toString(), QString("verifier-1"));
+        QVERIFY(trade.authorization.isEmpty());
+
+        // With more than a week to go the token is left alone.
+        const QString first = session.token();
+        stub.forget();
+        auth.ensureFreshToken();
+        QVERIFY(stub.requests().isEmpty());
+        // Within the week it is traded for a new one, which is kept.
+        clock = clock.addDays(8);
+        auth.ensureFreshToken();
+        QVERIFY(session.token() != first);
+        QCOMPARE(tokens.load(), session.token());
+        QCOMPARE(pocketbase.refreshes, 1);
+        // The next run starts signed in, from what was kept.
+        SyncSession later;
+        SyncAuth again(api, tokens, later, [&] { return clock; });
+        again.load();
+        QCOMPARE(later.token(), session.token());
+
+        // A server that cannot be reached, or is unwell, ends no session.
+        const QString second = session.token();
+        clock = clock.addDays(8);
+        {
+            PocketBaseApi nowhere("http://127.0.0.1:1", [&] { return session.token(); });
+            SyncAuth offline(nowhere, tokens, session, [&] { return clock; });
+            offline.ensureFreshToken();
+            QCOMPARE(session.token(), second);
+        }
+        // The server refusing the token does.
+        pocketbase.accepted.clear();
+        auth.ensureFreshToken();
+        QVERIFY(session.token().isEmpty() && tokens.load().isEmpty());
+
+        // An answer that comes late changes nothing: the token it was for
+        // is no longer the one held.
+        session.set("newer");
+        QVERIFY(!session.replaceIf("older", "late"));
+        QCOMPARE(session.token(), QString("newer"));
+        // Signing out forgets the token, here and where it was kept.
+        tokens.save(sample);
+        session.set(sample);
+        auth.signOut();
+        QVERIFY(session.token().isEmpty() && tokens.load().isEmpty());
+        // What was kept and is no token is not taken for a sign-in.
+        tokens.save("garbage");
+        again.load();
+        QCOMPARE(later.token(), second);
+        SyncSession empty;
+        SyncAuth fresh(api, tokens, empty, [&] { return clock; });
+        fresh.load();
+        QVERIFY(empty.token().isEmpty());
+    }
+
+    void theTokenIsKeptInTheKeyring() {
+        QTemporaryDir dir;
+        // A keyring's tool that keeps its one secret in a file beside it,
+        // and notes how it was called.
+        const QString tool = dir.filePath("secret-tool");
+        {
+            QFile script(tool);
+            QVERIFY(script.open(QIODevice::WriteOnly));
+            script.write("#!/bin/sh\n"
+                         "here=$(dirname \"$0\")\n"
+                         "echo \"$@\" >> \"$here/calls\"\n"
+                         "[ -f \"$here/broken\" ] && exit 1\n"
+                         "case \"$1\" in\n"
+                         "  store) cat > \"$here/secret\" ;;\n"
+                         "  lookup) [ -f \"$here/secret\" ] && cat \"$here/secret\" || exit 1 ;;\n"
+                         "  clear) rm -f \"$here/secret\" ;;\n"
+                         "esac\n");
+            script.close();
+            QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        }
+        const QString file = dir.filePath("state/sync-token");
+        KeyringTokenStore keyring(file, tool);
+        QCOMPARE(keyring.load(), QString());
+        QVERIFY(keyring.save("a.secret.token"));
+        QCOMPARE(read(dir.filePath("secret")), QByteArray("a.secret.token"));
+        QCOMPARE(keyring.load(), QString("a.secret.token"));
+        // With a keyring to hold it, no file is written, and the token is
+        // never an argument, where another program could read it.
+        QVERIFY(!QFile::exists(file));
+        const QByteArray calls = read(dir.filePath("calls"));
+        QVERIFY(calls.contains("store --label=GSD sync application com.gsdtaskmanager.gsd purpose sync"));
+        QVERIFY(calls.contains("lookup application com.gsdtaskmanager.gsd purpose sync"));
+        QVERIFY(!calls.contains("a.secret.token"));
+        keyring.clear();
+        QCOMPARE(keyring.load(), QString());
+
+        // With no keyring that answers, the token is kept in a file that
+        // only its owner can read.
+        QVERIFY(QFile(dir.filePath("broken")).open(QIODevice::WriteOnly));
+        for (const QString &program : {tool, dir.filePath("no-such-tool")}) {
+            KeyringTokenStore fallback(file, program);
+            QVERIFY(fallback.save("b.secret.token"));
+            QCOMPARE(QFile::permissions(file), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser | QFileDevice::WriteUser);
+            QCOMPARE(fallback.load(), QString("b.secret.token"));
+            fallback.clear();
+            QVERIFY(!QFile::exists(file));
+            QCOMPARE(fallback.load(), QString());
+        }
+        // Once the keyring answers again, the token moves into it.
+        KeyringTokenStore fallback(file, tool);
+        QVERIFY(fallback.save("c.secret.token"));
+        QVERIFY(QFile::exists(file));
+        QVERIFY(QFile::remove(dir.filePath("broken")));
+        QVERIFY(keyring.save("c.secret.token"));
+        QVERIFY(!QFile::exists(file));
     }
 
     void anEstimateIsMinutesUpToAWeek() {
