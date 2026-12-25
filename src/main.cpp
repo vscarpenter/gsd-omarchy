@@ -37,11 +37,18 @@ int main(int argc, char *argv[]) {
     // window and may be started before there is a display to show one on,
     // so it is given none, before Qt goes looking.
     const bool reminding = argc > 1 && qstrcmp(argv[1], "remind") == 0;
-    if (reminding)
+    // Asking for the version or the help is answered in the terminal, so
+    // it needs no display either: a build machine has none.
+    bool telling = false;
+    for (int i = 1; i < argc && qstrcmp(argv[i], "--") != 0; ++i) {
+        for (const char *word : {"--version", "-v", "--help", "-h", "--help-all"})
+            telling = telling || qstrcmp(argv[i], word) == 0;
+    }
+    if (reminding || telling)
         qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     app.setApplicationName("gsd");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion(QStringLiteral(GSD_VERSION));
 
     // Matches the window to gsd.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
