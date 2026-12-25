@@ -890,9 +890,10 @@ private slots:
             // An id is in one place only: the archived one cannot be added again.
             QVERIFY(!store.add(taskOf(done, "Again")).has_value());
 
-            // Back as it was, to the timestamp.
+            // Back as it was, but for a new stamp, by which the other apps
+            // see that it returned.
             QVERIFY(store.unarchive(done));
-            QCOMPARE(store.task(done)->updatedAt, finished.updatedAt);
+            QCOMPARE(store.task(done)->updatedAt, clock);
             QCOMPARE(store.task(done)->completedAt, finished.completedAt);
             QVERIFY(store.archived().isEmpty());
             QVERIFY(!store.unarchive(done));
@@ -2652,6 +2653,255 @@ private slots:
         QVERIFY(store.customViews().isEmpty());
         QCOMPARE(backend.viewId(), QString());
         QCOMPARE(backend.views().size(), 9);
+    }
+
+    void everyChangeQueuesItsSyncOperation() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T09:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        store.setTimeZone(QTimeZone::UTC);
+        auto ops = [&](const QString &id) {
+            QStringList found;
+            for (const QueueItem &item : store.pendingQueue())
+                if (item.taskId == id)
+                    found << (item.op == QueueItem::Op::Create   ? "create"
+                              : item.op == QueueItem::Op::Delete ? "delete"
+                                                                 : "update");
+            return found;
+        };
+        auto queued = [&](const QString &id) {
+            QList<QueueItem> found;
+            for (const QueueItem &item : store.pendingQueue())
+                if (item.taskId == id)
+                    found << item;
+            return found;
+        };
+        Task draft;
+        draft.title = "Write the report";
+        draft.recurrence = "weekly";
+        draft.dueDate = QDateTime::fromString("2026-12-25T09:00:00.000Z", Qt::ISODateWithMs);
+        const Task made = *store.add(draft);
+
+        // A new task waits to be created, with the task as it is.
+        QCOMPARE(ops(made.id), QStringList{"create"});
+        QCOMPARE(queued(made.id).first().payload->title, QString("Write the report"));
+        QCOMPARE(queued(made.id).first().timestamp, made.updatedAt.toMSecsSinceEpoch());
+        // An edit takes the place of the write that waited: the newest holds all of it.
+        Task edited = made;
+        edited.title = "Write the long report";
+        QVERIFY(store.update(edited).has_value());
+        QCOMPARE(ops(made.id), QStringList{"update"});
+        QCOMPARE(queued(made.id).first().payload->title, QString("Write the long report"));
+        QVERIFY(store.setQuadrant(made.id, Quadrant::DoFirst).has_value());
+        QVERIFY(store.startTimer(made.id).has_value());
+        QVERIFY(store.stopTimer(made.id).has_value());
+        QVERIFY(store.snooze(made.id, clock.addSecs(3600)).has_value());
+        QCOMPARE(ops(made.id), QStringList{"update"});
+        QVERIFY(queued(made.id).first().payload->snoozedUntil.isValid());
+        // Noting that a reminder was shown is this device's own business.
+        const qint64 before = queued(made.id).first().id;
+        QVERIFY(store.markReminderSent(made.id));
+        QCOMPARE(queued(made.id).first().id, before);
+
+        // Completing a task that repeats queues both it and the next one.
+        std::optional<Task> next;
+        QVERIFY(store.setCompleted(made.id, true, &next).has_value());
+        QVERIFY(next.has_value());
+        QCOMPARE(ops(made.id), QStringList{"update"});
+        QCOMPARE(ops(next->id), QStringList{"create"});
+
+        // Archiving deletes the server's copy: the delete carries the task
+        // as archived and replaces what waited. Back out, it is created anew.
+        QCOMPARE(store.archive({made.id}), QStringList{made.id});
+        QCOMPARE(ops(made.id), QStringList{"delete"});
+        QCOMPARE(queued(made.id).first().payload->id, made.id);
+        QVERIFY(store.unarchive(made.id));
+        QCOMPARE(ops(made.id), (QStringList{"delete", "create"}));
+        QCOMPARE(queued(made.id).last().payload->updatedAt, clock);
+
+        // The trash keeps what waited and adds a plain delete; a task that
+        // waited for the deleted one is freed, and that is sent too.
+        Task waiting;
+        waiting.title = "Send the report";
+        waiting.dependencies = {next->id};
+        const Task dependent = *store.add(waiting);
+        QVERIFY(store.remove(next->id));
+        QCOMPARE(ops(next->id), (QStringList{"create", "delete"}));
+        QVERIFY(!queued(next->id).last().payload.has_value());
+        QCOMPARE(ops(dependent.id), QStringList{"update"});
+        QVERIFY(queued(dependent.id).first().payload->dependencies.isEmpty());
+        // Restored, its delete no longer waits.
+        QVERIFY(store.restore(next->id));
+        QCOMPARE(ops(next->id), QStringList{"create"});
+
+        // What is deleted for good was never on the server as that.
+        QVERIFY(store.remove(dependent.id));
+        const qsizetype rows = store.pendingQueue().size();
+        QVERIFY(store.deleteTrashed(dependent.id));
+        QCOMPARE(store.pendingQueue().size(), rows);
+
+        // A Merge sends each task it brings; a Replace deletes each task it
+        // removes, with what waited for it, and sends what is new.
+        const BackupImport web = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/web-backup-2.1.0.json")),
+                                                  importTime);
+        bool applied = false;
+        store.importBackup(web, false, &applied);
+        QVERIFY(applied);
+        for (const Task &task : web.backup.tasks)
+            QCOMPARE(ops(task.id), QStringList{"update"});
+        const QStringList kept = ops(next->id);
+        store.importBackup(web, true, &applied);
+        QVERIFY(applied);
+        QCOMPARE(ops(next->id), QStringList{"delete"});
+        QVERIFY(!queued(next->id).first().payload.has_value());
+        QCOMPARE(ops(made.id), QStringList{"delete"});
+        QVERIFY(kept != ops(next->id));
+
+        // Five failures set an item aside; asked again, it starts over.
+        const QueueItem first = store.pendingQueue().first();
+        for (int i = 1; i <= 5; ++i)
+            store.bumpQueueRetry(first.id, "HTTP 500", 1000 * i, i == 5);
+        QCOMPARE(store.failedQueue().size(), 1);
+        QCOMPARE(store.failedQueue().first().retryCount, 5);
+        QCOMPARE(store.failedQueue().first().lastError, QString("HTTP 500"));
+        QCOMPARE(store.failedQueue().first().lastAttemptAt, 5000);
+        store.requeueFailed();
+        QVERIFY(store.failedQueue().isEmpty());
+        QCOMPARE(store.pendingQueue().first().retryCount, 0);
+        QCOMPARE(store.pendingQueue().first().lastAttemptAt, 0);
+        store.markQueueItemDone(first.id);
+        QVERIFY(store.pendingQueue().first().id != first.id);
+
+        // A sign-in drops the deletes that waited, and names the plain ones.
+        const QStringList dropped = store.dropQueuedDeletes();
+        QVERIFY(dropped.contains(next->id) && dropped.contains(made.id));
+        for (const QueueItem &item : store.pendingQueue())
+            QVERIFY(item.op != QueueItem::Op::Delete);
+    }
+
+    void tasksFromBeforeTheSyncAreQueuedOnce() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("gsd.sqlite");
+        {
+            // A store as the version before made it: no queue yet.
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "old-store");
+            db.setDatabaseName(path);
+            QVERIFY(db.open());
+            QSqlQuery query(db);
+            QVERIFY(query.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL)"));
+            QVERIFY(query.exec("CREATE TABLE deleted_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
+                               "deleted_at INTEGER NOT NULL)"));
+            QVERIFY(query.exec("CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"));
+            QVERIFY(query.exec("CREATE TABLE archived_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
+                               "archived_at INTEGER NOT NULL)"));
+            Task old;
+            old.id = "from-before-the-sync1";
+            old.title = "Made before";
+            old.createdAt = old.updatedAt = importTime;
+            query.prepare("INSERT INTO tasks (id, body) VALUES (?, ?)");
+            query.addBindValue(old.id);
+            query.addBindValue(QString::fromUtf8(QJsonDocument(old.toJson()).toJson(QJsonDocument::Compact)));
+            QVERIFY(query.exec());
+            QVERIFY(query.exec("PRAGMA user_version = 2"));
+            query.finish();
+            db.close();
+        }
+        QSqlDatabase::removeDatabase("old-store");
+        for (int opened = 0; opened < 2; ++opened) {
+            TaskStore store(path);
+            QCOMPARE(store.tasks().size(), 1);
+            // Its place in the queue, as it is stored, and only the once.
+            QCOMPARE(store.pendingQueue().size(), 1);
+            QCOMPARE(store.pendingQueue().first().taskId, QString("from-before-the-sync1"));
+            QCOMPARE(store.pendingQueue().first().payload->updatedAt, importTime);
+            // The device has one id, and keeps it.
+            const QString device = store.deviceId();
+            QVERIFY(!device.isEmpty());
+            QCOMPARE(store.deviceId(), device);
+        }
+    }
+
+    void theSyncWritesWithoutQueuing() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T09:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        int changes = 0;
+        QStringList remote;
+        connect(&store, &TaskStore::changed, this, [&] { ++changes; });
+        connect(&store, &TaskStore::remoteChanged, this, [&](const QStringList &ids) { remote = ids; });
+        Task wire;
+        wire.id = "remote-task-000000001";
+        wire.title = "From the phone";
+        wire.createdAt = wire.updatedAt = QDateTime::fromString("2026-12-20T09:00:00.123Z", Qt::ISODateWithMs);
+
+        // A task from the server lands as it came: no new stamp, nothing
+        // queued, and nothing said until the run says so.
+        QVERIFY(store.upsertFromRemote(wire));
+        QCOMPARE(store.task(wire.id)->updatedAt, wire.updatedAt);
+        QVERIFY(store.pendingQueue().isEmpty());
+        QCOMPARE(changes, 0);
+        store.announceRemote({wire.id});
+        QCOMPARE(changes, 1);
+        QCOMPARE(remote, QStringList{wire.id});
+
+        // Its stamp moves only while it still holds the one that was sent.
+        const qint64 stamp = wire.updatedAt.toMSecsSinceEpoch();
+        QVERIFY(!store.restampIfUnchanged(wire.id, stamp - 1, stamp + 1));
+        QVERIFY(store.restampIfUnchanged(wire.id, stamp, stamp + 1));
+        QCOMPARE(store.task(wire.id)->updatedAt.toMSecsSinceEpoch(), stamp + 1);
+        QVERIFY(store.pendingQueue().isEmpty());
+
+        // A delete from the server leaves a task whose change still waits.
+        QVERIFY(store.enqueueUpdate(*store.task(wire.id)));
+        QVERIFY(!store.deleteFromRemote(wire.id));
+        QVERIFY(!store.abandonToTrash(wire.id, 5000));
+        QVERIFY(store.task(wire.id).has_value());
+        // Given up on, the task goes to the trash, where it can be had back,
+        // and its place in the queue goes.
+        const QueueItem waiting = store.pendingQueue().first();
+        store.bumpQueueRetry(waiting.id, "HTTP 400", 1000, true);
+        QVERIFY(store.abandonToTrash(wire.id, 5000));
+        QVERIFY(!store.task(wire.id).has_value());
+        QCOMPARE(store.tombstoneAtMs(wire.id), std::optional<qint64>(5000));
+        QCOMPARE(store.buriedTask(wire.id)->title, QString("From the phone"));
+        QVERIFY(!store.isArchived(wire.id));
+        QVERIFY(store.failedQueue().isEmpty());
+        // A newer edit elsewhere brings it back over the tombstone.
+        QVERIFY(store.removeTombstone(wire.id));
+        QVERIFY(!store.tombstoneAtMs(wire.id).has_value());
+        QVERIFY(store.upsertFromRemote(wire));
+        QVERIFY(store.deleteFromRemote(wire.id));
+        QVERIFY(store.tasks().isEmpty() && store.trashed().isEmpty());
+
+        // What a run remembers between runs.
+        QCOMPARE(store.syncCursor(), QString());
+        store.setSyncCursor("2026-12-24 09:00:00.000Z");
+        store.setPullContractVersion(4);
+        store.setSyncOwner("user1");
+        store.rememberResurrectOnSight({"a", "b"});
+        store.rememberResurrectOnSight({"b", "c"});
+        store.forgetResurrectOnSight({"a"});
+        QCOMPARE(store.resurrectOnSight(), (QStringList{"b", "c"}));
+        QCOMPARE(store.pullContractVersion(), 4);
+        for (int i = 0; i < 503; ++i) {
+            SyncHistoryEntry entry;
+            entry.timestamp = i;
+            entry.status = "success";
+            entry.pulledCount = i;
+            entry.triggeredBy = "auto";
+            store.insertHistory(entry);
+        }
+        QCOMPARE(store.history(1000).size(), 500);
+        QCOMPARE(store.history().size(), 50);
+        QCOMPARE(store.history().first().pulledCount, 502);
+
+        // Starting afresh takes the tasks, the queue and the cursor, and
+        // leaves the owner and the device's id.
+        QVERIFY(store.upsertFromRemote(wire));
+        QVERIFY(store.enqueueUpdate(wire));
+        QVERIFY(store.eraseTasks());
+        QVERIFY(store.tasks().isEmpty() && store.pendingQueue().isEmpty());
+        QCOMPARE(store.syncCursor(), QString());
+        QVERIFY(store.resurrectOnSight().isEmpty());
+        QCOMPARE(store.syncOwner(), QString("user1"));
     }
 
     void anEstimateIsMinutesUpToAWeek() {

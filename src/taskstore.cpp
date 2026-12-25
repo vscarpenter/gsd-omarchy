@@ -1,5 +1,6 @@
 #include "taskstore.h"
 
+#include <QHash>
 #include "timetracking.h"
 
 #include <QJsonArray>
@@ -97,7 +98,7 @@ bool TaskStore::migrate() {
     const int current = version.value(0).toInt();
     version.finish();
     // A file written by a newer GSD may hold what this one would misread.
-    if (current > 2) {
+    if (current > 3) {
         fail(QStringLiteral("This data was written by a newer version of GSD"));
         return false;
     }
@@ -115,6 +116,22 @@ bool TaskStore::migrate() {
         && !(run(QStringLiteral("CREATE TABLE archived_tasks (id TEXT PRIMARY KEY NOT NULL, body TEXT NOT NULL, "
                                 "archived_at INTEGER NOT NULL)"))
              && run(QStringLiteral("PRAGMA user_version = 2"))))
+        return false;
+    // Version 3 adds what the sync keeps: the changes that wait to be
+    // sent, and what each run did. The tasks already here each get a place
+    // in the queue, as they are, so that a first sign-in uploads them.
+    if (current < 3
+        && !(run(QStringLiteral("CREATE TABLE sync_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, "
+                                "operation TEXT NOT NULL, timestamp INTEGER NOT NULL, "
+                                "retry_count INTEGER NOT NULL DEFAULT 0, payload TEXT, "
+                                "status TEXT NOT NULL DEFAULT 'pending', last_error TEXT, last_attempt_at INTEGER, "
+                                "failed_at INTEGER)"))
+             && run(QStringLiteral("CREATE TABLE sync_history (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                   "timestamp INTEGER NOT NULL, body TEXT NOT NULL)"))
+             && run(QStringLiteral("INSERT INTO sync_queue (task_id, operation, timestamp, payload) "
+                                   "SELECT id, 'update', ?, body FROM tasks"),
+                    {QDateTime::currentMSecsSinceEpoch()})
+             && run(QStringLiteral("PRAGMA user_version = 3"))))
         return false;
     return true;
 }
@@ -195,7 +212,7 @@ std::optional<Task> TaskStore::add(Task task) {
     for (const ArchivedTask &archived : m_archive)
         if (archived.task.id == task.id)
             return std::nullopt;
-    if (!TaskValidator::problem(task).isEmpty() || !write(task))
+    if (!TaskValidator::problem(task).isEmpty() || !save(task, QueueItem::Op::Create))
         return std::nullopt;
     m_tasks << task;
     emit changed();
@@ -215,7 +232,7 @@ std::optional<Task> TaskStore::update(Task task) {
             task.notifyBefore = m_reminders.defaultReminder;
         task.createdAt = existing.createdAt;
         task.updatedAt = currentTime();
-        if (!TaskValidator::problem(task).isEmpty() || !write(task))
+        if (!TaskValidator::problem(task).isEmpty() || !save(task, QueueItem::Op::Update))
             return std::nullopt;
         existing = task;
         emit changed();
@@ -250,7 +267,10 @@ std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed, s
         fail(db.lastError().text());
         return std::nullopt;
     }
-    if (!write(*current) || (following && !write(*following)) || !db.commit()) {
+    m_inTransaction = true;
+    const bool landed = save(*current, QueueItem::Op::Update) && (!following || save(*following, QueueItem::Op::Create));
+    m_inTransaction = false;
+    if (!landed || !db.commit()) {
         db.rollback();
         return std::nullopt;
     }
@@ -274,7 +294,7 @@ std::optional<Task> TaskStore::setQuadrant(const QString &id, Quadrant quadrant)
     current->urgent = quadrantUrgent(quadrant);
     current->important = quadrantImportant(quadrant);
     current->updatedAt = currentTime();
-    if (!write(*current))
+    if (!save(*current, QueueItem::Op::Update))
         return std::nullopt;
     for (Task &existing : m_tasks)
         if (existing.id == id)
@@ -306,8 +326,13 @@ bool TaskStore::remove(const QString &id) {
         released << freed;
     }
     bool ok = true;
+    m_inTransaction = true;
     for (const Task &freed : released)
-        ok = ok && write(freed);
+        ok = ok && save(freed, QueueItem::Op::Update);
+    m_inTransaction = false;
+    // The trash keeps the task's waiting changes: should the delete never
+    // be sent, as after a sign-in, they still upload what was edited.
+    ok = ok && enqueue(id, QueueItem::Op::Delete, nullptr, deletedAt.toMSecsSinceEpoch());
     if (!ok || !run(QStringLiteral("INSERT INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?)"),
                     {id, QString::fromUtf8(encode(*current)), deletedAt.toMSecsSinceEpoch()})
         || !run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {id}) || !db.commit()) {
@@ -336,7 +361,11 @@ bool TaskStore::restore(const QString &id) {
             fail(db.lastError().text());
             return false;
         }
-        if (!write(task) || !run(QStringLiteral("DELETE FROM deleted_tasks WHERE id = ?"), {id}) || !db.commit()) {
+        // The task keeps its stamps, so a delete of it that still waited
+        // would not read as stale and would land after all: it goes.
+        if (!run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ? AND operation = 'delete'"), {id})
+            || !enqueue(id, QueueItem::Op::Create, &task, currentTime().toMSecsSinceEpoch()) || !write(task)
+            || !run(QStringLiteral("DELETE FROM deleted_tasks WHERE id = ?"), {id}) || !db.commit()) {
             db.rollback();
             return false;
         }
@@ -380,6 +409,12 @@ QStringList TaskStore::archive(const QStringList &ids) {
         return {};
     }
     bool ok = true;
+    // Archiving deletes the server's copy. The delete carries the task as
+    // it was archived, so that a copy edited elsewhere since is not
+    // deleted, and takes the place of any change that still waited.
+    for (const Task &task : going)
+        ok = ok && run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ?"), {task.id})
+             && enqueue(task.id, QueueItem::Op::Delete, &task, archivedAt.toMSecsSinceEpoch());
     for (const Task &task : going)
         ok = ok && run(QStringLiteral("INSERT INTO archived_tasks (id, body, archived_at) VALUES (?, ?, ?)"),
                        {task.id, QString::fromUtf8(encode(task)), archivedAt.toMSecsSinceEpoch()})
@@ -502,13 +537,17 @@ bool TaskStore::unarchive(const QString &id) {
     for (qsizetype i = 0; i < m_archive.size(); ++i) {
         if (m_archive[i].task.id != id)
             continue;
-        const Task task = m_archive[i].task;
+        // Back with a new stamp: once it is sent, a delete from its
+        // archiving that still waited reads as stale and is dropped.
+        Task task = m_archive[i].task;
+        task.updatedAt = currentTime();
         QSqlDatabase db = QSqlDatabase::database(m_connection);
         if (!db.transaction()) {
             fail(db.lastError().text());
             return false;
         }
-        if (!write(task) || !run(QStringLiteral("DELETE FROM archived_tasks WHERE id = ?"), {id}) || !db.commit()) {
+        if (!enqueue(id, QueueItem::Op::Create, &task, task.updatedAt.toMSecsSinceEpoch()) || !write(task)
+            || !run(QStringLiteral("DELETE FROM archived_tasks WHERE id = ?"), {id}) || !db.commit()) {
             db.rollback();
             return false;
         }
@@ -669,8 +708,24 @@ bool TaskStore::replaceContents(const StoreContents &next) {
     bool ok = drop(QStringLiteral("tasks"), tasksBefore, tasksAfter)
               && drop(QStringLiteral("archived_tasks"), archiveBefore, archiveAfter)
               && drop(QStringLiteral("deleted_tasks"), trashBefore, trashAfter);
-    for (qsizetype i = 0; ok && i < next.tasks.size(); ++i)
-        ok = write(next.tasks[i]);
+    // For the sync: a task that leaves the matrix is deleted on the server
+    // too, and its changes that still waited go with it; one that is new
+    // or different is sent. The archive and the trash never sync.
+    const qint64 at = currentTime().toMSecsSinceEpoch();
+    QHash<QString, QByteArray> was;
+    for (const Task &task : m_tasks)
+        was.insert(task.id, encode(task));
+    for (const QString &id : tasksBefore)
+        if (ok && !tasksAfter.contains(id))
+            ok = run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ?"), {id})
+                 && enqueue(id, QueueItem::Op::Delete, nullptr, at);
+    for (qsizetype i = 0; ok && i < next.tasks.size(); ++i) {
+        const Task &task = next.tasks[i];
+        if (was.value(task.id) != encode(task))
+            ok = run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ? AND operation = 'delete'"), {task.id})
+                 && enqueue(task.id, QueueItem::Op::Update, &task, at);
+        ok = ok && write(task);
+    }
     for (qsizetype i = 0; ok && i < next.archive.size(); ++i)
         ok = run(QStringLiteral("INSERT INTO archived_tasks (id, body, archived_at) VALUES (?, ?, ?) "
                                 "ON CONFLICT(id) DO UPDATE SET body = excluded.body, archived_at = excluded.archived_at"),
@@ -764,7 +819,7 @@ std::optional<Task> TaskStore::stopTimer(const QString &id) {
     // A state change: it must work for a task over a limit somewhere too,
     // or its timer could never be stopped.
     stopped->updatedAt = currentTime();
-    if (!write(*stopped))
+    if (!save(*stopped, QueueItem::Op::Update))
         return std::nullopt;
     for (Task &existing : m_tasks)
         if (existing.id == id)
@@ -785,4 +840,321 @@ void TaskStore::setSetting(const QString &key, const QString &value) {
         run(QStringLiteral("INSERT INTO settings (key, value) VALUES (?, ?) "
                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
             {key, value});
+}
+
+// --- The sync's side of the store. ---
+
+namespace {
+
+QString opName(QueueItem::Op op) {
+    return op == QueueItem::Op::Create   ? QStringLiteral("create")
+           : op == QueueItem::Op::Delete ? QStringLiteral("delete")
+                                         : QStringLiteral("update");
+}
+
+} // namespace
+
+QJsonObject SyncHistoryEntry::toJson() const {
+    return {{"timestamp", static_cast<double>(timestamp)},
+            {"status", status},
+            {"pushedCount", pushedCount},
+            {"pulledCount", pulledCount},
+            {"conflictsResolved", conflictsResolved},
+            {"failedCount", failedCount},
+            {"errorMessage", errorMessage},
+            {"duration", static_cast<double>(durationMs)},
+            {"deviceId", deviceId},
+            {"triggeredBy", triggeredBy}};
+}
+
+SyncHistoryEntry SyncHistoryEntry::fromJson(const QJsonObject &json) {
+    SyncHistoryEntry entry;
+    entry.timestamp = static_cast<qint64>(json.value("timestamp").toDouble());
+    entry.status = json.value("status").toString();
+    entry.pushedCount = json.value("pushedCount").toInt();
+    entry.pulledCount = json.value("pulledCount").toInt();
+    entry.conflictsResolved = json.value("conflictsResolved").toInt();
+    entry.failedCount = json.value("failedCount").toInt();
+    entry.errorMessage = json.value("errorMessage").toString();
+    entry.durationMs = static_cast<qint64>(json.value("duration").toDouble());
+    entry.deviceId = json.value("deviceId").toString();
+    entry.triggeredBy = json.value("triggeredBy").toString();
+    return entry;
+}
+
+bool TaskStore::atomically(const std::function<bool()> &body) {
+    if (m_inTransaction)
+        return body();
+    QSqlDatabase db = QSqlDatabase::database(m_connection);
+    if (!db.transaction()) {
+        fail(db.lastError().text());
+        return false;
+    }
+    m_inTransaction = true;
+    const bool ok = body();
+    m_inTransaction = false;
+    if (!ok || !db.commit()) {
+        db.rollback();
+        return false;
+    }
+    return true;
+}
+
+bool TaskStore::enqueue(const QString &taskId, QueueItem::Op op, const Task *payload, qint64 atMs) {
+    // One waiting write for a task is enough, since the newest holds all
+    // of it. That keeps the queue of a device that never signs in from
+    // growing with every edit.
+    if (op != QueueItem::Op::Delete
+        && !run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ? AND status = 'pending' "
+                               "AND operation != 'delete'"),
+                {taskId}))
+        return false;
+    return run(QStringLiteral("INSERT INTO sync_queue (task_id, operation, timestamp, payload) VALUES (?, ?, ?, ?)"),
+               {taskId, opName(op), atMs,
+                payload ? QVariant(QString::fromUtf8(encode(*payload))) : QVariant(QMetaType::fromType<QString>())});
+}
+
+bool TaskStore::save(const Task &task, QueueItem::Op op) {
+    // The change and its place in the queue land together, or neither.
+    return atomically([&] { return enqueue(task.id, op, &task, task.updatedAt.toMSecsSinceEpoch()) && write(task); });
+}
+
+QList<QueueItem> TaskStore::queue(bool failed) const {
+    QList<QueueItem> items;
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    query.prepare(QStringLiteral("SELECT id, task_id, operation, timestamp, retry_count, payload, last_error, "
+                                 "last_attempt_at FROM sync_queue WHERE status = ? ORDER BY id"));
+    query.addBindValue(failed ? QStringLiteral("failed") : QStringLiteral("pending"));
+    if (!m_open || !query.exec())
+        return items;
+    while (query.next()) {
+        QueueItem item;
+        item.id = query.value(0).toLongLong();
+        item.taskId = query.value(1).toString();
+        const QString op = query.value(2).toString();
+        item.op = op == QLatin1String("create")   ? QueueItem::Op::Create
+                  : op == QLatin1String("delete") ? QueueItem::Op::Delete
+                                                  : QueueItem::Op::Update;
+        item.timestamp = query.value(3).toLongLong();
+        item.retryCount = query.value(4).toInt();
+        if (!query.value(5).isNull())
+            item.payload = Task::fromJson(QJsonDocument::fromJson(query.value(5).toString().toUtf8()).object());
+        item.failed = failed;
+        item.lastError = query.value(6).toString();
+        item.lastAttemptAt = query.value(7).toLongLong();
+        items << item;
+    }
+    return items;
+}
+
+QList<QueueItem> TaskStore::pendingQueue() const {
+    return queue(false);
+}
+
+QList<QueueItem> TaskStore::failedQueue() const {
+    return queue(true);
+}
+
+bool TaskStore::hasPending(const QString &id) const {
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    query.prepare(QStringLiteral("SELECT 1 FROM sync_queue WHERE task_id = ? AND status = 'pending' LIMIT 1"));
+    query.addBindValue(id);
+    return m_open && query.exec() && query.next();
+}
+
+void TaskStore::markQueueItemDone(qint64 id) {
+    if (m_open)
+        run(QStringLiteral("DELETE FROM sync_queue WHERE id = ?"), {id});
+}
+
+void TaskStore::bumpQueueRetry(qint64 id, const QString &error, qint64 attemptAtMs, bool nowFailed) {
+    if (!m_open)
+        return;
+    run(QStringLiteral("UPDATE sync_queue SET retry_count = retry_count + 1, last_error = ?, last_attempt_at = ?, "
+                       "status = ?, failed_at = ? WHERE id = ?"),
+        {error, attemptAtMs, nowFailed ? QStringLiteral("failed") : QStringLiteral("pending"),
+         nowFailed ? QVariant(attemptAtMs) : QVariant(QMetaType::fromType<qint64>()), id});
+}
+
+void TaskStore::requeueFailed() {
+    if (m_open)
+        run(QStringLiteral("UPDATE sync_queue SET status = 'pending', retry_count = 0, last_attempt_at = NULL, "
+                           "failed_at = NULL WHERE status = 'failed'"));
+}
+
+bool TaskStore::enqueueUpdate(const Task &task) {
+    return m_open && enqueue(task.id, QueueItem::Op::Update, &task, currentTime().toMSecsSinceEpoch());
+}
+
+QStringList TaskStore::dropQueuedDeletes() {
+    QStringList plain;
+    if (!m_open)
+        return plain;
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    if (query.exec(QStringLiteral("SELECT DISTINCT task_id FROM sync_queue WHERE operation = 'delete' AND payload IS NULL")))
+        while (query.next())
+            plain << query.value(0).toString();
+    query.finish();
+    if (!run(QStringLiteral("DELETE FROM sync_queue WHERE operation = 'delete'")))
+        return {};
+    return plain;
+}
+
+bool TaskStore::upsertFromRemote(const Task &task) {
+    if (!m_open || !write(task))
+        return false;
+    for (Task &existing : m_tasks)
+        if (existing.id == task.id) {
+            existing = task;
+            return true;
+        }
+    m_tasks << task;
+    return true;
+}
+
+bool TaskStore::deleteFromRemote(const QString &id) {
+    if (!m_open || hasPending(id) || !run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {id}))
+        return false;
+    m_tasks.removeIf([&](const Task &task) { return task.id == id; });
+    return true;
+}
+
+bool TaskStore::abandonToTrash(const QString &id, qint64 deletedAtMs) {
+    const auto current = task(id);
+    if (!m_open || !current || hasPending(id))
+        return false;
+    const bool moved = atomically([&] {
+        return run(QStringLiteral("INSERT INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?)"),
+                   {id, QString::fromUtf8(encode(*current)), deletedAtMs})
+               && run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {id})
+               && run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ?"), {id});
+    });
+    if (!moved)
+        return false;
+    m_tasks.removeIf([&](const Task &task) { return task.id == id; });
+    m_trash << DeletedTask{*current, QDateTime::fromMSecsSinceEpoch(deletedAtMs, QTimeZone::UTC)};
+    return true;
+}
+
+std::optional<qint64> TaskStore::tombstoneAtMs(const QString &id) const {
+    for (const ArchivedTask &row : m_archive)
+        if (row.task.id == id)
+            return row.archivedAt.toMSecsSinceEpoch();
+    for (const DeletedTask &row : m_trash)
+        if (row.task.id == id)
+            return row.deletedAt.toMSecsSinceEpoch();
+    return std::nullopt;
+}
+
+bool TaskStore::removeTombstone(const QString &id) {
+    if (!m_open || !tombstoneAtMs(id))
+        return false;
+    const bool gone = atomically([&] {
+        return run(QStringLiteral("DELETE FROM archived_tasks WHERE id = ?"), {id})
+               && run(QStringLiteral("DELETE FROM deleted_tasks WHERE id = ?"), {id});
+    });
+    if (!gone)
+        return false;
+    m_archive.removeIf([&](const ArchivedTask &row) { return row.task.id == id; });
+    m_trash.removeIf([&](const DeletedTask &row) { return row.task.id == id; });
+    return true;
+}
+
+std::optional<Task> TaskStore::buriedTask(const QString &id) const {
+    for (const ArchivedTask &row : m_archive)
+        if (row.task.id == id)
+            return row.task;
+    for (const DeletedTask &row : m_trash)
+        if (row.task.id == id)
+            return row.task;
+    return std::nullopt;
+}
+
+bool TaskStore::isArchived(const QString &id) const {
+    return std::any_of(m_archive.cbegin(), m_archive.cend(), [&](const ArchivedTask &row) { return row.task.id == id; });
+}
+
+bool TaskStore::restampIfUnchanged(const QString &id, qint64 fromMs, qint64 toMs) {
+    auto current = task(id);
+    if (!m_open || !current || current->updatedAt.toMSecsSinceEpoch() != fromMs)
+        return false;
+    current->updatedAt = QDateTime::fromMSecsSinceEpoch(toMs, QTimeZone::UTC);
+    return upsertFromRemote(*current);
+}
+
+void TaskStore::announceRemote(const QStringList &ids) {
+    if (!ids.isEmpty())
+        emit remoteChanged(ids);
+    emit changed();
+}
+
+QString TaskStore::deviceId() {
+    QString id = setting(QStringLiteral("sync.deviceId"));
+    if (id.isEmpty() && m_open) {
+        id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        setSetting(QStringLiteral("sync.deviceId"), id);
+    }
+    return id;
+}
+
+QStringList TaskStore::resurrectOnSight() const {
+    QStringList ids;
+    for (const QJsonValue &id : QJsonDocument::fromJson(setting(QStringLiteral("sync.resurrect")).toUtf8()).array())
+        ids << id.toString();
+    return ids;
+}
+
+void TaskStore::rememberResurrectOnSight(const QStringList &ids) {
+    QStringList all = resurrectOnSight();
+    for (const QString &id : ids)
+        if (!all.contains(id))
+            all << id;
+    setSetting(QStringLiteral("sync.resurrect"),
+               QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(all)).toJson(QJsonDocument::Compact)));
+}
+
+void TaskStore::forgetResurrectOnSight(const QStringList &ids) {
+    QStringList all = resurrectOnSight();
+    for (const QString &id : ids)
+        all.removeAll(id);
+    setSetting(QStringLiteral("sync.resurrect"),
+               QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(all)).toJson(QJsonDocument::Compact)));
+}
+
+void TaskStore::insertHistory(const SyncHistoryEntry &entry) {
+    if (!m_open)
+        return;
+    run(QStringLiteral("INSERT INTO sync_history (timestamp, body) VALUES (?, ?)"),
+        {entry.timestamp, QString::fromUtf8(QJsonDocument(entry.toJson()).toJson(QJsonDocument::Compact))});
+    run(QStringLiteral("DELETE FROM sync_history WHERE id NOT IN (SELECT id FROM sync_history ORDER BY id DESC LIMIT 500)"));
+}
+
+QList<SyncHistoryEntry> TaskStore::history(int limit) const {
+    QList<SyncHistoryEntry> entries;
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    query.prepare(QStringLiteral("SELECT body FROM sync_history ORDER BY id DESC LIMIT ?"));
+    query.addBindValue(limit);
+    if (m_open && query.exec())
+        while (query.next())
+            entries << SyncHistoryEntry::fromJson(QJsonDocument::fromJson(query.value(0).toString().toUtf8()).object());
+    return entries;
+}
+
+bool TaskStore::eraseTasks() {
+    if (!m_open)
+        return false;
+    // The cursor says "everything up to here is on this device", so it
+    // never outlives the tasks it describes.
+    const bool erased = atomically([&] {
+        return run(QStringLiteral("DELETE FROM tasks")) && run(QStringLiteral("DELETE FROM archived_tasks"))
+               && run(QStringLiteral("DELETE FROM deleted_tasks")) && run(QStringLiteral("DELETE FROM sync_queue"))
+               && run(QStringLiteral("DELETE FROM settings WHERE key IN ('sync.cursor', 'sync.resurrect')"));
+    });
+    if (!erased)
+        return false;
+    m_tasks.clear();
+    m_archive.clear();
+    m_trash.clear();
+    emit changed();
+    return true;
 }

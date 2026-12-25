@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "backup.h"
+#include "syncqueue.h"
 #include "reminder.h"
 #include "task.h"
 
@@ -133,14 +134,83 @@ public:
     QString setting(const QString &key, const QString &fallback = {}) const;
     void setSetting(const QString &key, const QString &value);
 
+    // --- For the sync with the other GSD apps. ---
+
+    // What waits to be sent, oldest first, and what was given up on.
+    QList<QueueItem> pendingQueue() const;
+    QList<QueueItem> failedQueue() const;
+    void markQueueItemDone(qint64 id);
+    void bumpQueueRetry(qint64 id, const QString &error, qint64 attemptAtMs, bool nowFailed);
+    // Failed items wait again, each with its five tries back.
+    void requeueFailed();
+    // Queues the task as it is stored, with no new stamp, so that the
+    // server's copy still wins when it is the newer one.
+    bool enqueueUpdate(const Task &task);
+    // Every queued delete goes, as at each sign-in: a delete made while
+    // signed out stays on this device. Returns the ids of the plain ones
+    // (the trash's, not an archive's), whose server copies come back.
+    QStringList dropQueuedDeletes();
+
+    // What a sync run writes for the server. None of these gives the task a
+    // new stamp or queues anything, and none says the store changed: the
+    // run says so once, with announceRemote().
+    bool upsertFromRemote(const Task &task);
+    // Leaves the task when a change to it waits to be sent.
+    bool deleteFromRemote(const QString &id);
+    // A task the server never got and gave up on: into the trash, where it
+    // can be had back, with its queue rows gone. Left alone when a change
+    // to it waits again.
+    bool abandonToTrash(const QString &id, qint64 deletedAtMs);
+    // When the id was archived or deleted, or nothing when it was not.
+    std::optional<qint64> tombstoneAtMs(const QString &id) const;
+    bool removeTombstone(const QString &id);
+    std::optional<Task> buriedTask(const QString &id) const;
+    bool isArchived(const QString &id) const;
+    // Moves the task's stamp, only while it still holds `fromMs`.
+    bool restampIfUnchanged(const QString &id, qint64 fromMs, qint64 toMs);
+    void announceRemote(const QStringList &ids);
+
+    // Where the last pull got to, and under which contract; this device's
+    // id, made the first time it is asked for; the account the data
+    // belongs to; and the ids of deletes dropped at a sign-in.
+    QString syncCursor() const { return setting(QStringLiteral("sync.cursor")); }
+    void setSyncCursor(const QString &cursor) { setSetting(QStringLiteral("sync.cursor"), cursor); }
+    int pullContractVersion() const { return setting(QStringLiteral("sync.contract")).toInt(); }
+    void setPullContractVersion(int version) { setSetting(QStringLiteral("sync.contract"), QString::number(version)); }
+    QString deviceId();
+    QString syncOwner() const { return setting(QStringLiteral("sync.owner")); }
+    void setSyncOwner(const QString &owner) { setSetting(QStringLiteral("sync.owner"), owner); }
+    QStringList resurrectOnSight() const;
+    void rememberResurrectOnSight(const QStringList &ids);
+    void forgetResurrectOnSight(const QStringList &ids);
+
+    // The last 500 runs, newest first.
+    void insertHistory(const SyncHistoryEntry &entry);
+    QList<SyncHistoryEntry> history(int limit = 50) const;
+
+    // Every task, archived and deleted ones too, with the queue and the
+    // cursor, in one stroke: for starting afresh under another account.
+    bool eraseTasks();
+
 signals:
     void changed();
+    // A sync run changed these tasks, so that an undo that would write an
+    // older copy of one over it can be forgotten.
+    void remoteChanged(const QStringList &ids);
 
 private:
     bool run(const QString &sql, const QVariantList &values = {});
     bool migrate();
     bool load();
     bool write(const Task &task);
+    // Runs the body in one transaction, or inside the one already open.
+    bool atomically(const std::function<bool()> &body);
+    bool m_inTransaction = false;
+    // Queues a change, to be called in the transaction that makes it.
+    bool enqueue(const QString &taskId, QueueItem::Op op, const Task *payload, qint64 atMs);
+    bool save(const Task &task, QueueItem::Op op);
+    QList<QueueItem> queue(bool failed) const;
+    bool hasPending(const QString &id) const;
     bool replaceContents(const StoreContents &next);
     void fail(const QString &what);
 
