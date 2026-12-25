@@ -1,6 +1,7 @@
 {
   "\"%1\" is no longer snoozed.": "\"%1\" is no longer snoozed.",
   "\"%1\" is snoozed until %2. Its reminders wait until then.": "\"%1\" is snoozed until %2. Its reminders wait until then.",
+  "\"%1\" waits for this task, so this one can't wait for it": "\"%1\" waits for this task, so this one can't wait for it",
   "%1 at %2": "%1 at %2",
   "%Ln completed tasks archived. Ctrl+Z brings them back.": {
     "one": "%Ln completed task archived. Ctrl+Z brings it back.",
@@ -64,8 +65,10 @@
   "A reminder that falls between %1 and %2 waits until %2.": "A reminder that falls between %1 and %2 waits until %2.",
   "A subtask can be 100 characters at most": "A subtask can be 100 characters at most",
   "A tag can be 30 characters at most": "A tag can be 30 characters at most",
+  "A task can be blocked by 50 others at most": "A task can be blocked by 50 others at most",
   "A task can have 20 tags at most": "A task can have 20 tags at most",
   "A task can have 50 subtasks at most": "A task can have 50 subtasks at most",
+  "A task picked as a blocker is no longer here": "A task picked as a blocker is no longer here",
   "A time needs a date to go with it": "A time needs a date to go with it",
   "A title can be 80 characters at most": "A title can be 80 characters at most",
   "Add a subtask": "Add a subtask",
@@ -84,6 +87,16 @@
   "Archived %1": "Archived %1",
   "At the due time": "At the due time",
   "Auto": "Auto",
+  "Blocked by": "Blocked by",
+  "Blocked by %Ln": {
+    "one": "Blocked by %Ln",
+    "other": "Blocked by %Ln"
+  },
+  "Blocking %Ln": {
+    "one": "Blocking %Ln",
+    "other": "Blocking %Ln"
+  },
+  "Blocking: %1": "Blocking: %1",
   "Cancel": "Cancel",
   "Capture a new task": "Capture a new task",
   "Capture a task: !! for urgent and important, ! urgent, * important, #tag": "Capture a task: !! for urgent and important, ! urgent, * important, #tag",
@@ -197,6 +210,7 @@
   "Save the task being edited": "Save the task being edited",
   "Schedule": "Schedule",
   "Search tasks and commands": "Search tasks and commands",
+  "Search tasks to add": "Search tasks to add",
   "Settings": "Settings",
   "Show completed tasks": "Show completed tasks",
   "Show or hide completed tasks": "Show or hide completed tasks",
@@ -237,6 +251,7 @@
   "Turn reminders off": "Turn reminders off",
   "Turn reminders on": "Turn reminders on",
   "Type a title first": "Type a title first",
+  "Type to find a task; Up and Down choose, and Enter adds it. On a blocker, Delete removes it.": "Type to find a task; Up and Down choose, and Enter adds it. On a blocker, Delete removes it.",
   "Undo": "Undo",
   "Until": "Until",
   "Until next week": "Until next week",
@@ -246,6 +261,7 @@
   "Urgent, not important": "Urgent, not important",
   "Weekly": "Weekly",
   "Working…": "Working…",
+  "Would create a cycle": "Would create a cycle",
   "Write both times on the 24-hour clock, like 22:00 and 07:00": "Write both times on the 24-hour clock, like 22:00 and 07:00",
   "Write the date as year-month-day, like 2026-12-31": "Write the date as year-month-day, like 2026-12-31",
   "Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.": "Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.",

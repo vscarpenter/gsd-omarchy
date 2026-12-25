@@ -1,6 +1,7 @@
 {
   "\"%1\" is no longer snoozed.": "\"%1\" er ikke længere udsat.",
   "\"%1\" is snoozed until %2. Its reminders wait until then.": "\"%1\" er udsat til %2. Dens påmindelser venter til da.",
+  "\"%1\" waits for this task, so this one can't wait for it": "\"%1\" venter på denne opgave, så denne kan ikke vente på den",
   "%1 at %2": "%1 kl. %2",
   "%Ln completed tasks archived. Ctrl+Z brings them back.": {
     "one": "%Ln fuldført opgave arkiveret. Ctrl+Z henter den tilbage.",
@@ -64,8 +65,10 @@
   "A reminder that falls between %1 and %2 waits until %2.": "En påmindelse, der falder mellem %1 og %2, venter til %2.",
   "A subtask can be 100 characters at most": "En delopgave kan højst være på 100 tegn",
   "A tag can be 30 characters at most": "Et mærke kan højst være 30 tegn",
+  "A task can be blocked by 50 others at most": "En opgave kan højst være blokeret af 50 andre",
   "A task can have 20 tags at most": "En opgave kan højst have 20 mærker",
   "A task can have 50 subtasks at most": "En opgave kan højst have 50 delopgaver",
+  "A task picked as a blocker is no longer here": "En opgave, der er valgt som blokering, er her ikke længere",
   "A time needs a date to go with it": "Et tidspunkt kræver en dato",
   "A title can be 80 characters at most": "En titel kan højst være 80 tegn",
   "Add a subtask": "Tilføj en delopgave",
@@ -84,6 +87,16 @@
   "Archived %1": "Arkiveret %1",
   "At the due time": "På forfaldstidspunktet",
   "Auto": "Auto",
+  "Blocked by": "Blokeret af",
+  "Blocked by %Ln": {
+    "one": "Blokeret af %Ln",
+    "other": "Blokeret af %Ln"
+  },
+  "Blocking %Ln": {
+    "one": "Blokerer %Ln",
+    "other": "Blokerer %Ln"
+  },
+  "Blocking: %1": "Blokerer: %1",
   "Cancel": "Annuller",
   "Capture a new task": "Opret en ny opgave",
   "Capture a task: !! for urgent and important, ! urgent, * important, #tag": "Opret en opgave: !! for haster og vigtig, ! haster, * vigtig, #mærke",
@@ -197,6 +210,7 @@
   "Save the task being edited": "Gem den opgave, der redigeres",
   "Schedule": "Planlæg",
   "Search tasks and commands": "Søg i opgaver og kommandoer",
+  "Search tasks to add": "Søg efter opgaver at tilføje",
   "Settings": "Indstillinger",
   "Show completed tasks": "Vis fuldførte opgaver",
   "Show or hide completed tasks": "Vis eller skjul fuldførte opgaver",
@@ -237,6 +251,7 @@
   "Turn reminders off": "Slå påmindelser fra",
   "Turn reminders on": "Slå påmindelser til",
   "Type a title first": "Skriv en titel først",
+  "Type to find a task; Up and Down choose, and Enter adds it. On a blocker, Delete removes it.": "Skriv for at finde en opgave; Op og Ned vælger, og Enter tilføjer den. På en blokering fjerner Delete den.",
   "Undo": "Fortryd",
   "Until": "Til",
   "Until next week": "Til næste uge",
@@ -246,6 +261,7 @@
   "Urgent, not important": "Haster, ikke vigtig",
   "Weekly": "Ugentligt",
   "Working…": "Arbejder…",
+  "Would create a cycle": "Ville skabe en cirkel",
   "Write both times on the 24-hour clock, like 22:00 and 07:00": "Skriv begge tidspunkter i 24-timers format, som 22:00 og 07:00",
   "Write the date as year-month-day, like 2026-12-31": "Skriv datoen som år-måned-dag, f.eks. 2026-12-31",
   "Write the date as year-month-day, like 2026-12-31, and the time on the 24-hour clock if it has one. Up and Down move the date a day.": "Skriv datoen som år-måned-dag, f.eks. 2026-12-31, og tidspunktet i 24-timers format, hvis der er et. Pil op og pil ned flytter datoen en dag.",

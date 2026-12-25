@@ -50,6 +50,8 @@ public:
     std::optional<Task> setCompleted(const QString &id, bool completed, std::optional<Task> *next = nullptr);
     std::optional<Task> setQuadrant(const QString &id, Quadrant quadrant);
 
+    // To the trash. A task that waited for it stops waiting, in the same
+    // stroke.
     bool remove(const QString &id);
     // Back from the trash with its timestamps as they were: a faithful undo.
     bool restore(const QString &id);

@@ -1961,6 +1961,170 @@ private slots:
         QVERIFY(store.task(recent) && store.task(saved) && store.task(open));
     }
 
+    void aTaskWaitsForItsBlockers() {
+        auto task = [](const QString &id, const QStringList &dependencies, bool completed = false) {
+            Task made;
+            made.id = id;
+            made.title = id;
+            made.dependencies = dependencies;
+            made.completed = completed;
+            return made;
+        };
+        // c waits for b, b for a; d waits for a task that is done, for one
+        // that is gone, and for a.
+        const QList<Task> tasks{task("a", {}), task("b", {"a"}), task("c", {"b"}), task("done", {}, true),
+                                task("d", {"done", "gone", "a"}), task("alone", {})};
+
+        // No task waits for itself, nor for one that waits for it, however
+        // far along the chain.
+        QVERIFY(DependencyGraph::wouldCreateCycle(tasks, "a", "a"));
+        QVERIFY(DependencyGraph::wouldCreateCycle(tasks, "a", "b"));
+        QVERIFY(DependencyGraph::wouldCreateCycle(tasks, "a", "c"));
+        QVERIFY(!DependencyGraph::wouldCreateCycle(tasks, "c", "a"));
+        QVERIFY(!DependencyGraph::wouldCreateCycle(tasks, "a", "alone"));
+        QVERIFY(!DependencyGraph::wouldCreateCycle(tasks, "alone", "c"));
+        QVERIFY(!DependencyGraph::wouldCreateCycle(tasks, "a", "gone"));
+        // A circle that is already in the data, as a backup may bring, is
+        // walked once and not for ever.
+        const QList<Task> circle{task("x", {"y"}), task("y", {"x"}), task("z", {})};
+        QVERIFY(!DependencyGraph::wouldCreateCycle(circle, "z", "x"));
+        QVERIFY(DependencyGraph::wouldCreateCycle(circle, "x", "y"));
+
+        auto ids = [](const QList<Task> &list) {
+            QStringList found;
+            for (const Task &each : list)
+                found << each.id;
+            return found;
+        };
+        // Only a blocker that is here and still to do holds a task up.
+        QCOMPARE(ids(DependencyGraph::uncompletedBlockers(tasks, tasks[4])), QStringList{"a"});
+        QCOMPARE(ids(DependencyGraph::uncompletedBlockers(tasks, tasks[0])), QStringList());
+        QCOMPARE(ids(DependencyGraph::blocking(tasks, tasks[0])), (QStringList{"b", "d"}));
+        QCOMPARE(ids(DependencyGraph::blocking(tasks, tasks[5])), QStringList());
+
+        const DependencyGraph::Counts counts = DependencyGraph::counts(tasks);
+        QCOMPARE(counts.blockedBy.value("d"), 1);
+        QCOMPARE(counts.blockedBy.value("c"), 1);
+        QCOMPARE(counts.blockedBy.value("a"), 0);
+        QCOMPARE(counts.blocking.value("a"), 2);
+        QCOMPARE(counts.blocking.value("done"), 1);
+        QVERIFY(!counts.blocking.contains("gone"));
+    }
+
+    void blockersArePickedInTheEditor() {
+        English english;
+        QDateTime clock = QDateTime::fromString("2026-12-24T16:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        store.setTimeZone(QTimeZone::UTC);
+        Backend backend(&store);
+        QStringList notices;
+        connect(&backend, &Backend::notice, this, [&](const QString &text) { notices << text; });
+        auto add = [&](const QString &title) {
+            [&] { QCOMPARE(backend.capture(title), QString()); }();
+            return backend.selectedId();
+        };
+        const QString draft = add("Write the draft !!");
+        const QString review = add("Review the draft !!");
+        const QString send = add("Send it out !!");
+        auto shown = [&](const QString &id, int role) {
+            auto *list = qobject_cast<TaskListModel *>(backend.quadrants().at(0));
+            return list->data(list->index(list->indexOf(id)), role).toInt();
+        };
+        auto blockerIds = [&](const QString &id) {
+            QStringList found;
+            for (const QVariant &blocker : backend.task(id).value("blockers").toList())
+                found << blocker.toMap().value("id").toString();
+            return found;
+        };
+
+        // The picker finds tasks by what is typed, never the task itself
+        // nor one already picked, and nothing before anything is typed.
+        QVERIFY(backend.blockerChoices(review, {}, " ").isEmpty());
+        QVariantList choices = backend.blockerChoices(review, {}, "DRAFT");
+        QCOMPARE(choices.size(), 1);
+        QCOMPARE(choices[0].toMap().value("id").toString(), draft);
+        QVERIFY(!choices[0].toMap().value("cycle").toBool());
+        QVERIFY(backend.blockerChoices(review, {draft}, "draft").isEmpty());
+
+        // Review waits for the draft, and sending for the review.
+        QCOMPARE(saveWith(backend, review, {{"blockers", QStringList{draft}}}), QString());
+        QCOMPARE(saveWith(backend, send, {{"blockers", QStringList{review}}}), QString());
+        QCOMPARE(store.task(review)->dependencies, QStringList{draft});
+        QCOMPARE(blockerIds(review), QStringList{draft});
+        QCOMPARE(backend.task(draft).value("blocking").toStringList(), QStringList{"Review the draft"});
+        QCOMPARE(shown(review, TaskListModel::BlockedByRole), 1);
+        QCOMPARE(shown(review, TaskListModel::BlockingRole), 1);
+        QCOMPARE(shown(draft, TaskListModel::BlockedByRole), 0);
+        QCOMPARE(shown(draft, TaskListModel::BlockingRole), 1);
+
+        // The draft cannot wait for what waits for it. The picker shows
+        // such a task as one that cannot be picked, and a save refuses it.
+        choices = backend.blockerChoices(draft, {}, "it");
+        QCOMPARE(choices.size(), 1);
+        QCOMPARE(choices[0].toMap().value("id").toString(), send);
+        QVERIFY(choices[0].toMap().value("cycle").toBool());
+        QVERIFY(saveWith(backend, draft, {{"blockers", QStringList{send}}}).contains("waits for this task"));
+        QVERIFY(saveWith(backend, draft, {{"blockers", QStringList{draft}}}).contains("waits for this task"));
+        QVERIFY(saveWith(backend, draft, {{"blockers", QStringList{"no-such-task"}}}).contains("no longer here"));
+        QVERIFY(store.task(draft)->dependencies.isEmpty());
+
+        // A save that changes something else keeps the blockers, and so
+        // does a draft that says nothing of them.
+        QCOMPARE(saveWith(backend, review, {{"title", "Review it twice"}}), QString());
+        QCOMPARE(store.task(review)->dependencies, QStringList{draft});
+        QVariantMap bare = backend.task(review);
+        bare.remove("blockers");
+        QCOMPARE(backend.save(review, bare), QString());
+        QCOMPARE(store.task(review)->dependencies, QStringList{draft});
+
+        // A completed blocker holds nothing up, and is offered last.
+        backend.toggleCompleted(draft);
+        QCOMPARE(shown(review, TaskListModel::BlockedByRole), 0);
+        QCOMPARE(shown(send, TaskListModel::BlockedByRole), 1);
+        choices = backend.blockerChoices(send, {}, "t");
+        QCOMPARE(choices.last().toMap().value("id").toString(), draft);
+        QVERIFY(choices.last().toMap().value("completed").toBool());
+        backend.toggleCompleted(draft);
+
+        // Deleting a task frees the ones that waited for it, and taking
+        // the delete back has them wait again: one step.
+        backend.remove(review);
+        QVERIFY(!store.task(review));
+        QVERIFY(store.task(send)->dependencies.isEmpty());
+        QCOMPARE(shown(send, TaskListModel::BlockedByRole), 0);
+        QCOMPARE(shown(draft, TaskListModel::BlockingRole), 0);
+        backend.undo();
+        QCOMPARE(store.task(send)->dependencies, QStringList{review});
+        QCOMPARE(store.task(review)->dependencies, QStringList{draft});
+        QCOMPARE(backend.selectedId(), review);
+        backend.redo();
+        QVERIFY(!store.task(review) && store.task(send)->dependencies.isEmpty());
+        backend.undo();
+
+        // A blocker that was archived is not shown, and is not lost by a
+        // save either: restored, it is a blocker again.
+        backend.toggleCompleted(draft);
+        backend.archive(draft);
+        QVERIFY(blockerIds(review).isEmpty());
+        QCOMPARE(saveWith(backend, review, {{"blockers", QStringList{}}, {"note", "Twice"}}), QString());
+        QCOMPARE(store.task(review)->dependencies, QStringList{draft});
+        backend.restoreArchived(draft);
+        QCOMPARE(blockerIds(review), QStringList{draft});
+        // Taken off in the editor, it is gone.
+        QCOMPARE(saveWith(backend, review, {{"blockers", QStringList{}}}), QString());
+        QVERIFY(store.task(review)->dependencies.isEmpty());
+
+        // Fifty at most.
+        QStringList many;
+        for (int i = 0; i < 51; ++i)
+            many << add(QString("Step %1").arg(i));
+        QVERIFY(saveWith(backend, send, {{"blockers", many}}).contains("50 others at most"));
+        many.removeLast();
+        QCOMPARE(saveWith(backend, send, {{"blockers", many}}), QString());
+        QCOMPARE(store.task(send)->dependencies.size(), 50);
+        QCOMPARE(backend.blockerChoices(review, {}, "step").size(), 6);
+    }
+
     void aStoreThatWillNotOpenIsSaid() {
         QTemporaryDir dir;
         QVERIFY(write(dir.filePath("gsd.sqlite"), "this is not a database, and it is long enough to be read as one"));
@@ -3459,6 +3623,76 @@ private slots:
         QTRY_VERIFY(palette->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(!palette->property("visible").toBool());
+
+        // A blocker is picked in the editor by typing some of its title:
+        // Enter adds the one that is marked, and Delete on it takes it off.
+        QCOMPARE(backend.capture("Order the zinc brackets"), QString());
+        const QString brackets = backend.selectedId();
+        QCOMPARE(backend.capture("Mount the zinc shelf"), QString());
+        const QString shelf = backend.selectedId();
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *blockerField = editor->findChild<QObject *>("editorBlocker");
+        QVERIFY(blockerField);
+        QVERIFY(QMetaObject::invokeMethod(blockerField, "forceActiveFocus"));
+        QTRY_VERIFY(blockerField->property("activeFocus").toBool());
+        const qreal bare = form->property("contentHeight").toReal();
+        type(window, "zinc");
+        QTRY_VERIFY(item(form, "blockerChoice-0"));
+        QVERIFY(!item(form, "blockerChoice-1"));
+        QVERIFY(item(form, "blockerChoice-0")->property("highlighted").toBool());
+        // What is found shows without scrolling for it.
+        auto inView = [&](QQuickItem *row) {
+            const qreal top = row->mapToItem(form, QPointF(0, 0)).y();
+            return top >= 0 && top + row->height() <= form->height() + 0.5;
+        };
+        QTRY_VERIFY(inView(item(form, "blockerChoice-0")));
+        snap(window, "editor-blocker-choices");
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(blockerField->property("text").toString(), QString());
+        QTRY_VERIFY(item(form, "blocker-0"));
+        QCOMPARE(item(form, "blocker-0")->property("text").toString(), QString("Order the zinc brackets"));
+        QVERIFY(editor->property("opened").toBool());
+        // Delete on the blocker takes it off and hands the keyboard on.
+        // Each step waits for the form to be laid out, as hands would.
+        QTRY_VERIFY(inView(item(form, "blocker-0")));
+        QVERIFY(QMetaObject::invokeMethod(item(form, "blocker-0"), "forceActiveFocus"));
+        QTest::keyClick(window, Qt::Key_Delete);
+        QTRY_VERIFY(!item(form, "blocker-0"));
+        QTRY_VERIFY(blockerField->property("activeFocus").toBool());
+        QTRY_COMPARE(form->property("contentHeight").toReal(), bare);
+        type(window, "brack");
+        QTRY_VERIFY(item(form, "blockerChoice-0"));
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(item(form, "blocker-0"));
+        // The field stays in view as the list above it grows.
+        QTRY_VERIFY(inView(qobject_cast<QQuickItem *>(blockerField)));
+        snap(window, "editor-blocker");
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QCOMPARE(store.task(shelf)->dependencies, QStringList{brackets});
+        // Each row says its side of it.
+        auto *listed = qobject_cast<TaskListModel *>(backend.quadrants().at(static_cast<int>(store.task(shelf)->quadrant())));
+        QVERIFY(listed);
+        QCOMPARE(listed->data(listed->index(listed->indexOf(shelf)), TaskListModel::BlockedByRole).toInt(), 1);
+        QCOMPARE(listed->data(listed->index(listed->indexOf(brackets)), TaskListModel::BlockingRole).toInt(), 1);
+        snap(window, "matrix-blocked");
+        // The other way round would close a circle: shown, and not picked.
+        backend.select(brackets);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(editor->findChild<QObject *>("editorBlocking")->property("text").toString(),
+                 QString("Blocking: Mount the zinc shelf"));
+        QVERIFY(QMetaObject::invokeMethod(blockerField, "forceActiveFocus"));
+        type(window, "shelf");
+        QTRY_VERIFY(item(form, "blockerChoice-0"));
+        QVERIFY(!item(form, "blockerChoice-0")->property("enabled").toBool());
+        snap(window, "editor-blocker-cycle");
+        QTest::keyClick(window, Qt::Key_Return);
+        QVERIFY(!item(form, "blocker-0"));
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QVERIFY(store.task(brackets)->dependencies.isEmpty());
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);

@@ -1,5 +1,7 @@
 #include "backend.h"
 
+#include "dependencies.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoopLocker>
@@ -291,9 +293,11 @@ void Backend::refresh() {
     const int was = quadrantOf(m_selectedId);
     const int row = was < 0 ? -1 : m_lists[was].indexOf(m_selectedId);
 
+    // Counted over every task: a blocker may be hidden, or saved for later.
+    const DependencyGraph::Counts links = DependencyGraph::counts(m_store->tasks());
     for (int i = 0; i < 4; ++i) {
         std::sort(sorted[i].begin(), sorted[i].end(), before);
-        m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone(), m_store->currentTime());
+        m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone(), m_store->currentTime(), links);
     }
     QList<ShelfEntry> archive, trash;
     for (const ArchivedTask &archived : m_store->archived())
@@ -392,9 +396,17 @@ void Backend::moveToQuadrant(const QString &id, int quadrant) {
 
 void Backend::remove(const QString &id) {
     const auto current = m_store->task(id);
-    if (!current || !m_store->remove(id))
+    if (!current)
         return;
-    record(current, std::nullopt);
+    // The tasks that waited for it stop waiting, and taking the delete
+    // back has them wait again: all of it is one step.
+    const QList<Task> waiting = DependencyGraph::blocking(m_store->tasks(), *current);
+    if (!m_store->remove(id))
+        return;
+    Step step{Change{current, std::nullopt, Shelf::Trash}};
+    for (const Task &before : waiting)
+        step << Change{before, m_store->task(before.id), Shelf::Trash};
+    record(step);
     emit notice(tr("Deleted \"%1\". Ctrl+Z brings it back.").arg(current->title));
 }
 
@@ -660,6 +672,15 @@ QVariantMap Backend::task(const QString &id) const {
         if (const auto time = DueTime::timeOf(current->dueDate, zone))
             dueTime = time->toString(QStringLiteral("HH:mm"));
     }
+    // The tasks it waits for that are here to be shown, and the titles of
+    // the ones that wait for it.
+    QVariantList blockers;
+    for (const QString &dependency : current->dependencies)
+        if (const auto blocker = m_store->task(dependency))
+            blockers << QVariantMap{{"id", blocker->id}, {"title", blocker->title}, {"completed", blocker->completed}};
+    QStringList blocking;
+    for (const Task &waiting : DependencyGraph::blocking(m_store->tasks(), *current))
+        blocking << waiting.title;
     QVariantList subtasks;
     for (const Subtask &subtask : current->subtasks)
         subtasks << QVariantMap{{"id", subtask.id}, {"title", subtask.title}, {"completed", subtask.completed}};
@@ -681,7 +702,9 @@ QVariantMap Backend::task(const QString &id) const {
             {"recurrence", current->recurrence},
             {"reminder", reminder},
             {"reminderOptions", reminderOptions},
-            {"subtasks", subtasks}};
+            {"subtasks", subtasks},
+            {"blockers", blockers},
+            {"blocking", blocking}};
 }
 
 QString Backend::save(const QString &id, const QVariantMap &draft) {
@@ -784,11 +807,57 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
             return tr("A subtask can be 100 characters at most");
     edited.subtasks = subtasks;
 
+    // The blockers as the editor has them. One the task already has that
+    // is not among the tasks, archived perhaps, was never shown and stays.
+    // A draft that says nothing of them leaves them be.
+    QStringList picked;
+    for (const QVariant &entry : draft.value("blockers").toList())
+        picked << (entry.typeId() == QMetaType::QString ? entry.toString() : entry.toMap().value("id").toString());
+    const bool said = draft.contains("blockers");
+    QStringList blockers;
+    for (const QString &had : current->dependencies)
+        if ((!said || !m_store->task(had) || picked.contains(had)) && !blockers.contains(had))
+            blockers << had;
+    for (const QString &added : picked) {
+        if (blockers.contains(added))
+            continue;
+        const auto blocker = m_store->task(added);
+        if (!blocker)
+            return tr("A task picked as a blocker is no longer here");
+        if (DependencyGraph::wouldCreateCycle(m_store->tasks(), id, added))
+            return tr("\"%1\" waits for this task, so this one can't wait for it").arg(blocker->title);
+        blockers << added;
+    }
+    if (blockers.size() > 50)
+        return tr("A task can be blocked by 50 others at most");
+    edited.dependencies = blockers;
+
     const auto stored = m_store->update(edited);
     if (!stored)
         return tr("This task could not be saved");
     record(current, stored);
     return {};
+}
+
+QVariantList Backend::blockerChoices(const QString &taskId, const QStringList &chosen, const QString &query) const {
+    const QString wanted = query.trimmed();
+    if (wanted.isEmpty())
+        return {};
+    // Tasks still to do first: those are the ones that hold anything up.
+    QVariantList choices;
+    for (const bool completed : {false, true})
+        for (const Task &task : m_store->tasks()) {
+            if (choices.size() >= 6)
+                return choices;
+            if (task.completed != completed || task.id == taskId || task.savedAt.isValid()
+                || chosen.contains(task.id) || !task.title.contains(wanted, Qt::CaseInsensitive))
+                continue;
+            choices << QVariantMap{{"id", task.id},
+                                   {"title", task.title},
+                                   {"completed", task.completed},
+                                   {"cycle", DependencyGraph::wouldCreateCycle(m_store->tasks(), taskId, task.id)}};
+        }
+    return choices;
 }
 
 QString Backend::describeDue(const QString &date, const QString &time, const QString &) const {

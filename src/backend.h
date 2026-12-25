@@ -141,6 +141,12 @@ public:
     // How a reminder's offset is said: -1 is no reminder, 0 at the due
     // time, and the rest so many minutes, hours or days before.
     Q_INVOKABLE QString reminderLabel(int minutes) const;
+    // The tasks that could be made blockers of this one and whose title
+    // has `query` in it, the first few: each with its id, its title,
+    // whether it is completed, and whether it would close a circle, in
+    // which case it is shown and cannot be picked. `chosen` are left out.
+    Q_INVOKABLE QVariantList blockerChoices(const QString &taskId, const QStringList &chosen,
+                                            const QString &query) const;
     // Sets the quiet hours from two times typed on the 24-hour clock, or
     // with both empty ends them. Returns what is wrong, or nothing when
     // they were taken.

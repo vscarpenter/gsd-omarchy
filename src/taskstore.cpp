@@ -284,12 +284,30 @@ bool TaskStore::remove(const QString &id) {
         fail(db.lastError().text());
         return false;
     }
-    if (!run(QStringLiteral("INSERT INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?)"),
-             {id, QString::fromUtf8(encode(*current)), deletedAt.toMSecsSinceEpoch()})
+    // No task goes on waiting for one that is in the trash: its id leaves
+    // every list of blockers first, in the same stroke.
+    QList<Task> released;
+    for (const Task &task : m_tasks) {
+        if (!task.dependencies.contains(id))
+            continue;
+        Task freed = task;
+        freed.dependencies.removeAll(id);
+        freed.updatedAt = deletedAt;
+        released << freed;
+    }
+    bool ok = true;
+    for (const Task &freed : released)
+        ok = ok && write(freed);
+    if (!ok || !run(QStringLiteral("INSERT INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?)"),
+                    {id, QString::fromUtf8(encode(*current)), deletedAt.toMSecsSinceEpoch()})
         || !run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {id}) || !db.commit()) {
         db.rollback();
         return false;
     }
+    for (const Task &freed : released)
+        for (Task &task : m_tasks)
+            if (task.id == freed.id)
+                task = freed;
     m_tasks.removeIf([&](const Task &task) { return task.id == id; });
     m_trash << DeletedTask{*current, deletedAt};
     emit changed();

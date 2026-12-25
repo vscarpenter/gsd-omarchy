@@ -116,6 +116,8 @@ Rectangle {
                 required property int subtasksDone
                 required property int subtaskCount
                 required property double snoozedUntil
+                required property int blockedBy
+                required property int blocking
                 readonly property bool selected: taskId === backend.selectedId
 
                 width: ListView.view.width
@@ -199,7 +201,8 @@ Rectangle {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
-                            visible: due.visible || repeats.visible || progress.visible || detail.text !== ""
+                            visible: due.visible || repeats.visible || progress.visible || waits.visible
+                                     || holds.visible || detail.text !== ""
                             opacity: row.completed ? 0.6 : 1
 
                             Label {
@@ -218,6 +221,25 @@ Rectangle {
                                 objectName: "repeats"
                                 visible: row.repeat !== "none"
                                 text: pane.repeatNames[row.repeat] || ""
+                                color: pane.muted
+                                font.pixelSize: 12
+                            }
+                            // How many tasks it still waits for, and how
+                            // many wait for it. A finished task waits for
+                            // nothing; what waits for it is free to go.
+                            Label {
+                                id: waits
+                                objectName: "blockedBy"
+                                visible: row.blockedBy > 0 && !row.completed
+                                text: qsTr("Blocked by %Ln", "", row.blockedBy)
+                                color: theme.foreground
+                                font.pixelSize: 12
+                            }
+                            Label {
+                                id: holds
+                                objectName: "blocking"
+                                visible: row.blocking > 0
+                                text: qsTr("Blocking %Ln", "", row.blocking)
                                 color: pane.muted
                                 font.pixelSize: 12
                             }

@@ -370,6 +370,11 @@ ApplicationWindow {
         // The reminder: minutes before the due time, or -1 for none.
         property int reminder: -1
         property var reminderOptions: []
+        // The tasks this one waits for, each with its id, its title and
+        // whether it is completed; and the titles of those that wait for it.
+        property var blockers: []
+        property var blocking: []
+        property int blockerChoice: 0
         function draft() {
             const rows = []
             for (let i = 0; i < subtasks.count; ++i) {
@@ -379,7 +384,7 @@ ApplicationWindow {
             return { title: titleField.text, note: noteField.text, urgent: urgentBox.checked,
                      important: importantBox.checked, tags: tagsField.text, dueDate: dateField.text,
                      dueTime: timeField.text, reminder: reminder, recurrence: recurrence, subtasks: rows,
-                     typedSubtask: subtaskField.text }
+                     typedSubtask: subtaskField.text, blockers: blockers.map(blocker => blocker.id) }
         }
         function openFor(id) {
             const task = backend.task(id)
@@ -400,6 +405,9 @@ ApplicationWindow {
             for (const subtask of task.subtasks)
                 subtasks.append({ subtaskId: subtask.id, title: subtask.title, completed: subtask.completed })
             subtaskField.text = ""
+            blockers = task.blockers
+            blocking = task.blocking
+            blockerField.text = ""
             editorProblem.text = ""
             confirming = false
             loaded = JSON.stringify(draft())
@@ -446,6 +454,17 @@ ApplicationWindow {
             subtaskField.forceActiveFocus()
             subtasks.remove(row)
         }
+        function addBlocker(choice) {
+            if (!choice || choice.cycle || blockers.length >= 50)
+                return
+            blockers = blockers.concat([{ id: choice.id, title: choice.title, completed: choice.completed }])
+            blockerField.text = ""
+        }
+        // As with a subtask, the keyboard is handed on before the row goes.
+        function removeBlocker(row) {
+            blockerField.forceActiveFocus()
+            blockers = blockers.filter((blocker, index) => index !== row)
+        }
         function moveSubtask(from, to) {
             if (to >= 0 && to < subtasks.count)
                 subtasks.move(from, to, 1)
@@ -481,6 +500,13 @@ ApplicationWindow {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             Keys.onEscapePressed: editor.leave()
+            // What a search for a blocker finds is listed under its field,
+            // the last thing in the form: as the list comes and goes, the
+            // view keeps to the end, so it is seen while the typing goes on.
+            onContentHeightChanged: {
+                if (editor.opened && blockerField.activeFocus)
+                    contentY = Math.max(0, contentHeight - height)
+            }
 
             Shortcut {
                 sequences: ["Ctrl+Return", "Ctrl+Enter", "Ctrl+S"]
@@ -772,6 +798,110 @@ ApplicationWindow {
                                                    : qsTr("Enter adds it. On a subtask, Alt+Up and Alt+Down move it and Delete removes it.")
                         color: win.muted
                         font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        Layout.topMargin: 8
+                        text: qsTr("Blocked by")
+                        font.bold: true
+                    }
+                    // The tasks this one waits for. A completed one is
+                    // struck through: it holds nothing up any more.
+                    Repeater {
+                        objectName: "editorBlockers"
+                        model: editor.blockers
+                        delegate: RowLayout {
+                            id: blockerRow
+                            required property int index
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            ItemDelegate {
+                                objectName: "blocker-" + blockerRow.index
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 36
+                                text: blockerRow.modelData.title
+                                font.strikeout: blockerRow.modelData.completed
+                                opacity: blockerRow.modelData.completed ? 0.6 : 1
+                                Keys.onDeletePressed: editor.removeBlocker(blockerRow.index)
+                            }
+                            ToolButton {
+                                Layout.preferredWidth: 32
+                                Layout.preferredHeight: 36
+                                text: "×"
+                                focusPolicy: Qt.NoFocus
+                                Accessible.name: qsTr("Remove")
+                                onClicked: editor.removeBlocker(blockerRow.index)
+                            }
+                        }
+                    }
+                    TextField {
+                        id: blockerField
+                        objectName: "editorBlocker"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        visible: editor.blockers.length < 50
+                        placeholderText: qsTr("Search tasks to add")
+                        maximumLength: 80
+                        Material.roundedScale: theme.radius
+                        // What the typing finds, less the tasks already picked.
+                        readonly property var choices: backend.blockerChoices(
+                            editor.taskId, editor.blockers.map(blocker => blocker.id), text)
+                        onChoicesChanged: editor.blockerChoice = 0
+                        Keys.onDownPressed: editor.blockerChoice = Math.min(editor.blockerChoice + 1, choices.length - 1)
+                        Keys.onUpPressed: editor.blockerChoice = Math.max(editor.blockerChoice - 1, 0)
+                        onAccepted: editor.addBlocker(choices[editor.blockerChoice])
+                    }
+                    Repeater {
+                        objectName: "editorBlockerChoices"
+                        model: blockerField.choices
+                        delegate: ItemDelegate {
+                            id: choiceRow
+                            required property int index
+                            required property var modelData
+                            objectName: "blockerChoice-" + index
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 36
+                            focusPolicy: Qt.NoFocus
+                            // One that already waits for this task, straight
+                            // or through others, is shown and cannot be picked.
+                            enabled: !modelData.cycle
+                            highlighted: index === editor.blockerChoice
+                            onClicked: editor.addBlocker(modelData)
+                            contentItem: RowLayout {
+                                spacing: 8
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: choiceRow.modelData.title
+                                    font.strikeout: choiceRow.modelData.completed
+                                    elide: Text.ElideRight
+                                }
+                                Label {
+                                    visible: choiceRow.modelData.cycle
+                                    text: qsTr("Would create a cycle")
+                                    color: win.muted
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: editor.blockers.length >= 50
+                                  ? qsTr("A task can be blocked by 50 others at most")
+                                  : qsTr("Type to find a task; Up and Down choose, and Enter adds it. On a blocker, Delete removes it.")
+                        color: win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    Label {
+                        objectName: "editorBlocking"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        visible: editor.blocking.length > 0
+                        text: qsTr("Blocking: %1").arg(editor.blocking.join(", "))
                         wrapMode: Text.Wrap
                     }
                 }

@@ -68,6 +68,9 @@ In either, `Up` and `Down` move along the list, `R` restores the task as it was,
 - **Reminder.** Once there is a date: none, at the due time, or 5, 15 or 30 minutes, 1 or 2 hours, or a day before. A new task starts at 15 minutes, or at the default you set.
 - **Repeats.** Daily, weekly or monthly. Completing a task that repeats adds the next one, due a day, a week or a month on, with its subtasks to do again. The finished one stays as history, and one `Ctrl+Z` takes back both.
 - **Subtasks.** Type one and press `Enter`. On a subtask, `Space` ticks it, `Alt+Up` and `Alt+Down` move it, and `Delete` removes it. The task's row shows how many are done.
+- **Blocked by.** The tasks this one waits for. Type some of a task's title, choose with `Up` and `Down`, and `Enter` adds it; on a blocker, `Delete` removes it. A task that already waits for this one, straight or through others, is shown and cannot be picked, since that would close a circle. A task can wait for 50 others at most.
+
+A row says "Blocked by 2" while two of the tasks it waits for are still to do, and "Blocking 1" when another task waits for it. Completing a blocker frees what waited for it. Deleting a task takes it out of every task's blockers, and `Ctrl+Z` puts it back in them.
 
 ## Reminders
 
@@ -98,9 +101,9 @@ A row that cannot be read is left out and counted; it never costs the rest of th
 
 ## Status
 
-A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, the command palette, and import and export.
+A local-only first version. Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, the command palette, and import and export.
 
-Not here yet: dependencies, time tracking, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
+Not here yet: time tracking, smart views, and sync with the other GSD apps. What a backup holds of these is kept and written back out.
 
 ## Staying in step with the other apps
 

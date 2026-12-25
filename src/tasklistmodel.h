@@ -6,6 +6,7 @@
 #include <QTimeZone>
 #include <QList>
 
+#include "dependencies.h"
 #include "task.h"
 
 // One quadrant's tasks, in the order the pane shows them.
@@ -35,7 +36,9 @@ public:
         SubtaskCountRole,
         // When the task's snooze ends, in milliseconds since 1970, or 0
         // when it is not snoozed.
-        SnoozedUntilRole
+        SnoozedUntilRole,
+        BlockedByRole,
+        BlockingRole
     };
 
     using QAbstractListModel::QAbstractListModel;
@@ -50,7 +53,10 @@ public:
     // The row of a task, or -1; the pane scrolls its list to the selection.
     Q_INVOKABLE int indexOf(const QString &id) const;
     // The day and zone the due dates are counted against.
-    void setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone, const QDateTime &now = {});
+    // `links` counts, over every task and not only the ones listed here,
+    // how many each still waits for and how many wait for it.
+    void setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone, const QDateTime &now = {},
+                  const DependencyGraph::Counts &links = {});
 
 signals:
     void countsChanged();
@@ -59,5 +65,6 @@ private:
     QList<Task> m_tasks;
     QDate m_today;
     QDateTime m_now;
+    DependencyGraph::Counts m_links;
     QTimeZone m_zone{QTimeZone::LocalTime};
 };

@@ -36,6 +36,10 @@ QVariant TaskListModel::data(const QModelIndex &index, int role) const {
     case SubtasksDoneRole:
         return static_cast<int>(std::count_if(task.subtasks.begin(), task.subtasks.end(),
                                               [](const Subtask &subtask) { return subtask.completed; }));
+    case BlockedByRole:
+        return m_links.blockedBy.value(task.id);
+    case BlockingRole:
+        return m_links.blocking.value(task.id);
     case SnoozedUntilRole:
         return m_now.isValid() && task.snoozedUntil.isValid() && task.snoozedUntil > m_now && !task.completed
                    ? static_cast<double>(task.snoozedUntil.toMSecsSinceEpoch())
@@ -50,7 +54,9 @@ QHash<int, QByteArray> TaskListModel::roleNames() const {
     return {{TaskIdRole, "taskId"}, {TitleRole, "title"}, {NoteRole, "note"}, {CompletedRole, "completed"},
             {TagsRole, "tags"}, {HasDueRole, "hasDue"}, {DueDaysRole, "dueDays"}, {DueMinutesRole, "dueMinutes"},
             {RepeatRole, "repeat"}, {SubtasksDoneRole, "subtasksDone"}, {SubtaskCountRole, "subtaskCount"},
-            {SnoozedUntilRole, "snoozedUntil"}};
+            {SnoozedUntilRole, "snoozedUntil"},
+            {BlockedByRole, "blockedBy"},
+            {BlockingRole, "blocking"}};
 }
 
 int TaskListModel::activeCount() const {
@@ -68,9 +74,10 @@ int TaskListModel::indexOf(const QString &id) const {
 }
 
 void TaskListModel::setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone,
-                             const QDateTime &now) {
+                             const QDateTime &now, const DependencyGraph::Counts &links) {
     beginResetModel();
     m_tasks = tasks;
+    m_links = links;
     m_now = now;
     m_today = today;
     m_zone = zone;
