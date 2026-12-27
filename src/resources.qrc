@@ -1,9 +1,17 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="AccentButton.qml">AccentButton.qml</file>
         <file alias="QuadrantPane.qml">QuadrantPane.qml</file>
         <file alias="Chip.qml">Chip.qml</file>
         <file alias="ShelfPane.qml">ShelfPane.qml</file>
+        <file alias="SavedPane.qml">SavedPane.qml</file>
+        <file alias="TodayStrip.qml">TodayStrip.qml</file>
+        <file alias="SweepDialog.qml">SweepDialog.qml</file>
+        <file alias="DashboardDialog.qml">DashboardDialog.qml</file>
+        <file alias="TaskActionMenu.qml">TaskActionMenu.qml</file>
+        <file alias="TaskDetailDialog.qml">TaskDetailDialog.qml</file>
+        <file alias="ShareTaskDialog.qml">ShareTaskDialog.qml</file>
         <file alias="gsd.svg">../share/gsd.svg</file>
         <file alias="gsd-lockup.svg">../share/gsd-lockup.svg</file>
         <file alias="gsd-lockup-dark.svg">../share/gsd-lockup-dark.svg</file>

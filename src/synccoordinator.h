@@ -1,5 +1,6 @@
 #pragma once
 
+#include "accountdeleter.h"
 #include "realtime.h"
 #include "syncauth.h"
 #include "syncengine.h"
@@ -15,7 +16,10 @@
 
 class TaskStore;
 
+enum class SignOutEverywhereOutcome { AllEnded, LocalOnly, Failed };
+
 Q_DECLARE_METATYPE(SyncResult)
+Q_DECLARE_METATYPE(SignOutEverywhereOutcome)
 
 // What the sync does on a thread of its own, since each of its steps waits
 // on the network or the keyring. One thing at a time: what is asked for
@@ -33,6 +37,8 @@ public slots:
     void complete(const QUrl &callback);
     void cancel();
     void run(bool byUser);
+    void deleteAccount(bool eraseLocal);
+    void revokeSessions();
     void forget();
     // Ends the request that is waited on, if any.
     void abort() { m_api.abort(); }
@@ -43,6 +49,8 @@ signals:
     void signInFailed(const QString &kind);
     void signedIn(const QString &userId, const QString &email);
     void ran(const SyncResult &result);
+    void accountDeleted(DeleteAccountOutcome outcome, bool eraseLocal);
+    void sessionsRevoked(SignOutEverywhereOutcome outcome);
 
 private:
     void post(std::function<void()> job);
@@ -85,6 +93,21 @@ class SyncCoordinator : public QObject {
     Q_PROPERTY(QDateTime lastSynced READ lastSynced NOTIFY changed)
     // The same in milliseconds since 1970, and 0 for never.
     Q_PROPERTY(double lastSyncedMs READ lastSyncedMs NOTIFY changed)
+    // Recent sync runs (up to 50, newest first) and totals across all
+    // retained runs.
+    Q_PROPERTY(QVariantList history READ history NOTIFY historyChanged)
+    Q_PROPERTY(QVariantMap historyStats READ historyStats NOTIFY historyChanged)
+    Q_PROPERTY(int historyCount READ historyCount NOTIFY historyChanged)
+    // Account deletion is under way, or why the last attempt did not finish:
+    // "expired", "partial-auth", "partial-retry", "failed", "local-incomplete", or nothing.
+    Q_PROPERTY(bool deletingAccount READ deletingAccount NOTIFY changed)
+    Q_PROPERTY(QString deletionProblem READ deletionProblem NOTIFY changed)
+    // Auto-sync background triggers, periodic interval in minutes, per-item
+    // failed queue entries, and server-wide session revocation state.
+    Q_PROPERTY(bool autoSync READ autoSync WRITE setAutoSync NOTIFY changed)
+    Q_PROPERTY(int syncIntervalMinutes READ syncIntervalMinutes WRITE setSyncIntervalMinutes NOTIFY changed)
+    Q_PROPERTY(QVariantList failedItems READ failedItems NOTIFY changed)
+    Q_PROPERTY(bool signingOutEverywhere READ signingOutEverywhere NOTIFY changed)
 
 public:
     struct Options {
@@ -124,11 +147,28 @@ public:
     int failed() const { return m_failed; }
     QDateTime lastSynced() const { return m_lastSynced; }
     double lastSyncedMs() const { return m_lastSynced.isValid() ? static_cast<double>(m_lastSynced.toMSecsSinceEpoch()) : 0; }
+    QVariantList history() const { return m_history; }
+    QVariantMap historyStats() const { return m_historyStats; }
+    int historyCount() const { return m_historyStats.value(QStringLiteral("totalSyncs")).toInt(); }
+    bool deletingAccount() const { return m_deletingAccount; }
+    QString deletionProblem() const { return m_deletionProblem; }
+    bool autoSync() const;
+    void setAutoSync(bool on);
+    int syncIntervalMinutes() const;
+    void setSyncIntervalMinutes(int minutes);
+    QVariantList failedItems() const;
+    bool signingOutEverywhere() const { return m_signingOutEverywhere; }
 
     Q_INVOKABLE void signIn(const QString &provider);
     Q_INVOKABLE void cancelSignIn();
     Q_INVOKABLE void signOut();
+    Q_INVOKABLE void signOutEverywhere();
+    Q_INVOKABLE bool copyAuthToken() const;
+    Q_INVOKABLE QString retryFailedItem(qint64 queueId);
+    Q_INVOKABLE QString dismissFailedItem(qint64 queueId);
     Q_INVOKABLE void syncNow();
+    Q_INVOKABLE void clearHistory();
+    Q_INVOKABLE void deleteAccount(bool eraseLocal);
     // What becomes of the tasks here under another account: "keep" sends
     // them to it, "fresh" erases them from this device, and "cancel"
     // signs out again.
@@ -146,8 +186,16 @@ public slots:
 
 signals:
     void changed();
+    void historyChanged();
     // A run that left this device as fresh as the server.
     void ranClean();
+    // The cloud account was deleted; erasedLocal says whether this device's
+    // tasks and views were erased too.
+    void accountDeleted(bool erasedLocal);
+    // Result of "Sign out of all devices": signedOut is false when the server
+    // call failed and this device remained signed in; otherSessionsEnded is
+    // false when the server lacks `/api/gsd/sessions` (404).
+    void everywhereSignOutFinished(bool signedOut, bool otherSessionsEnded);
 
 private:
     enum class Account { None, Deciding, In };
@@ -160,7 +208,11 @@ private:
     void stopListening();
     void request(bool byUser);
     void count();
+    void refreshHistory();
+    void applyCadenceInterval();
     void onRan(const SyncResult &result);
+    void onAccountDeleted(DeleteAccountOutcome outcome, bool eraseLocal);
+    void onSessionsRevoked(SignOutEverywhereOutcome outcome);
 
     TaskStore *m_store;
     Options m_options;
@@ -170,8 +222,11 @@ private:
     std::atomic<bool> m_closing{false};
     Account m_account = Account::None;
     bool m_signingIn = false;
+    bool m_deletingAccount = false;
+    bool m_signingOutEverywhere = false;
     bool m_expired = false;
     QString m_problem;
+    QString m_deletionProblem;
     bool m_busy = false;
     bool m_again = false;
     bool m_active = false;
@@ -181,6 +236,8 @@ private:
     bool m_stale = false;
     QDateTime m_lastSynced;
     QDateTime m_lastAttempt;
+    QVariantList m_history;
+    QVariantMap m_historyStats;
     QTimer m_debounce;
     QTimer m_cadence;
     // The server's word of what other devices change, while the window is

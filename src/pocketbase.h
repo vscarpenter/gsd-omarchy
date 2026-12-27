@@ -55,6 +55,10 @@ public:
     // of a collection say: a guest is refused here even where a listing
     // would answer with no items. The fresh token is not kept.
     void confirmIdentity(const QString &ownerId) override;
+    void deleteAccountViaRoute() override;
+    void deleteTaskDirect(const QString &recordId) override;
+    void deleteUserRecord(const QString &userId) override;
+    void revokeAllSessions() override;
 
     QList<OAuthProvider> authMethods();
     AuthResult authWithOAuth2(const QString &provider, const QString &code, const QString &codeVerifier,

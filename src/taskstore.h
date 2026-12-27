@@ -12,6 +12,7 @@
 #include "syncqueue.h"
 #include "reminder.h"
 #include "task.h"
+#include "weeklysweep.h"
 
 // Where the tasks live: one SQLite file, and the only path by which a task
 // changes. Every write stamps updatedAt from the store's clock, which is the
@@ -50,6 +51,22 @@ public:
     // makes a next one.
     std::optional<Task> setCompleted(const QString &id, bool completed, std::optional<Task> *next = nullptr);
     std::optional<Task> setQuadrant(const QString &id, Quadrant quadrant);
+
+    // Saved items, task duplication, and Today's top three picks.
+    std::optional<Task> moveToSaved(const QString &id);
+    std::optional<Task> updateSavedNotes(const QString &id, const QString &notes);
+    std::optional<Task> returnToMatrix(const QString &id, Quadrant quadrant, const QDateTime &dueDate);
+    std::optional<Task> duplicate(const QString &id, const QString &copyTitle);
+    std::optional<Task> setFocus(const QString &id, const std::optional<QString> &focusDate,
+                                 const std::optional<int> &focusRank);
+
+    // Per-device escalation window (0 Off, 1, 2, 3, or 7 days) and weekly sweep state.
+    int escalationWindow() const;
+    void setEscalationWindow(int setting);
+    QDateTime lastSweptAt() const;
+    void setLastSweptAt(const QDateTime &at);
+    WeeklySweep::Reminder sweepReminder() const;
+    void setSweepReminder(const WeeklySweep::Reminder &reminder);
 
     // To the trash. A task that waited for it stops waiting, in the same
     // stroke.
@@ -151,6 +168,10 @@ public:
     void bumpQueueRetry(qint64 id, const QString &error, qint64 attemptAtMs, bool nowFailed);
     // Failed items wait again, each with its five tries back.
     void requeueFailed();
+    // Per-item recovery for a failed sync queue row: retry re-enqueues the
+    // latest local task (or delete); dismiss clears the failure and moves any
+    // unsynced local task to Trash while leaving the cloud copy untouched.
+    QString recoverFailedQueueItem(qint64 queueId, bool retry);
     // Queues the task as it is stored, with no new stamp, so that the
     // server's copy still wins when it is the newer one.
     bool enqueueUpdate(const Task &task);
@@ -192,19 +213,29 @@ public:
     void rememberResurrectOnSight(const QStringList &ids);
     void forgetResurrectOnSight(const QStringList &ids);
 
-    // The last 500 runs, newest first.
+    // The last 500 runs, newest first, totals across them, and clearing them.
     void insertHistory(const SyncHistoryEntry &entry);
     QList<SyncHistoryEntry> history(int limit = 50) const;
+    SyncHistoryStats historyStats() const;
+    void clearHistory();
 
     // Every task, archived and deleted ones too, with the queue and the
     // cursor, in one stroke: for starting afresh under another account.
     bool eraseTasks();
+    // Clears the sync queue and pull cursor while keeping local tasks.
+    bool clearSyncState();
+    // Erases all tasks, archive, trash, custom views, archive settings,
+    // sync queue, history and sync account metadata, keeping deviceId and
+    // reminder settings.
+    bool eraseAllData();
 
 signals:
     void changed();
     // A sync run changed these tasks, so that an undo that would write an
     // older copy of one over it can be forgotten.
     void remoteChanged(const QStringList &ids);
+    // All local data and settings were wiped (account deletion).
+    void dataErased();
 
 private:
     bool run(const QString &sql, const QVariantList &values = {});

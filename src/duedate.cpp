@@ -6,6 +6,10 @@ QDateTime at(const QDate &date, const QTime &time, const QTimeZone &zone) {
     return QDateTime(date, time, zone, QDateTime::TransitionResolution::RelativeToBefore).toUTC();
 }
 
+QDateTime endOfDay(const QDate &date, const QTimeZone &zone) {
+    return QDateTime(date, QTime(23, 59, 59, 999), zone, QDateTime::TransitionResolution::RelativeToBefore).toUTC();
+}
+
 QDate dateOf(const QDateTime &due, const QTimeZone &zone) {
     return due.toTimeZone(zone).date();
 }

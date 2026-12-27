@@ -3,18 +3,20 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// One quadrant of the matrix: its name, how many tasks are still to do, and
-// the tasks themselves.
+// One quadrant of the matrix (or a smart view's task list): its name, how many
+// tasks are still to do, optional "+" quick-composer trigger, drag-and-drop
+// target highlight, and task rows with inline actions and overflow/context menu.
 Rectangle {
     id: pane
 
     required property var tasks
+    // 0..3 in the matrix grid; -1 for a smart view's mixed list.
+    property int quadrantIndex: -1
+    property bool dropTarget: false
     // The time by the app's clock, for a timer that runs, and whether
     // to count its seconds: the window keeps both.
     property double clock: 0
     property bool precise: true
-    // How long a timer has run, as hours, minutes and, when they are
-    // counted, seconds.
     function elapsed(since, now, seconds) {
         const run = Math.max(0, Math.floor((now - since) / 1000))
         const two = n => (n < 10 ? "0" : "") + n
@@ -29,23 +31,23 @@ Rectangle {
     // A list that mixes the quadrants gives the four colors, and each
     // task's disc takes its own.
     property var inks: []
+    property var quadrantNames: [qsTr("Do First"), qsTr("Schedule"), qsTr("Delegate"), qsTr("Eliminate")]
     property string emptyText: qsTr("Nothing here")
-    // The number in the header: the tasks still to do, or, for a list
-    // that may be of completed ones, every task in it.
     property bool countsAll: false
-    signal edit(string taskId)
 
-    // Takes the language so the digits follow a switch of it.
+    signal edit(string taskId)
+    signal inspect(string taskId)
+    signal addTask(int quadrant)
+    signal openMenu(var info, Item anchorItem, real localX, real localY)
+    signal dragMoved(string taskId, string taskTitle, Item sourceItem, real localX, real localY)
+    signal dragFinished(string taskId, Item sourceItem, real localX, real localY)
+
     function digits(count, language) {
         return count.toLocaleString(Qt.locale(), 'f', 0)
     }
 
     readonly property var repeatNames: ({ daily: qsTr("Daily"), weekly: qsTr("Weekly"), monthly: qsTr("Monthly") })
 
-    // How far off a due date is, with its time of day when it has one. What
-    // is overdue only says so. Takes the language as digits() does.
-    // Until when a task's reminders are held: the time when that is today,
-    // and the day otherwise. Takes the language as digits() does.
     function snoozeText(until, language) {
         if (until <= 0)
             return ""
@@ -66,8 +68,10 @@ Rectangle {
 
     readonly property color muted: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.62)
 
-    color: Qt.tint(theme.background, Qt.rgba(ink.r, ink.g, ink.b, 0.06))
-    border.color: Qt.rgba(ink.r, ink.g, ink.b, 0.32)
+    color: dropTarget ? Qt.tint(theme.background, Qt.rgba(ink.r, ink.g, ink.b, 0.14))
+                      : Qt.tint(theme.background, Qt.rgba(ink.r, ink.g, ink.b, 0.06))
+    border.width: dropTarget ? 2 : 1
+    border.color: dropTarget ? ink : Qt.rgba(ink.r, ink.g, ink.b, 0.32)
     radius: theme.radius
     clip: true
 
@@ -78,6 +82,41 @@ Rectangle {
             if (row >= 0)
                 list.positionViewAtIndex(row, ListView.Contain)
         }
+    }
+
+    component ActionPill: Rectangle {
+        id: pill
+        property string label: ""
+        property string tip: ""
+        property bool destructive: false
+        signal triggered()
+
+        implicitWidth: Math.max(24, pillLabel.implicitWidth + 10)
+        implicitHeight: 22
+        radius: Math.min(4, theme.radius)
+        color: pillMouse.containsMouse
+                   ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.12)
+                   : "transparent"
+
+        Label {
+            id: pillLabel
+            anchors.centerIn: parent
+            text: pill.label
+            font.pixelSize: 11
+            font.bold: pill.label === "⋯"
+            color: pill.destructive ? (theme.colors.red || theme.accent)
+                 : pillMouse.containsMouse ? theme.foreground : pane.muted
+        }
+        MouseArea {
+            id: pillMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: pill.triggered()
+        }
+        ToolTip.visible: pillMouse.containsMouse && pill.tip !== ""
+        ToolTip.delay: 400
+        ToolTip.text: pill.tip
     }
 
     ColumnLayout {
@@ -108,6 +147,35 @@ Rectangle {
                 color: pane.ink
                 font.pixelSize: 13
                 font.bold: true
+            }
+            Rectangle {
+                id: addBtn
+                objectName: "addInQuadrant"
+                visible: pane.quadrantIndex >= 0
+                Layout.preferredWidth: 22
+                Layout.preferredHeight: 22
+                radius: Math.min(4, theme.radius)
+                color: addMouse.containsMouse
+                           ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.12)
+                           : "transparent"
+
+                Label {
+                    anchors.centerIn: parent
+                    text: "+"
+                    font.pixelSize: 15
+                    font.bold: true
+                    color: addMouse.containsMouse ? pane.ink : pane.muted
+                }
+                MouseArea {
+                    id: addMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: pane.addTask(pane.quadrantIndex)
+                }
+                ToolTip.visible: addMouse.containsMouse
+                ToolTip.delay: 400
+                ToolTip.text: qsTr("Add to %1").arg(pane.title)
             }
         }
 
@@ -141,14 +209,33 @@ Rectangle {
                 required property int blocking
                 required property int timeSpent
                 required property double runningSince
+                required property bool escalating
+                required property int escalationTarget
+                required property int todayRank
                 readonly property bool selected: taskId === backend.selectedId
+                readonly property bool activeRow: selected || rowHover.hovered
+
+                function menuPayload() {
+                    return {
+                        id: row.taskId,
+                        title: row.title,
+                        completed: row.completed,
+                        quadrant: row.quadrant,
+                        urgent: row.quadrant === 0 || row.quadrant === 2,
+                        runningTimer: row.runningSince > 0
+                    }
+                }
 
                 width: ListView.view.width
                 height: content.implicitHeight + 16
                 radius: Math.min(4, theme.radius)
                 color: selected ? Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g,
                                                                     theme.foreground.b, 0.12))
-                                : "transparent"
+                     : rowHover.hovered ? Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g,
+                                                                            theme.foreground.b, 0.05))
+                     : "transparent"
+
+                HoverHandler { id: rowHover }
 
                 // Which row the keyboard is on, in the quadrant's color.
                 Rectangle {
@@ -162,9 +249,18 @@ Rectangle {
                 }
 
                 MouseArea {
+                    id: rowClick
                     anchors.fill: parent
-                    onClicked: backend.selectedId = row.taskId
-                    onDoubleClicked: pane.edit(row.taskId)
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: mouse => {
+                        backend.selectedId = row.taskId
+                        if (mouse.button === Qt.RightButton)
+                            pane.openMenu(row.menuPayload(), row, mouse.x, mouse.y)
+                    }
+                    onDoubleClicked: mouse => {
+                        if (mouse.button === Qt.LeftButton)
+                            pane.edit(row.taskId)
+                    }
                 }
 
                 RowLayout {
@@ -172,16 +268,68 @@ Rectangle {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    anchors.leftMargin: 12
+                    anchors.leftMargin: pane.quadrantIndex >= 0 ? 6 : 12
                     anchors.rightMargin: 8
-                    spacing: 10
+                    spacing: 8
+
+                    // Drag grip in the 2x2 matrix for moving a task between quadrants.
+                    Item {
+                        id: dragGrip
+                        objectName: "dragGrip"
+                        visible: pane.quadrantIndex >= 0
+                        Layout.preferredWidth: 12
+                        Layout.preferredHeight: 20
+                        Layout.alignment: Qt.AlignTop
+                        opacity: row.activeRow ? 0.75 : 0
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: "⋮⋮"
+                            font.pixelSize: 11
+                            color: pane.muted
+                        }
+                        MouseArea {
+                            id: dragArea
+                            anchors.fill: parent
+                            anchors.margins: -3
+                            preventStealing: true
+                            cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                            property bool dragging: false
+                            property point startPt: Qt.point(0, 0)
+                            onPressed: mouse => {
+                                backend.selectedId = row.taskId
+                                startPt = Qt.point(mouse.x, mouse.y)
+                                dragging = false
+                            }
+                            onPositionChanged: mouse => {
+                                if (!pressed)
+                                    return
+                                if (!dragging && (Math.abs(mouse.x - startPt.x) > 4 || Math.abs(mouse.y - startPt.y) > 4))
+                                    dragging = true
+                                if (dragging)
+                                    pane.dragMoved(row.taskId, row.title, dragGrip, mouse.x, mouse.y)
+                            }
+                            onReleased: mouse => {
+                                if (dragging) {
+                                    dragging = false
+                                    pane.dragFinished(row.taskId, dragGrip, mouse.x, mouse.y)
+                                }
+                            }
+                            onCanceled: {
+                                if (dragging) {
+                                    dragging = false
+                                    pane.dragFinished("", dragGrip, 0, 0)
+                                }
+                            }
+                        }
+                    }
 
                     // The completion disc: a true circle, so its radius is fixed.
                     Rectangle {
                         Layout.preferredWidth: 18
                         Layout.preferredHeight: 18
                         Layout.alignment: Qt.AlignTop
-                        Layout.topMargin: 1
+                        Layout.topMargin: 2
                         radius: 9
                         color: row.completed ? row.ink : "transparent"
                         border.color: row.ink
@@ -198,6 +346,7 @@ Rectangle {
                         MouseArea {
                             anchors.fill: parent
                             anchors.margins: -6
+                            cursorShape: Qt.PointingHandCursor
                             onClicked: {
                                 backend.selectedId = row.taskId
                                 backend.toggleCompleted(row.taskId)
@@ -209,35 +358,127 @@ Rectangle {
                         Layout.fillWidth: true
                         spacing: 2
 
-                        Label {
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: row.title
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 2
-                            elide: Text.ElideRight
-                            font.pixelSize: 14
-                            font.strikeout: row.completed
-                            opacity: row.completed ? 0.5 : 1
+                            spacing: 4
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: row.title
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                font.pixelSize: 14
+                                font.strikeout: row.completed
+                                opacity: row.completed ? 0.5 : 1
+                            }
+
+                            // Task-level quick actions revealed on hover or selection,
+                            // matching the web app's desktop task card actions + overflow menu.
+                            RowLayout {
+                                id: inlineActions
+                                objectName: "rowActions"
+                                visible: row.activeRow
+                                Layout.alignment: Qt.AlignTop
+                                spacing: 2
+
+                                ActionPill {
+                                    objectName: "rowInspectBtn"
+                                    label: qsTr("Details")
+                                    tip: qsTr("View details")
+                                    onTriggered: {
+                                        backend.selectedId = row.taskId
+                                        pane.inspect(row.taskId)
+                                    }
+                                }
+                                ActionPill {
+                                    objectName: "rowSaveBtn"
+                                    label: row.completed ? qsTr("Archive") : qsTr("Save")
+                                    tip: row.completed ? qsTr("Archive the completed task") : qsTr("Move to Saved")
+                                    onTriggered: {
+                                        backend.selectedId = row.taskId
+                                        if (row.completed)
+                                            backend.archive(row.taskId)
+                                        else
+                                            backend.moveToSaved(row.taskId)
+                                    }
+                                }
+                                ActionPill {
+                                    objectName: "rowEditBtn"
+                                    label: qsTr("Edit")
+                                    tip: qsTr("Edit task")
+                                    onTriggered: {
+                                        backend.selectedId = row.taskId
+                                        pane.edit(row.taskId)
+                                    }
+                                }
+                                ActionPill {
+                                    objectName: "rowDeleteBtn"
+                                    label: qsTr("Delete")
+                                    tip: qsTr("Delete the task")
+                                    destructive: true
+                                    onTriggered: {
+                                        backend.selectedId = row.taskId
+                                        backend.remove(row.taskId)
+                                    }
+                                }
+                                ActionPill {
+                                    id: moreBtn
+                                    objectName: "rowMoreBtn"
+                                    label: "⋯"
+                                    tip: qsTr("More actions")
+                                    onTriggered: {
+                                        backend.selectedId = row.taskId
+                                        pane.openMenu(row.menuPayload(), moreBtn, 0, moreBtn.height + 2)
+                                    }
+                                }
+                            }
                         }
-                        // When it is due, whether it repeats, how far its
-                        // subtasks are, then its tags and the note's first line.
+
+                        // Metadata chips row
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
-                            visible: due.visible || repeats.visible || progress.visible || waits.visible
-                                     || holds.visible || timing.visible || tracked.visible || detail.text !== ""
+                            visible: todayBadge.visible || due.visible || escalatingBadge.visible || repeats.visible
+                                     || progress.visible || waits.visible || holds.visible || timing.visible
+                                     || tracked.visible || detail.text !== ""
                             opacity: row.completed ? 0.6 : 1
 
                             Label {
+                                id: todayBadge
+                                objectName: "todayBadge"
+                                visible: row.todayRank > 0 && !row.completed
+                                text: qsTr("Today #%1").arg(pane.digits(row.todayRank, translator.language))
+                                color: theme.accent
+                                font.pixelSize: 12
+                                font.bold: true
+                            }
+                            Label {
                                 id: due
                                 objectName: "due"
-                                // A finished task is no longer due.
                                 visible: row.hasDue && !row.completed
                                 text: pane.dueText(row.dueDays, row.dueMinutes, translator.language)
                                 color: row.dueDays < 0 ? (theme.colors.red || theme.accent)
                                                        : row.dueDays === 0 ? theme.foreground : pane.muted
                                 font.pixelSize: 12
                                 font.bold: row.dueDays <= 0
+                            }
+                            Label {
+                                id: escalatingBadge
+                                objectName: "escalating"
+                                visible: row.escalating && !row.completed && row.escalationTarget >= 0
+                                text: qsTr("Escalating · Mark urgent")
+                                color: row.escalationTarget >= 0 && pane.inks.length > row.escalationTarget
+                                           ? pane.inks[row.escalationTarget]
+                                           : (theme.colors.yellow || theme.accent)
+                                font.pixelSize: 12
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -3
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.markUrgent(row.taskId)
+                                }
                             }
                             Label {
                                 id: repeats
@@ -247,9 +488,6 @@ Rectangle {
                                 color: pane.muted
                                 font.pixelSize: 12
                             }
-                            // How many tasks it still waits for, and how
-                            // many wait for it. A finished task waits for
-                            // nothing; what waits for it is free to go.
                             Label {
                                 id: waits
                                 objectName: "blockedBy"
@@ -266,8 +504,6 @@ Rectangle {
                                 color: pane.muted
                                 font.pixelSize: 12
                             }
-                            // A timer that runs counts up; one that has
-                            // run says what it came to.
                             Label {
                                 id: timing
                                 objectName: "timer"
@@ -276,6 +512,12 @@ Rectangle {
                                 color: theme.foreground
                                 font.pixelSize: 12
                                 font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -3
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.toggleTimer(row.taskId)
+                                }
                             }
                             Label {
                                 id: tracked
@@ -284,6 +526,12 @@ Rectangle {
                                 text: qsTr("Tracked %1").arg(backend.formatMinutes(row.timeSpent, translator.language))
                                 color: pane.muted
                                 font.pixelSize: 12
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -3
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: backend.toggleTimer(row.taskId)
+                                }
                             }
                             Label {
                                 objectName: "snoozed"
@@ -337,7 +585,6 @@ Rectangle {
         }
     }
 
-    // An empty quadrant says so, rather than showing a blank pane.
     Label {
         anchors.centerIn: parent
         anchors.verticalCenterOffset: 12

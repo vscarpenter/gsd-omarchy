@@ -18,6 +18,8 @@ namespace DueTime {
 // inside a gap moves forward by the gap, and one that happens twice takes
 // the first.
 QDateTime at(const QDate &date, const QTime &time, const QTimeZone &zone);
+// The very last millisecond of that local date, for an inclusive range end.
+QDateTime endOfDay(const QDate &date, const QTimeZone &zone);
 
 QDate dateOf(const QDateTime &due, const QTimeZone &zone);
 // Nothing for an all-day due date.

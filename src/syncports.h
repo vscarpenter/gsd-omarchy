@@ -83,6 +83,16 @@ public:
     // refused token lists as an empty account, so an empty listing proves
     // nothing by itself.
     virtual void confirmIdentity(const QString &ownerId) = 0;
+    // Preferred account erasure: deletes tasks and user in one transaction,
+    // throwing HttpError(404) where the server has no such route.
+    virtual void deleteAccountViaRoute() = 0;
+    // Direct deletion of one task record and then the user record, used by
+    // the bounded fallback when the transactional route is absent.
+    virtual void deleteTaskDirect(const QString &recordId) = 0;
+    virtual void deleteUserRecord(const QString &userId) = 0;
+    // Ends every session for the signed-in user by rotating their token key
+    // (`DELETE /api/gsd/sessions`), throwing HttpError(404) when undeployed.
+    virtual void revokeAllSessions() { throw HttpError(404, QStringLiteral("not found")); }
 };
 
 // The way to the store from the engine's thread: runs the work where the

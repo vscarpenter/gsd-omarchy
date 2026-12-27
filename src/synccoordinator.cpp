@@ -2,7 +2,9 @@
 
 #include "taskstore.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QGuiApplication>
 #include <QSet>
 
 SyncWorker::SyncWorker(const QString &baseUrl, TokenStore *tokens, SyncSession *session, StoreGate gate,
@@ -88,11 +90,72 @@ void SyncWorker::run(bool byUser) {
     });
 }
 
+void SyncWorker::deleteAccount(bool eraseLocal) {
+    post([this, eraseLocal] {
+        m_auth.ensureFreshToken();
+        const QString token = m_session->token();
+        const std::optional<Jwt::Payload> payload = Jwt::decode(token);
+        if (token.isEmpty() || !payload) {
+            emit accountDeleted(DeleteAccountOutcome::SessionExpired, eraseLocal);
+            return;
+        }
+        const DeleteAccountOutcome outcome = AccountDeleter::run(m_api, payload->userId, m_throttleMs);
+        if (outcome != DeleteAccountOutcome::Failed && m_session->replaceIf(token, QString()))
+            m_tokens->clear();
+        emit accountDeleted(outcome, eraseLocal);
+    });
+}
+
+void SyncWorker::revokeSessions() {
+    post([this] {
+        try {
+            m_auth.ensureFreshToken();
+        } catch (...) {
+            // Proceed with the current token so revokeAllSessions can distinguish
+            // a rotated session (401 on an unexpired token) from offline failure.
+        }
+        const QString token = m_session->token();
+        if (token.isEmpty()) {
+            emit sessionsRevoked(SignOutEverywhereOutcome::AllEnded);
+            return;
+        }
+        const std::optional<Jwt::Payload> payload = Jwt::decode(token);
+        const bool unexpired = payload.has_value() && payload->expiresAt > m_clock();
+        try {
+            m_api.revokeAllSessions();
+            if (m_session->replaceIf(token, QString()))
+                m_tokens->clear();
+            emit sessionsRevoked(SignOutEverywhereOutcome::AllEnded);
+        } catch (const HttpError &err) {
+            if (err.code == 404) {
+                if (m_session->replaceIf(token, QString()))
+                    m_tokens->clear();
+                emit sessionsRevoked(SignOutEverywhereOutcome::LocalOnly);
+                return;
+            }
+            emit sessionsRevoked(SignOutEverywhereOutcome::Failed);
+        } catch (const Unauthorized &err) {
+            if (err.code == 401 && unexpired) {
+                if (m_session->replaceIf(token, QString()))
+                    m_tokens->clear();
+                emit sessionsRevoked(SignOutEverywhereOutcome::AllEnded);
+                return;
+            }
+            emit sessionsRevoked(SignOutEverywhereOutcome::Failed);
+        } catch (const SyncError &) {
+            emit sessionsRevoked(SignOutEverywhereOutcome::Failed);
+        }
+    });
+}
+
 SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *parent)
     : QObject(parent), m_store(store), m_options(std::move(options)) {
     qRegisterMetaType<SyncResult>();
+    qRegisterMetaType<DeleteAccountOutcome>();
+    qRegisterMetaType<SignOutEverywhereOutcome>();
     if (!m_options.clock)
         m_options.clock = [] { return QDateTime::currentDateTimeUtc(); };
+    refreshHistory();
     if (!m_options.tokens || !store->isOpen())
         return;
 
@@ -148,6 +211,8 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
         emit changed();
     });
     connect(m_worker, &SyncWorker::ran, this, &SyncCoordinator::onRan);
+    connect(m_worker, &SyncWorker::accountDeleted, this, &SyncCoordinator::onAccountDeleted);
+    connect(m_worker, &SyncWorker::sessionsRevoked, this, &SyncCoordinator::onSessionsRevoked);
     m_thread.start();
 
     // A change here is sent shortly after, once the typing has stopped.
@@ -156,13 +221,13 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
     connect(&m_debounce, &QTimer::timeout, this, [this] { request(false); });
     connect(m_store, &TaskStore::changed, this, [this] {
         count();
-        if (signedIn() && m_pending > 0)
+        if (signedIn() && autoSync() && !m_deletingAccount && !m_signingOutEverywhere && m_pending > 0)
             m_debounce.start();
         emit changed();
     });
     // With no word from the server when another device writes, the window
-    // in front asks every two minutes. Out of sight, nothing asks.
-    m_cadence.setInterval(m_options.cadenceMs);
+    // in front asks periodically while auto-sync is enabled.
+    applyCadenceInterval();
     connect(&m_cadence, &QTimer::timeout, this, [this] { request(false); });
 
     // The stream of what other devices change. Between its ending and
@@ -206,7 +271,7 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
     });
     connect(m_realtime, &RealtimeClient::taskEvent, this, [this](const QString &action, const QJsonObject &record) {
         const QString owner = m_session.syncOwner();
-        if (owner.isEmpty() || !signedIn())
+        if (owner.isEmpty() || !signedIn() || m_deletingAccount)
             return;
         // A run reads and writes in steps, and this could land between
         // two of them. The run after it brings what this says, unless it
@@ -287,11 +352,40 @@ void SyncCoordinator::count() {
     m_stale = waiting.pending > 0 && waiting.oldestPending < m_options.clock().toMSecsSinceEpoch() - 3600 * 1000;
 }
 
+void SyncCoordinator::refreshHistory() {
+    m_history.clear();
+    for (const SyncHistoryEntry &entry : m_store->history(50)) {
+        m_history << QVariantMap{{QStringLiteral("timestamp"), static_cast<double>(entry.timestamp)},
+                                 {QStringLiteral("status"), entry.status},
+                                 {QStringLiteral("pushed"), entry.pushedCount},
+                                 {QStringLiteral("pulled"), entry.pulledCount},
+                                 {QStringLiteral("conflicts"), entry.conflictsResolved},
+                                 {QStringLiteral("failed"), entry.failedCount},
+                                 {QStringLiteral("error"), entry.errorMessage},
+                                 {QStringLiteral("durationMs"), static_cast<double>(entry.durationMs)},
+                                 {QStringLiteral("triggeredBy"), entry.triggeredBy}};
+    }
+    const SyncHistoryStats stats = m_store->historyStats();
+    m_historyStats = {{QStringLiteral("totalSyncs"), stats.totalSyncs},
+                      {QStringLiteral("successful"), stats.successful},
+                      {QStringLiteral("pushed"), stats.pushed},
+                      {QStringLiteral("pulled"), stats.pulled}};
+}
+
+void SyncCoordinator::clearHistory() {
+    if (!m_store->isOpen())
+        return;
+    m_store->clearHistory();
+    refreshHistory();
+    emit historyChanged();
+}
+
 void SyncCoordinator::signIn(const QString &provider) {
-    if (!m_worker || m_account != Account::None || m_signingIn)
+    if (!m_worker || m_account != Account::None || m_signingIn || m_deletingAccount)
         return;
     m_signingIn = true;
     m_problem.clear();
+    m_deletionProblem.clear();
     emit changed();
     QMetaObject::invokeMethod(m_worker, [worker = m_worker, provider] { worker->begin(provider); });
 }
@@ -368,15 +462,17 @@ void SyncCoordinator::confirm() {
     m_account = Account::In;
     m_store->requeueFailed();
     count();
-    if (m_active)
+    applyCadenceInterval();
+    if (m_active && autoSync())
         m_cadence.start();
-    catchUp();
+    if (autoSync())
+        catchUp();
 }
 
-// Whether the server's stream is wanted now: signed in, with the window
-// in front or only just left.
+// Whether the server's stream is wanted now: signed in, auto-sync on, with
+// the window in front or only just left.
 bool SyncCoordinator::listens() const {
-    return m_options.realtime && m_realtime && signedIn() && (m_active || m_linger.isActive());
+    return m_options.realtime && m_realtime && signedIn() && autoSync() && (m_active || m_linger.isActive());
 }
 
 void SyncCoordinator::listen() {
@@ -397,6 +493,8 @@ void SyncCoordinator::stopListening() {
 // A sync now. When the stream is to be opened first, the sync follows the
 // stream's first word, so that nothing changes unseen between the two.
 void SyncCoordinator::catchUp() {
+    if (m_deletingAccount || m_signingOutEverywhere || !autoSync())
+        return;
     if (listens() && !m_realtime->running() && !m_reconnect.isActive())
         listen();
     else if (!m_syncAwaitsStream)
@@ -404,7 +502,7 @@ void SyncCoordinator::catchUp() {
 }
 
 void SyncCoordinator::networkRegained() {
-    if (!signedIn())
+    if (!signedIn() || !autoSync() || m_deletingAccount || m_signingOutEverywhere)
         return;
     m_store->requeueFailed();
     // A stream from before may be dead without knowing it.
@@ -422,12 +520,13 @@ void SyncCoordinator::sleeping(bool goingToSleep) {
 }
 
 void SyncCoordinator::signOut() {
-    if (!m_worker)
+    if (!m_worker || m_deletingAccount)
         return;
     m_account = Account::None;
     m_expired = false;
     m_signingIn = false;
     m_problem.clear();
+    m_deletionProblem.clear();
     m_last = {};
     m_debounce.stop();
     m_cadence.stop();
@@ -443,12 +542,26 @@ void SyncCoordinator::signOut() {
 }
 
 void SyncCoordinator::syncNow() {
-    if (!signedIn())
+    if (!signedIn() || m_deletingAccount)
         return;
+    m_deletionProblem.clear();
     // What was given up on is tried again when the person asks.
     m_store->requeueFailed();
     count();
     request(true);
+}
+
+void SyncCoordinator::deleteAccount(bool eraseLocal) {
+    if (!m_worker || !signedIn() || m_deletingAccount)
+        return;
+    m_deletingAccount = true;
+    m_deletionProblem.clear();
+    m_again = false;
+    m_debounce.stop();
+    m_cadence.stop();
+    stopListening();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker, eraseLocal] { worker->deleteAccount(eraseLocal); });
 }
 
 void SyncCoordinator::setActive(bool active) {
@@ -459,12 +572,13 @@ void SyncCoordinator::setActive(bool active) {
         m_cadence.stop();
         // The stream stays a while, so that moving between windows does
         // not open and close it each time.
-        if (signedIn() && m_options.realtime && (m_realtime->running() || m_reconnect.isActive()))
+        if (signedIn() && autoSync() && !m_deletingAccount && !m_signingOutEverywhere && m_options.realtime
+            && (m_realtime->running() || m_reconnect.isActive()))
             m_linger.start();
         return;
     }
     m_linger.stop();
-    if (!signedIn())
+    if (!signedIn() || !autoSync() || m_deletingAccount || m_signingOutEverywhere)
         return;
     m_cadence.start();
     // Coming back to the window is a moment to catch up, unless that has
@@ -478,7 +592,7 @@ void SyncCoordinator::setActive(bool active) {
 }
 
 void SyncCoordinator::request(bool byUser) {
-    if (!signedIn())
+    if (!signedIn() || m_deletingAccount)
         return;
     if (m_busy) {
         m_again = true;
@@ -497,6 +611,8 @@ void SyncCoordinator::onRan(const SyncResult &result) {
     // session that is no more.
     if (m_account != Account::In) {
         m_again = false;
+        refreshHistory();
+        emit historyChanged();
         emit changed();
         return;
     }
@@ -512,13 +628,236 @@ void SyncCoordinator::onRan(const SyncResult &result) {
         m_store->setSetting(QStringLiteral("sync.session"), QString());
     }
     count();
+    refreshHistory();
+    emit historyChanged();
     if (result.clean()) {
         m_lastSynced = m_options.clock();
         emit ranClean();
     }
     emit changed();
-    if (m_again) {
+    if (m_again && !m_deletingAccount) {
         m_again = false;
         request(false);
     }
+}
+
+void SyncCoordinator::onAccountDeleted(DeleteAccountOutcome outcome, bool eraseLocal) {
+    m_deletingAccount = false;
+    switch (outcome) {
+    case DeleteAccountOutcome::Deleted: {
+        m_account = Account::None;
+        m_expired = false;
+        m_problem.clear();
+        m_deletionProblem.clear();
+        m_last = {};
+        m_lastSynced = {};
+        m_again = false;
+        m_session.set(QString());
+        m_store->setSetting(QStringLiteral("sync.email"), QString());
+        m_store->setSetting(QStringLiteral("sync.session"), QString());
+        if (eraseLocal) {
+            QStringList gone;
+            for (const Task &task : m_store->tasks())
+                gone << task.id;
+            for (const ArchivedTask &row : m_store->archived())
+                gone << row.task.id;
+            for (const DeletedTask &row : m_store->trashed())
+                gone << row.task.id;
+            if (m_store->eraseAllData())
+                m_store->announceRemote(gone);
+            else
+                m_deletionProblem = QStringLiteral("local-incomplete");
+        } else {
+            m_store->clearSyncState();
+        }
+        count();
+        refreshHistory();
+        emit historyChanged();
+        emit changed();
+        emit accountDeleted(eraseLocal && m_deletionProblem.isEmpty());
+        return;
+    }
+    case DeleteAccountOutcome::SessionExpired:
+        m_account = Account::None;
+        m_expired = true;
+        m_again = false;
+        m_session.set(QString());
+        m_store->setSetting(QStringLiteral("sync.session"), QString());
+        m_deletionProblem = QStringLiteral("expired");
+        count();
+        emit changed();
+        return;
+    case DeleteAccountOutcome::PartialAuthRejected:
+        m_account = Account::None;
+        m_expired = true;
+        m_again = false;
+        m_session.set(QString());
+        m_store->setSetting(QStringLiteral("sync.session"), QString());
+        m_deletionProblem = QStringLiteral("partial-auth");
+        count();
+        emit changed();
+        return;
+    case DeleteAccountOutcome::PartialRetry:
+        m_account = Account::None;
+        m_expired = false;
+        m_again = false;
+        m_session.set(QString());
+        m_store->setSetting(QStringLiteral("sync.email"), QString());
+        m_store->setSetting(QStringLiteral("sync.session"), QString());
+        m_deletionProblem = QStringLiteral("partial-retry");
+        count();
+        emit changed();
+        return;
+    case DeleteAccountOutcome::Failed:
+        m_deletionProblem = QStringLiteral("failed");
+        if (m_active && autoSync())
+            m_cadence.start();
+        if (listens() && !m_realtime->running() && !m_reconnect.isActive())
+            listen();
+        emit changed();
+        return;
+    }
+}
+
+bool SyncCoordinator::autoSync() const {
+    return m_store->setting(QStringLiteral("sync.auto"), QStringLiteral("1")) != QLatin1String("0");
+}
+
+void SyncCoordinator::setAutoSync(bool on) {
+    if (autoSync() == on)
+        return;
+    m_store->setSetting(QStringLiteral("sync.auto"), on ? QStringLiteral("1") : QStringLiteral("0"));
+    if (!on) {
+        m_debounce.stop();
+        m_cadence.stop();
+        stopListening();
+    } else if (signedIn() && !m_deletingAccount && !m_signingOutEverywhere) {
+        applyCadenceInterval();
+        if (m_active)
+            m_cadence.start();
+        catchUp();
+    }
+    emit changed();
+}
+
+int SyncCoordinator::syncIntervalMinutes() const {
+    static const QList<int> allowed{1, 2, 5, 10, 15, 30};
+    const int parsed = m_store->setting(QStringLiteral("sync.intervalMinutes"), QStringLiteral("2")).toInt();
+    return allowed.contains(parsed) ? parsed : 2;
+}
+
+void SyncCoordinator::setSyncIntervalMinutes(int minutes) {
+    static const QList<int> allowed{1, 2, 5, 10, 15, 30};
+    if (!allowed.contains(minutes) || syncIntervalMinutes() == minutes)
+        return;
+    m_store->setSetting(QStringLiteral("sync.intervalMinutes"), QString::number(minutes));
+    const bool running = m_cadence.isActive();
+    applyCadenceInterval();
+    if (running)
+        m_cadence.start();
+    emit changed();
+}
+
+void SyncCoordinator::applyCadenceInterval() {
+    const QString stored = m_store->setting(QStringLiteral("sync.intervalMinutes"));
+    if (!stored.isEmpty())
+        m_cadence.setInterval(syncIntervalMinutes() * 60 * 1000);
+    else
+        m_cadence.setInterval(m_options.cadenceMs);
+}
+
+QVariantList SyncCoordinator::failedItems() const {
+    if (!signedIn())
+        return {};
+    QVariantList out;
+    for (const QueueItem &item : m_store->failedQueue()) {
+        QString title;
+        if (const auto current = m_store->task(item.taskId))
+            title = current->title;
+        else if (item.payload.has_value())
+            title = item.payload->title;
+        else
+            title = tr("Deleted task");
+        const QString op = item.op == QueueItem::Op::Create   ? QStringLiteral("create")
+                           : item.op == QueueItem::Op::Delete ? QStringLiteral("delete")
+                                                              : QStringLiteral("update");
+        out << QVariantMap{{QStringLiteral("id"), item.id},
+                           {QStringLiteral("taskId"), item.taskId},
+                           {QStringLiteral("title"), title},
+                           {QStringLiteral("operation"), op},
+                           {QStringLiteral("error"), item.lastError},
+                           {QStringLiteral("retries"), item.retryCount}};
+    }
+    return out;
+}
+
+QString SyncCoordinator::retryFailedItem(qint64 queueId) {
+    if (!signedIn() || m_deletingAccount || m_signingOutEverywhere)
+        return {};
+    const QString outcome = m_store->recoverFailedQueueItem(queueId, true);
+    count();
+    emit changed();
+    if (outcome == QLatin1String("queued"))
+        request(true);
+    return outcome;
+}
+
+QString SyncCoordinator::dismissFailedItem(qint64 queueId) {
+    if (!signedIn() || m_deletingAccount || m_signingOutEverywhere)
+        return {};
+    const QString outcome = m_store->recoverFailedQueueItem(queueId, false);
+    count();
+    emit changed();
+    return outcome;
+}
+
+bool SyncCoordinator::copyAuthToken() const {
+    if (!signedIn())
+        return false;
+    const QString token = m_session.token();
+    const std::optional<Jwt::Payload> payload = Jwt::decode(token);
+    if (token.isEmpty() || !payload || payload->expiresAt <= m_options.clock())
+        return false;
+    if (QClipboard *cb = QGuiApplication::clipboard()) {
+        cb->setText(token);
+        return true;
+    }
+    return false;
+}
+
+void SyncCoordinator::signOutEverywhere() {
+    if (!m_worker || !signedIn() || m_deletingAccount || m_signingOutEverywhere)
+        return;
+    m_signingOutEverywhere = true;
+    m_deletionProblem.clear();
+    m_again = false;
+    m_debounce.stop();
+    m_cadence.stop();
+    stopListening();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, &SyncWorker::revokeSessions);
+}
+
+void SyncCoordinator::onSessionsRevoked(SignOutEverywhereOutcome outcome) {
+    m_signingOutEverywhere = false;
+    if (outcome == SignOutEverywhereOutcome::Failed) {
+        if (m_active && autoSync())
+            m_cadence.start();
+        if (listens() && !m_realtime->running() && !m_reconnect.isActive())
+            listen();
+        emit changed();
+        emit everywhereSignOutFinished(false, false);
+        return;
+    }
+    m_account = Account::None;
+    m_expired = false;
+    m_signingIn = false;
+    m_problem.clear();
+    m_deletionProblem.clear();
+    m_last = {};
+    m_session.set(QString());
+    m_store->setSetting(QStringLiteral("sync.email"), QString());
+    m_store->setSetting(QStringLiteral("sync.session"), QString());
+    emit changed();
+    emit everywhereSignOutFinished(true, outcome == SignOutEverywhereOutcome::AllEnded);
 }

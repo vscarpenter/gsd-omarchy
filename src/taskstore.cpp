@@ -1,7 +1,9 @@
 #include "taskstore.h"
 
+#include "escalation.h"
 #include <QHash>
 #include "timetracking.h"
+#include "topthree.h"
 
 #include <QJsonArray>
 
@@ -245,7 +247,7 @@ std::optional<Task> TaskStore::setCompleted(const QString &id, bool completed, s
     if (next)
         next->reset();
     auto current = task(id);
-    if (!m_open || !current)
+    if (!m_open || !current || (current->savedAt.isValid() && completed))
         return std::nullopt;
     if (current->completed == completed)
         return current;
@@ -301,6 +303,128 @@ std::optional<Task> TaskStore::setQuadrant(const QString &id, Quadrant quadrant)
             existing = *current;
     emit changed();
     return current;
+}
+
+std::optional<Task> TaskStore::moveToSaved(const QString &id) {
+    auto current = task(id);
+    if (!m_open || !current || !SavedPlacement::canSave(*current))
+        return std::nullopt;
+    if (current->savedAt.isValid())
+        return current;
+    const QDateTime now = currentTime();
+    current->savedAt = now;
+    current->updatedAt = now;
+    if (!current->notifyBefore)
+        current->notifyBefore = m_reminders.defaultReminder;
+    if (!save(*current, QueueItem::Op::Update))
+        return std::nullopt;
+    for (Task &existing : m_tasks)
+        if (existing.id == id)
+            existing = *current;
+    emit changed();
+    return current;
+}
+
+std::optional<Task> TaskStore::updateSavedNotes(const QString &id, const QString &notes) {
+    auto current = task(id);
+    if (!m_open || !current || !current->savedAt.isValid() || notes.size() > 600)
+        return std::nullopt;
+    current->description = notes;
+    return update(*current);
+}
+
+std::optional<Task> TaskStore::returnToMatrix(const QString &id, Quadrant quadrant, const QDateTime &dueDate) {
+    auto current = task(id);
+    if (!m_open || !current || !current->savedAt.isValid())
+        return std::nullopt;
+    current->savedAt = {};
+    current->urgent = quadrantUrgent(quadrant);
+    current->important = quadrantImportant(quadrant);
+    current->dueDate = dueDate;
+    current->notificationSent = false;
+    current->lastNotificationAt = {};
+    current->snoozedUntil = {};
+    return update(*current);
+}
+
+std::optional<Task> TaskStore::duplicate(const QString &id, const QString &copyTitle) {
+    const auto current = task(id);
+    if (!m_open || !current)
+        return std::nullopt;
+    Task copy = *current;
+    copy.id = newId();
+    copy.title = copyTitle.trimmed().left(80);
+    if (copy.title.isEmpty())
+        copy.title = current->title.left(80);
+    copy.completed = false;
+    copy.completedAt = {};
+    copy.savedAt = {};
+    copy.notificationSent = false;
+    copy.lastNotificationAt = {};
+    copy.snoozedUntil = {};
+    copy.timeEntries.clear();
+    copy.focusDate.reset();
+    copy.focusRank.reset();
+    for (Subtask &sub : copy.subtasks)
+        sub.id = newId();
+    return add(copy);
+}
+
+std::optional<Task> TaskStore::setFocus(const QString &id, const std::optional<QString> &focusDate,
+                                       const std::optional<int> &focusRank) {
+    auto current = task(id);
+    if (!m_open || !current)
+        return std::nullopt;
+    const auto pair = TopThree::validated(focusDate, focusRank);
+    current->focusDate = pair.first;
+    current->focusRank = pair.second;
+    return update(*current);
+}
+
+int TaskStore::escalationWindow() const {
+    bool ok = false;
+    const int val = setting(QStringLiteral("escalationWindow"), QString::number(Escalation::defaultWindowSetting))
+                        .toInt(&ok);
+    return ok ? Escalation::normalizeWindowSetting(val) : Escalation::defaultWindowSetting;
+}
+
+void TaskStore::setEscalationWindow(int setting) {
+    setSetting(QStringLiteral("escalationWindow"), QString::number(Escalation::normalizeWindowSetting(setting)));
+}
+
+QDateTime TaskStore::lastSweptAt() const {
+    const QString text = setting(QStringLiteral("weeklySweep.lastSweptAt"));
+    return text.isEmpty() ? QDateTime() : parseIsoDate(text);
+}
+
+void TaskStore::setLastSweptAt(const QDateTime &at) {
+    setSetting(QStringLiteral("weeklySweep.lastSweptAt"), at.isValid() ? isoDate(at) : QString());
+}
+
+WeeklySweep::Reminder TaskStore::sweepReminder() const {
+    WeeklySweep::Reminder out{false, 7, 9, 0};
+    const QJsonObject obj = QJsonDocument::fromJson(setting(QStringLiteral("weeklySweep.reminder")).toUtf8()).object();
+    if (obj.isEmpty())
+        return out;
+    const int weekday = obj.value(QStringLiteral("weekday")).toInt(7);
+    const QTime t = QTime::fromString(obj.value(QStringLiteral("time")).toString(), QStringLiteral("HH:mm"));
+    if (weekday < 1 || weekday > 7 || !t.isValid())
+        return out;
+    out.enabled = obj.value(QStringLiteral("enabled")).toBool(false);
+    out.weekday = weekday;
+    out.hour = t.hour();
+    out.minute = t.minute();
+    return out;
+}
+
+void TaskStore::setSweepReminder(const WeeklySweep::Reminder &reminder) {
+    const int weekday = std::clamp(reminder.weekday, 1, 7);
+    const QTime t(std::clamp(reminder.hour, 0, 23), std::clamp(reminder.minute, 0, 59));
+    const QJsonObject obj{{QStringLiteral("enabled"), reminder.enabled},
+                          {QStringLiteral("weekday"), weekday},
+                          {QStringLiteral("time"), t.toString(QStringLiteral("HH:mm"))}};
+    setSetting(QStringLiteral("weeklySweep.reminder"),
+               QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)));
 }
 
 bool TaskStore::remove(const QString &id) {
@@ -1000,6 +1124,77 @@ void TaskStore::requeueFailed() {
                            "failed_at = NULL WHERE status = 'failed'"));
 }
 
+QString TaskStore::recoverFailedQueueItem(qint64 queueId, bool retry) {
+    if (!m_open)
+        return {};
+    std::optional<QueueItem> target;
+    for (const QueueItem &row : failedQueue()) {
+        if (row.id == queueId) {
+            target = row;
+            break;
+        }
+    }
+    if (!target)
+        return QStringLiteral("missing");
+
+    const QString taskId = target->taskId;
+    const bool alreadyPending = hasPending(taskId);
+    const auto current = task(taskId);
+    const qint64 nowMs = currentTime().toMSecsSinceEpoch();
+
+    QString outcome;
+    bool movedToTrash = false;
+    const bool ok = atomically([&] {
+        if (!run(QStringLiteral("DELETE FROM sync_queue WHERE task_id = ? AND status = 'failed'"), {taskId}))
+            return false;
+        if (alreadyPending) {
+            outcome = retry ? QStringLiteral("queued") : QStringLiteral("dismissed");
+            return true;
+        }
+        if (retry) {
+            if (!current && target->op != QueueItem::Op::Delete) {
+                outcome = QStringLiteral("missing");
+                return true;
+            }
+            if (current) {
+                if (!enqueue(taskId, QueueItem::Op::Update, &*current, nowMs))
+                    return false;
+            } else {
+                const Task *payloadPtr = target->payload ? &*target->payload : nullptr;
+                if (!enqueue(taskId, QueueItem::Op::Delete, payloadPtr, target->timestamp))
+                    return false;
+            }
+            outcome = QStringLiteral("queued");
+            return true;
+        }
+        if (!current) {
+            outcome = QStringLiteral("dismissed");
+            return true;
+        }
+        if (!run(QStringLiteral("INSERT OR REPLACE INTO deleted_tasks (id, body, deleted_at) VALUES (?, ?, ?)"),
+                 {taskId, QString::fromUtf8(encode(*current)), nowMs})
+            || !run(QStringLiteral("DELETE FROM tasks WHERE id = ?"), {taskId})
+            || !run(QStringLiteral("DELETE FROM archived_tasks WHERE id = ?"), {taskId}))
+            return false;
+        movedToTrash = true;
+        outcome = QStringLiteral("trashed");
+        return true;
+    });
+    if (!ok)
+        return {};
+
+    if (movedToTrash && current) {
+        m_tasks.removeIf([&](const Task &t) { return t.id == taskId; });
+        m_archive.removeIf([&](const ArchivedTask &a) { return a.task.id == taskId; });
+        m_trash.removeIf([&](const DeletedTask &d) { return d.task.id == taskId; });
+        m_trash << DeletedTask{*current, QDateTime::fromMSecsSinceEpoch(nowMs, QTimeZone::UTC)};
+        forgetResurrectOnSight({taskId});
+        emit remoteChanged({taskId});
+    }
+    emit changed();
+    return outcome;
+}
+
 bool TaskStore::enqueueUpdate(const Task &task) {
     return m_open && enqueue(task.id, QueueItem::Op::Update, &task, currentTime().toMSecsSinceEpoch());
 }
@@ -1158,6 +1353,28 @@ QList<SyncHistoryEntry> TaskStore::history(int limit) const {
     return entries;
 }
 
+SyncHistoryStats TaskStore::historyStats() const {
+    SyncHistoryStats stats;
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    if (!m_open || !query.exec(QStringLiteral("SELECT body FROM sync_history")))
+        return stats;
+    while (query.next()) {
+        const SyncHistoryEntry entry =
+            SyncHistoryEntry::fromJson(QJsonDocument::fromJson(query.value(0).toString().toUtf8()).object());
+        ++stats.totalSyncs;
+        if (entry.status == QLatin1String("success"))
+            ++stats.successful;
+        stats.pushed += entry.pushedCount;
+        stats.pulled += entry.pulledCount;
+    }
+    return stats;
+}
+
+void TaskStore::clearHistory() {
+    if (m_open)
+        run(QStringLiteral("DELETE FROM sync_history"));
+}
+
 bool TaskStore::eraseTasks() {
     if (!m_open)
         return false;
@@ -1173,6 +1390,42 @@ bool TaskStore::eraseTasks() {
     m_tasks.clear();
     m_archive.clear();
     m_trash.clear();
+    emit changed();
+    return true;
+}
+
+bool TaskStore::clearSyncState() {
+    if (!m_open)
+        return false;
+    return atomically([&] {
+        return run(QStringLiteral("DELETE FROM sync_queue"))
+               && run(QStringLiteral("DELETE FROM settings WHERE key IN ('sync.cursor', 'sync.resurrect', 'sync.contract')"));
+    });
+}
+
+bool TaskStore::eraseAllData() {
+    if (!m_open)
+        return false;
+    const bool erased = atomically([&] {
+        return run(QStringLiteral("DELETE FROM tasks")) && run(QStringLiteral("DELETE FROM archived_tasks"))
+               && run(QStringLiteral("DELETE FROM deleted_tasks")) && run(QStringLiteral("DELETE FROM sync_queue"))
+               && run(QStringLiteral("DELETE FROM sync_history"))
+               && run(QStringLiteral("DELETE FROM settings WHERE key IN "
+                                     "('smartViews', 'appPreferences', 'archiveSettings', "
+                                     "'escalationWindow', 'weeklySweep.lastSweptAt', "
+                                     "'weeklySweep.reminder', 'weeklySweep.reminderFired', "
+                                     "'sync.cursor', 'sync.resurrect', 'sync.owner', 'sync.contract', "
+                                     "'sync.auto', 'sync.intervalMinutes')"));
+    });
+    if (!erased)
+        return false;
+    m_tasks.clear();
+    m_archive.clear();
+    m_trash.clear();
+    m_views.clear();
+    m_pinned.clear();
+    loadArchiveSettings();
+    emit dataErased();
     emit changed();
     return true;
 }

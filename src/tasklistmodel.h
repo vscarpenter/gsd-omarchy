@@ -3,8 +3,10 @@
 #include <QAbstractListModel>
 #include <QDate>
 #include <QDateTime>
-#include <QTimeZone>
+#include <QHash>
 #include <QList>
+#include <QTimeZone>
+#include <optional>
 
 #include "dependencies.h"
 #include "task.h"
@@ -42,7 +44,12 @@ public:
         BlockedByRole,
         BlockingRole,
         TimeSpentRole,
-        RunningSinceRole
+        RunningSinceRole,
+        // Due-soon escalation state and target quadrant (0 DoFirst, 2 Delegate, -1 none).
+        EscalatingRole,
+        EscalationTargetRole,
+        // 1..3 when picked for today's top three, or 0 otherwise.
+        TodayRankRole
     };
 
     using QAbstractListModel::QAbstractListModel;
@@ -60,7 +67,8 @@ public:
     // `links` counts, over every task and not only the ones listed here,
     // how many each still waits for and how many wait for it.
     void setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone, const QDateTime &now = {},
-                  const DependencyGraph::Counts &links = {});
+                  const DependencyGraph::Counts &links = {}, std::optional<int> escalationWindowDays = std::nullopt,
+                  const QHash<QString, int> &todayRanks = {});
 
 signals:
     void countsChanged();
@@ -71,4 +79,6 @@ private:
     QDateTime m_now;
     DependencyGraph::Counts m_links;
     QTimeZone m_zone{QTimeZone::LocalTime};
+    std::optional<int> m_escalationWindowDays;
+    QHash<QString, int> m_todayRanks;
 };

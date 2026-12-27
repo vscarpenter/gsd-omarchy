@@ -43,6 +43,11 @@ public:
 
     SyncResult run(bool triggeredByUser);
 
+    // Every page of a listing, failing closed on cap, page mismatch,
+    // mid-listing drift or duplicate task ids.
+    static QList<QJsonObject> listAll(SyncRemote &remote, const QString &cursor,
+                                      const std::function<void(const TaskListPage &)> &onPage = {});
+
 private:
     struct RemoteEntry {
         QString recordId;

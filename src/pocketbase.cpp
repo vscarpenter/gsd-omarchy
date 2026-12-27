@@ -62,7 +62,7 @@ QByteArray PocketBaseApi::execute(const QByteArray &verb, const QString &path, c
         if (const QString token = m_token(); !token.isEmpty())
             request.setRawHeader("Authorization", token.toUtf8());
     }
-    if (verb != "GET")
+    if (verb != "GET" && !body.isEmpty())
         request.setHeader(QNetworkRequest::ContentTypeHeader, QByteArrayLiteral("application/json"));
     QNetworkReply *reply = verb == "GET" ? m_network->get(request) : m_network->sendCustomRequest(request, verb, body);
     m_reply = reply;
@@ -130,6 +130,24 @@ void PocketBaseApi::deleteTaskGuarded(const QString &recordId, const QString &ex
 void PocketBaseApi::confirmIdentity(const QString &ownerId) {
     if (authRefresh().userId != ownerId)
         throw IdentityMismatch();
+}
+
+void PocketBaseApi::deleteAccountViaRoute() {
+    execute("DELETE", QStringLiteral("/api/gsd/account"));
+}
+
+void PocketBaseApi::deleteTaskDirect(const QString &recordId) {
+    execute("DELETE",
+            QStringLiteral("/api/collections/tasks/records/") + QString::fromLatin1(QUrl::toPercentEncoding(recordId)));
+}
+
+void PocketBaseApi::deleteUserRecord(const QString &userId) {
+    execute("DELETE",
+            QStringLiteral("/api/collections/users/records/") + QString::fromLatin1(QUrl::toPercentEncoding(userId)));
+}
+
+void PocketBaseApi::revokeAllSessions() {
+    execute("DELETE", QStringLiteral("/api/gsd/sessions"));
 }
 
 QList<OAuthProvider> PocketBaseApi::authMethods() {

@@ -1,10 +1,10 @@
 #include "tasklistmodel.h"
 
+#include "duedate.h"
+#include "escalation.h"
 #include "timetracking.h"
 
 #include <algorithm>
-
-#include "duedate.h"
 
 int TaskListModel::rowCount(const QModelIndex &parent) const {
     return parent.isValid() ? 0 : m_tasks.size();
@@ -57,20 +57,41 @@ QVariant TaskListModel::data(const QModelIndex &index, int role) const {
                    : 0.0;
     case SubtaskCountRole:
         return static_cast<int>(task.subtasks.size());
+    case EscalatingRole:
+        return m_now.isValid() && Escalation::evaluate(task, m_now, m_escalationWindowDays, m_zone).escalating;
+    case EscalationTargetRole: {
+        if (!m_now.isValid())
+            return -1;
+        const Escalation::Result res = Escalation::evaluate(task, m_now, m_escalationWindowDays, m_zone);
+        return res.target.has_value() ? static_cast<int>(Escalation::targetQuadrant(*res.target)) : -1;
+    }
+    case TodayRankRole:
+        return m_todayRanks.value(task.id, 0);
     }
     return {};
 }
 
 QHash<int, QByteArray> TaskListModel::roleNames() const {
-    return {{TaskIdRole, "taskId"}, {TitleRole, "title"}, {NoteRole, "note"}, {CompletedRole, "completed"},
-            {TagsRole, "tags"}, {HasDueRole, "hasDue"}, {DueDaysRole, "dueDays"}, {DueMinutesRole, "dueMinutes"},
-            {RepeatRole, "repeat"}, {SubtasksDoneRole, "subtasksDone"}, {SubtaskCountRole, "subtaskCount"},
+    return {{TaskIdRole, "taskId"},
+            {TitleRole, "title"},
+            {NoteRole, "note"},
+            {CompletedRole, "completed"},
+            {TagsRole, "tags"},
+            {HasDueRole, "hasDue"},
+            {DueDaysRole, "dueDays"},
+            {DueMinutesRole, "dueMinutes"},
+            {RepeatRole, "repeat"},
+            {SubtasksDoneRole, "subtasksDone"},
+            {SubtaskCountRole, "subtaskCount"},
             {SnoozedUntilRole, "snoozedUntil"},
             {QuadrantRole, "quadrant"},
             {BlockedByRole, "blockedBy"},
             {BlockingRole, "blocking"},
             {TimeSpentRole, "timeSpent"},
-            {RunningSinceRole, "runningSince"}};
+            {RunningSinceRole, "runningSince"},
+            {EscalatingRole, "escalating"},
+            {EscalationTargetRole, "escalationTarget"},
+            {TodayRankRole, "todayRank"}};
 }
 
 int TaskListModel::activeCount() const {
@@ -88,13 +109,16 @@ int TaskListModel::indexOf(const QString &id) const {
 }
 
 void TaskListModel::setTasks(const QList<Task> &tasks, const QDate &today, const QTimeZone &zone,
-                             const QDateTime &now, const DependencyGraph::Counts &links) {
+                             const QDateTime &now, const DependencyGraph::Counts &links,
+                             std::optional<int> escalationWindowDays, const QHash<QString, int> &todayRanks) {
     beginResetModel();
     m_tasks = tasks;
     m_links = links;
     m_now = now;
     m_today = today;
     m_zone = zone;
+    m_escalationWindowDays = escalationWindowDays;
+    m_todayRanks = todayRanks;
     endResetModel();
     emit countsChanged();
 }

@@ -33,30 +33,38 @@ ApplicationWindow {
 
     // Single-key shortcuts are off while a text field has the keyboard, or
     // typing a title would complete and delete tasks.
-    readonly property bool typing: captureField.activeFocus || editor.opened || commandPalette.opened
+    readonly property bool typing: captureField.activeFocus || matrixSearchField.activeFocus
+                                   || editor.opened || commandPalette.opened
                                    || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
                                    || settingsDialog.opened || viewMenu.opened || viewEditor.opened
-                                   || accountDialog.opened
+                                   || accountDialog.opened || syncHistoryDialog.opened || deleteAccountDialog.opened
+                                   || savedPane.searching || savedNotesDialog.opened || savedReturnDialog.opened
+                                   || sweepDialog.opened || dashboardDialog.opened
+                                   || taskActionMenu.opened || taskDetailDialog.opened || shareTaskDialog.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
-                                   || accountDialog.opened
+                                   || accountDialog.opened || deleteAccountDialog.opened
+                                   || savedNotesDialog.opened || savedReturnDialog.opened || shareTaskDialog.opened
 
-    // What the window shows: the matrix (0), the archive (1) or the trash (2).
+    // What the window shows: matrix (0), archive (1), trash (2), smart view (3), or Saved (4).
     property int mode: 0
     readonly property bool inMatrix: mode === 0 && !typing
     readonly property bool inShelf: (mode === 1 || mode === 2) && !typing
     // A smart view's list. A task's own keys work in it as in the matrix.
     readonly property bool inView: mode === 3 && !typing
+    readonly property bool inSaved: mode === 4 && !typing
     readonly property bool inTasks: (mode === 0 || mode === 3) && !typing
     readonly property var shelf: mode === 1 ? archivePane : trashPane
     function show(view) {
         mode = view
         matrix.forceActiveFocus()
     }
-    // Only its own mode has a smart view open.
+    // Only its own mode has a smart view open, and leaving Saved clears its filter.
     onModeChanged: {
         if (mode !== 3)
             backend.viewId = ""
+        if (mode !== 4)
+            backend.saved.filter = ""
     }
     function openView(id) {
         backend.viewId = id
@@ -131,6 +139,21 @@ ApplicationWindow {
                 win.show(0)
             win.requestActivate()
         }
+        function onSweepReminderOpened() {
+            if (!win.asking)
+                sweepDialog.openSweep()
+            win.requestActivate()
+        }
+        function onMatrixSearchChanged() {
+            if (matrixSearchField.text !== backend.matrixSearch)
+                matrixSearchField.text = backend.matrixSearch
+        }
+        function onBackupExported(ok) {
+            if (ok) {
+                confirmDialog.hasExported = true
+                deleteAccountDialog.hasExported = true
+            }
+        }
     }
     function startImport() {
         captureProblem.text = ""
@@ -141,6 +164,72 @@ ApplicationWindow {
         backend.chooseExport()
     }
     readonly property bool hasSelection: backend.selectedId !== ""
+    property int captureOverride: -1
+    property bool pendingUndoNotice: false
+    property bool noticeCanUndo: false
+    readonly property var pinnedOrActiveViews: (backend.views || []).filter(
+        v => v.pinned || (win.mode === 3 && v.id === backend.viewId))
+
+    function cycleCaptureQuadrant() {
+        captureOverride = captureOverride >= 3 ? -1 : captureOverride + 1
+    }
+    function submitCapture() {
+        if (captureField.text.trim() === "") {
+            captureField.forceActiveFocus()
+            return
+        }
+        captureProblem.text = backend.capture(captureField.text, captureOverride)
+        if (captureProblem.text === "") {
+            captureField.clear()
+            captureOverride = -1
+            win.mode = 0
+        }
+    }
+    function openFullComposer(quadrant) {
+        const q = quadrant >= 0 ? quadrant : captureOverride
+        editor.openCreate(captureField.text, q)
+        captureField.clear()
+        captureOverride = -1
+        captureProblem.text = ""
+    }
+
+    // Cross-quadrant pointer drag state.
+    property string draggingTaskId: ""
+    property string draggingTaskTitle: ""
+    property int dragTargetQuadrant: -1
+    property real dragX: 0
+    property real dragY: 0
+
+    function quadrantAtPoint(pt) {
+        for (let i = 0; i < 4; ++i) {
+            const p = paneRepeater.itemAt(i)
+            if (!p)
+                continue
+            const local = matrix.mapToItem(p, pt.x, pt.y)
+            if (local.x >= 0 && local.x <= p.width && local.y >= 0 && local.y <= p.height)
+                return i
+        }
+        return -1
+    }
+    function updateDrag(taskId, taskTitle, sourceItem, localX, localY) {
+        const pt = sourceItem.mapToItem(matrix, localX, localY)
+        draggingTaskId = taskId
+        draggingTaskTitle = taskTitle
+        dragX = pt.x
+        dragY = pt.y
+        dragTargetQuadrant = quadrantAtPoint(pt)
+    }
+    function finishDrag(taskId, sourceItem, localX, localY) {
+        if (taskId !== "" && sourceItem) {
+            const pt = sourceItem.mapToItem(matrix, localX, localY)
+            const target = quadrantAtPoint(pt)
+            if (target >= 0)
+                backend.moveToQuadrant(taskId, target)
+        }
+        draggingTaskId = ""
+        draggingTaskTitle = ""
+        dragTargetQuadrant = -1
+    }
 
     // The time, for the rows whose timer runs. It ticks only while one
     // does and the window shows: each second while the window is the one
@@ -166,13 +255,25 @@ ApplicationWindow {
             captureField.forceActiveFocus()
         }
     }
+    Shortcut {
+        sequence: "Shift+N"
+        enabled: !win.typing
+        onActivated: win.openFullComposer(-1)
+    }
     Shortcut { sequence: "C"; enabled: !win.typing; onActivated: backend.showCompleted = !backend.showCompleted }
     // The matrix's keys. Several of them mean something else in the archive
     // and the trash, so each belongs to one view only.
     Shortcut { sequence: "Space"; enabled: win.inTasks && win.hasSelection; onActivated: backend.toggleCompleted(backend.selectedId) }
     Shortcut { sequences: ["Return", "Enter", "E"]; enabled: win.inTasks && win.hasSelection; onActivated: editor.openFor(backend.selectedId) }
+    Shortcut { sequence: "I"; enabled: win.inTasks && win.hasSelection; onActivated: taskDetailDialog.openFor(backend.selectedId) }
+    Shortcut { sequence: "Ctrl+Shift+C"; enabled: win.inTasks && win.hasSelection; onActivated: shareTaskDialog.openFor(backend.selectedId) }
     Shortcut { sequences: ["Delete", "D"]; enabled: win.inTasks && win.hasSelection; onActivated: backend.remove(backend.selectedId) }
     Shortcut { sequence: "A"; enabled: win.inTasks && win.hasSelection; onActivated: backend.archive(backend.selectedId) }
+    Shortcut { sequence: "B"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToSaved(backend.selectedId) }
+    Shortcut { sequence: "Ctrl+F"; enabled: win.inTasks; onActivated: matrixSearchField.forceActiveFocus() }
+    Shortcut { sequence: "U"; enabled: win.inTasks && win.hasSelection; onActivated: backend.markUrgent(backend.selectedId) }
+    Shortcut { sequence: "F"; enabled: win.inTasks && win.hasSelection; onActivated: backend.toggleTodayPick(backend.selectedId) }
+    Shortcut { sequence: "Ctrl+D"; enabled: win.inTasks && win.hasSelection; onActivated: backend.duplicateTask(backend.selectedId) }
     Shortcut { sequence: "Z"; enabled: win.inTasks && win.hasSelection; onActivated: snoozeMenu.openFor(backend.selectedId) }
     Shortcut { sequence: "S"; enabled: win.inTasks && win.hasSelection; onActivated: backend.toggleTimer(backend.selectedId) }
     Shortcut { sequences: ["Up", "K"]; enabled: win.inMatrix; onActivated: backend.moveSelection(0, -1) }
@@ -186,16 +287,26 @@ ApplicationWindow {
     Shortcut { sequence: "2"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 1) }
     Shortcut { sequence: "3"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 2) }
     Shortcut { sequence: "4"; enabled: win.inTasks && win.hasSelection; onActivated: backend.moveToQuadrant(backend.selectedId, 3) }
-    // Into the archive and the trash, and back out.
+    // Into Saved, the archive, the trash, sweep, and dashboard, and back out.
+    Shortcut { sequence: "Shift+S"; enabled: !win.typing; onActivated: win.show(4) }
     Shortcut { sequence: "Shift+A"; enabled: !win.typing; onActivated: win.show(1) }
     Shortcut { sequence: "T"; enabled: !win.typing; onActivated: win.show(2) }
-    Shortcut { sequences: ["Escape", "M"]; enabled: win.inShelf || win.inView; onActivated: win.show(0) }
+    Shortcut { sequence: "W"; enabled: !win.typing; onActivated: sweepDialog.openSweep() }
+    Shortcut { sequence: "G"; enabled: !win.typing; onActivated: dashboardDialog.open() }
+    Shortcut { sequences: ["Escape", "M"]; enabled: win.inShelf || win.inView || win.inSaved; onActivated: win.show(0) }
     Shortcut { sequence: "V"; enabled: !win.typing; onActivated: viewMenu.open() }
     // Their keys: along the list, bring a task back, or delete it for good.
     Shortcut { sequences: ["Up", "K"]; enabled: win.inShelf; onActivated: win.shelf.step(-1) }
     Shortcut { sequences: ["Down", "J"]; enabled: win.inShelf; onActivated: win.shelf.step(1) }
     Shortcut { sequence: "R"; enabled: win.inShelf; onActivated: win.shelf.restoreCurrent() }
     Shortcut { sequences: ["Delete", "D"]; enabled: win.inShelf; onActivated: win.shelf.removeCurrent() }
+    // Saved's keys: step, edit notes, return to matrix, delete to trash, or focus search.
+    Shortcut { sequences: ["Up", "K"]; enabled: win.inSaved; onActivated: savedPane.step(-1) }
+    Shortcut { sequences: ["Down", "J"]; enabled: win.inSaved; onActivated: savedPane.step(1) }
+    Shortcut { sequences: ["Return", "Enter", "E"]; enabled: win.inSaved; onActivated: savedPane.editCurrentNotes() }
+    Shortcut { sequence: "R"; enabled: win.inSaved; onActivated: savedPane.returnCurrent() }
+    Shortcut { sequences: ["Delete", "D"]; enabled: win.inSaved; onActivated: savedPane.deleteCurrent() }
+    Shortcut { sequence: "Ctrl+F"; enabled: win.inSaved; onActivated: savedPane.focusSearch() }
     // In a text field these two belong to the text.
     Shortcut { sequences: [StandardKey.Undo]; enabled: !win.typing && backend.canUndo; onActivated: backend.undo() }
     Shortcut { sequences: [StandardKey.Redo]; enabled: !win.typing && backend.canRedo; onActivated: backend.redo() }
@@ -212,7 +323,18 @@ ApplicationWindow {
             if (backend.viewId === "" && win.mode === 3)
                 win.show(0)
         }
+        function onHistoryChanged() {
+            if (!backend.canUndo) {
+                win.pendingUndoNotice = false
+                win.noticeCanUndo = false
+                return
+            }
+            win.pendingUndoNotice = true
+            Qt.callLater(() => { win.pendingUndoNotice = false })
+        }
         function onNotice(text) {
+            win.noticeCanUndo = win.pendingUndoNotice && backend.canUndo
+            win.pendingUndoNotice = false
             notice.text = text
             noticeTimer.restart()
         }
@@ -277,30 +399,76 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     readonly property var parsed: backend.preview(text)
                     onTextEdited: captureProblem.text = ""
-                    onAccepted: {
-                        if (text.trim() === "")
-                            return
-                        captureProblem.text = backend.capture(text)
-                        // The text stays put when it was refused, and the
-                        // field keeps the keyboard for the next task.
-                        if (captureProblem.text === "") {
-                            clear()
-                            // The new task is in the matrix, so that is shown.
-                            win.mode = 0
+                    onAccepted: win.submitCapture()
+                    Keys.onPressed: event => {
+                        if (event.matches(StandardKey.Paste) && backend.hasMultiLineClipboard()) {
+                            captureProblem.text = backend.captureLines(backend.clipboardText(), win.captureOverride)
+                            if (captureProblem.text === "") {
+                                captureField.clear()
+                                win.captureOverride = -1
+                                win.mode = 0
+                            }
+                            event.accepted = true
+                        } else if ((event.modifiers & Qt.ControlModifier)
+                                   && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+                            win.openFullComposer(-1)
+                            event.accepted = true
                         }
                     }
                     Keys.onEscapePressed: matrix.forceActiveFocus()
                 }
 
-                // Where the task will land, as it is typed.
-                Label {
-                    objectName: "captureQuadrant"
-                    Layout.minimumWidth: 96
-                    horizontalAlignment: Text.AlignHCenter
-                    readonly property bool resting: captureField.text.trim() === ""
-                    text: resting ? qsTr("Auto") : win.quadrantNames[captureField.parsed.quadrant]
-                    color: resting ? win.muted : win.quadrantInks[captureField.parsed.quadrant]
-                    font.bold: !resting
+                // Where the task will land, as it is typed; clicking cycles an explicit override.
+                Rectangle {
+                    objectName: "captureQuadrantPill"
+                    Layout.minimumWidth: 88
+                    implicitWidth: captureQuadrantLabel.implicitWidth + 20
+                    implicitHeight: 34
+                    radius: Math.min(17, theme.radius + 12)
+                    color: capturePillMouse.containsMouse
+                               ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.1)
+                               : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.04)
+                    border.color: win.captureOverride >= 0
+                                      ? win.quadrantInks[win.captureOverride]
+                                      : Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.18)
+
+                    Label {
+                        id: captureQuadrantLabel
+                        objectName: "captureQuadrant"
+                        anchors.centerIn: parent
+                        readonly property bool resting: captureField.text.trim() === "" && win.captureOverride < 0
+                        readonly property int effectiveQuadrant: win.captureOverride >= 0
+                                                                     ? win.captureOverride
+                                                                     : captureField.parsed.quadrant
+                        text: resting ? qsTr("Auto") : win.quadrantNames[effectiveQuadrant]
+                        color: resting ? win.muted : win.quadrantInks[effectiveQuadrant]
+                        font.bold: !resting
+                        font.pixelSize: 12
+                    }
+                    MouseArea {
+                        id: capturePillMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.cycleCaptureQuadrant()
+                    }
+                    ToolTip.visible: capturePillMouse.containsMouse
+                    ToolTip.delay: 400
+                    ToolTip.text: qsTr("Click to cycle target quadrant")
+                }
+
+                Chip {
+                    objectName: "captureDetailsBtn"
+                    text: qsTr("Details")
+                    on: false
+                    onClicked: win.openFullComposer(-1)
+                }
+
+                AccentButton {
+                    objectName: "captureAddBtn"
+                    text: qsTr("Add")
+                    implicitHeight: 34
+                    onClicked: win.submitCapture()
                 }
             }
 
@@ -322,32 +490,233 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
             }
 
+            // Matrix summary caption, pinned smart views strip, and live in-matrix filter.
+            RowLayout {
+                id: matrixToolbar
+                objectName: "matrixToolbar"
+                Layout.fillWidth: true
+                visible: (win.mode === 0 || win.mode === 3)
+                         && (backend.taskCount > 0 || win.pinnedOrActiveViews.length > 0
+                             || backend.matrixSearch !== "" || matrixSearchField.activeFocus || win.mode === 3)
+                spacing: 8
+
+                RowLayout {
+                    spacing: 6
+
+                    Rectangle {
+                        implicitWidth: activeCapLabel.implicitWidth + 14
+                        implicitHeight: 24
+                        radius: Math.min(12, theme.radius + 8)
+                        color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.07)
+                        Label {
+                            id: activeCapLabel
+                            objectName: "matrixCaptionActive"
+                            anchors.centerIn: parent
+                            text: qsTr("%1 active").arg(win.digits(backend.matrixCaption.active || 0, translator.language))
+                            font.pixelSize: 12
+                            font.bold: true
+                        }
+                    }
+                    Rectangle {
+                        implicitWidth: doneCapLabel.implicitWidth + 14
+                        implicitHeight: 24
+                        radius: Math.min(12, theme.radius + 8)
+                        color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.05)
+                        Label {
+                            id: doneCapLabel
+                            objectName: "matrixCaptionDone"
+                            anchors.centerIn: parent
+                            text: qsTr("%1 done").arg(win.digits(backend.matrixCaption.completed || 0, translator.language))
+                            color: win.muted
+                            font.pixelSize: 12
+                        }
+                    }
+                    Rectangle {
+                        visible: (backend.matrixCaption.overdue || 0) > 0
+                        implicitWidth: overdueCapLabel.implicitWidth + 14
+                        implicitHeight: 24
+                        radius: Math.min(12, theme.radius + 8)
+                        color: Qt.tint(theme.background, Qt.rgba(1, 0.2, 0.2, 0.14))
+                        Label {
+                            id: overdueCapLabel
+                            objectName: "matrixCaptionOverdue"
+                            anchors.centerIn: parent
+                            text: qsTr("%1 overdue").arg(win.digits(backend.matrixCaption.overdue || 0, translator.language))
+                            color: theme.colors.red || theme.accent
+                            font.pixelSize: 12
+                            font.bold: true
+                        }
+                    }
+                }
+
+                Flow {
+                    id: smartViewStrip
+                    objectName: "smartViewStrip"
+                    Layout.fillWidth: true
+                    visible: (win.mode === 0 || win.mode === 3) && win.pinnedOrActiveViews.length > 0
+                    spacing: 8
+
+                    Chip {
+                        objectName: "stripAllTasks"
+                        text: qsTr("All tasks")
+                        on: win.mode === 0
+                        onClicked: win.show(0)
+                    }
+                    Repeater {
+                        model: win.pinnedOrActiveViews
+                        delegate: Chip {
+                            required property var modelData
+                            objectName: "stripView-" + modelData.id
+                            text: win.viewLabel(modelData.id, modelData.name) + " · "
+                                  + win.digits(modelData.count, translator.language)
+                            on: win.mode === 3 && backend.viewId === modelData.id
+                            onClicked: win.openView(modelData.id)
+                        }
+                    }
+                    Chip {
+                        objectName: "stripMoreViews"
+                        text: qsTr("Views…")
+                        on: false
+                        onClicked: viewMenu.open()
+                    }
+                }
+
+                Item {
+                    Layout.fillWidth: !smartViewStrip.visible
+                }
+
+                TextField {
+                    id: matrixSearchField
+                    objectName: "matrixSearch"
+                    Layout.preferredWidth: 200
+                    placeholderText: qsTr("Filter tasks…")
+                    Material.roundedScale: theme.radius
+                    onTextChanged: {
+                        if (backend.matrixSearch !== text)
+                            backend.matrixSearch = text
+                    }
+                    Keys.onEscapePressed: event => {
+                        if (text !== "") {
+                            text = ""
+                            backend.matrixSearch = ""
+                        }
+                        matrix.forceActiveFocus()
+                        event.accepted = true
+                    }
+                    Keys.onDownPressed: matrix.forceActiveFocus()
+                }
+                ToolButton {
+                    objectName: "matrixSearchClear"
+                    visible: matrixSearchField.text !== ""
+                    text: "×"
+                    Accessible.name: qsTr("Clear search")
+                    onClicked: {
+                        matrixSearchField.text = ""
+                        backend.matrixSearch = ""
+                        matrix.forceActiveFocus()
+                    }
+                }
+            }
+
+            TodayStrip {
+                id: todayStrip
+                Layout.fillWidth: true
+                visible: win.mode === 0 && backend.taskCount > 0
+                         && (picks.length > 0 || backend.todayNeedsTidy || backend.todayHasFreeSlot
+                             || backend.sweepEntryShown)
+                inks: win.quadrantInks
+                quadrantNames: win.quadrantNames
+                onOpenTask: taskId => editor.openFor(taskId)
+                onOpenSweep: () => sweepDialog.openSweep()
+            }
+
             StackLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 currentIndex: win.mode
 
-            GridLayout {
-                columns: 2
-                rowSpacing: 12
-                columnSpacing: 12
-                uniformCellWidths: true
-                uniformCellHeights: true
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                Repeater {
-                    model: 4
-                    delegate: QuadrantPane {
-                        required property int index
-                        objectName: "pane" + index
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        tasks: backend.quadrants[index]
-                        title: win.quadrantNames[index]
-                        hint: win.quadrantHints[index]
-                        ink: win.quadrantInks[index]
-                        clock: win.clock
-                        precise: win.active
-                        onEdit: taskId => editor.openFor(taskId)
+                GridLayout {
+                    anchors.fill: parent
+                    visible: !filteredEmptyBox.visible
+                    columns: 2
+                    rowSpacing: 12
+                    columnSpacing: 12
+                    uniformCellWidths: true
+                    uniformCellHeights: true
+
+                    Repeater {
+                        id: paneRepeater
+                        model: 4
+                        delegate: QuadrantPane {
+                            required property int index
+                            objectName: "pane" + index
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            quadrantIndex: index
+                            dropTarget: win.draggingTaskId !== "" && win.dragTargetQuadrant === index
+                            tasks: backend.quadrants[index]
+                            title: win.quadrantNames[index]
+                            hint: win.quadrantHints[index]
+                            ink: win.quadrantInks[index]
+                            inks: win.quadrantInks
+                            quadrantNames: win.quadrantNames
+                            clock: win.clock
+                            precise: win.active
+                            onEdit: taskId => editor.openFor(taskId)
+                            onInspect: taskId => taskDetailDialog.openFor(taskId)
+                            onAddTask: q => win.openFullComposer(q)
+                            onOpenMenu: (info, anchorItem, lx, ly) => taskActionMenu.openForTask(info, anchorItem, lx, ly)
+                            onDragMoved: (taskId, taskTitle, src, lx, ly) => win.updateDrag(taskId, taskTitle, src, lx, ly)
+                            onDragFinished: (taskId, src, lx, ly) => win.finishDrag(taskId, src, lx, ly)
+                        }
+                    }
+                }
+
+                // Shown when a live matrix search narrows the board to zero matches.
+                Rectangle {
+                    id: filteredEmptyBox
+                    objectName: "matrixFilteredEmpty"
+                    anchors.fill: parent
+                    visible: backend.matrixSearch.trim() !== "" && (backend.matrixCaption.matchCount || 0) === 0
+                    color: Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.04))
+                    border.color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.2)
+                    radius: theme.radius
+
+                    ColumnLayout {
+                        anchors.centerIn: parent
+                        width: Math.min(420, parent.width - 48)
+                        spacing: 8
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("No tasks match \"%1\"").arg(backend.matrixSearch.trim().slice(0, 60))
+                            font.pixelSize: 16
+                            font.bold: true
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: qsTr("Your tasks are still here — this view is just narrowed.")
+                            color: win.muted
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.Wrap
+                        }
+                        Chip {
+                            objectName: "clearMatrixSearchBtn"
+                            Layout.alignment: Qt.AlignHCenter
+                            text: qsTr("Clear search")
+                            on: false
+                            onClicked: {
+                                matrixSearchField.text = ""
+                                backend.matrixSearch = ""
+                                matrix.forceActiveFocus()
+                            }
+                        }
                     }
                 }
             }
@@ -395,11 +764,25 @@ ApplicationWindow {
                 hint: qsTr("Smart view")
                 ink: theme.accent
                 inks: win.quadrantInks
+                quadrantNames: win.quadrantNames
                 emptyText: win.viewEmpty(backend.viewId)
                 countsAll: true
                 clock: win.clock
                 precise: win.active
                 onEdit: taskId => editor.openFor(taskId)
+                onInspect: taskId => taskDetailDialog.openFor(taskId)
+                onOpenMenu: (info, anchorItem, lx, ly) => taskActionMenu.openForTask(info, anchorItem, lx, ly)
+            }
+            SavedPane {
+                id: savedPane
+                objectName: "saved"
+                entries: backend.saved
+                inks: win.quadrantInks
+                onEditNotes: (taskId, title, note) => savedNotesDialog.openFor(taskId, title, note)
+                onReturnToMatrix: (taskId, title, quadrant, dueDate, dueTime) =>
+                    savedReturnDialog.openFor(taskId, title, quadrant, dueDate, dueTime)
+                onShareSaved: taskId => shareTaskDialog.openFor(taskId)
+                onDeleteSaved: taskId => backend.remove(taskId)
             }
             }
 
@@ -421,7 +804,22 @@ ApplicationWindow {
                     Timer {
                         id: noticeTimer
                         interval: 8000
-                        onTriggered: notice.text = Qt.binding(() => notice.resting)
+                        onTriggered: {
+                            win.noticeCanUndo = false
+                            notice.text = Qt.binding(() => notice.resting)
+                        }
+                    }
+                }
+                Chip {
+                    objectName: "noticeUndoBtn"
+                    visible: noticeTimer.running && win.noticeCanUndo && backend.canUndo
+                    text: qsTr("Undo")
+                    on: false
+                    onClicked: {
+                        win.noticeCanUndo = false
+                        backend.undo()
+                        noticeTimer.stop()
+                        notice.text = Qt.binding(() => notice.resting)
                     }
                 }
                 Label {
@@ -452,6 +850,7 @@ ApplicationWindow {
                 Repeater {
                     model: [
                         { view: 0, label: qsTr("Matrix") },
+                        { view: 4, label: qsTr("Saved %1").arg(win.digits(backend.saved.totalCount, translator.language)) },
                         { view: 1, label: qsTr("Archive %1").arg(win.digits(backend.archived.count, translator.language)) },
                         { view: 2, label: qsTr("Trash %1").arg(win.digits(backend.trashed.count, translator.language)) },
                         { view: 3, label: qsTr("Views") }
@@ -470,9 +869,45 @@ ApplicationWindow {
                     }
                 }
                 Label {
+                    objectName: "dashboardLink"
+                    text: qsTr("Dashboard")
+                    color: dashboardDialog.opened ? theme.foreground : win.muted
+                    font.bold: dashboardDialog.opened
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        onClicked: dashboardDialog.open()
+                    }
+                }
+                Label {
                     text: qsTr("? for shortcuts")
                     color: win.muted
                 }
+            }
+        }
+
+        // Floating drag card shown while dragging a task across quadrants.
+        Rectangle {
+            objectName: "dragPreview"
+            visible: win.draggingTaskId !== ""
+            z: 100
+            x: Math.max(8, Math.min(matrix.width - width - 8, win.dragX + 12))
+            y: Math.max(8, Math.min(matrix.height - height - 8, win.dragY - 16))
+            width: Math.min(280, dragLabel.implicitWidth + 24)
+            height: 32
+            radius: Math.min(6, theme.radius + 2)
+            color: theme.background
+            border.width: 2
+            border.color: win.dragTargetQuadrant >= 0 ? win.quadrantInks[win.dragTargetQuadrant] : theme.accent
+
+            Label {
+                id: dragLabel
+                anchors.centerIn: parent
+                width: parent.width - 16
+                text: "⋮⋮ " + win.draggingTaskTitle
+                font.pixelSize: 13
+                font.bold: true
+                elide: Text.ElideRight
             }
         }
     }
@@ -487,7 +922,8 @@ ApplicationWindow {
         modal: true
         // Leaving goes through dismiss(), which asks before changes are lost.
         closePolicy: Popup.NoAutoClose
-        title: qsTr("Edit task")
+        readonly property bool creating: taskId === ""
+        title: creating ? qsTr("New task") : qsTr("Edit task")
         Material.roundedScale: theme.radius
         // Material's own dialog background leaves the content see-through
         // with a custom window color.
@@ -497,7 +933,10 @@ ApplicationWindow {
             radius: theme.radius
         }
         property string taskId: ""
+        property bool taskCompleted: false
         property string recurrence: "none"
+        property int snoozeMinutes: -1
+        property double initialSnoozedMs: 0
         // The draft as the editor opened on it, to tell whether it changed.
         property string loaded: ""
         // The question asked before changes are thrown away.
@@ -533,17 +972,18 @@ ApplicationWindow {
                 const row = subtasks.get(i)
                 rows.push({ id: row.subtaskId, title: row.title, completed: row.completed })
             }
-            return { title: titleField.text, note: noteField.text, urgent: urgentBox.checked,
-                     important: importantBox.checked, tags: tagsField.text, dueDate: dateField.text,
-                     dueTime: timeField.text, reminder: reminder, recurrence: recurrence, subtasks: rows,
-                     typedSubtask: subtaskField.text, blockers: blockers.map(blocker => blocker.id),
-                     estimate: estimateField.text }
+            const out = { title: titleField.text, note: noteField.text, urgent: urgentBox.checked,
+                          important: importantBox.checked, tags: tagsField.text, dueDate: dateField.text,
+                          dueTime: timeField.text, reminder: reminder, recurrence: recurrence, subtasks: rows,
+                          typedSubtask: subtaskField.text, blockers: blockers.map(blocker => blocker.id),
+                          estimate: estimateField.text }
+            if (snoozeMinutes >= 0)
+                out.snoozeMinutes = snoozeMinutes
+            return out
         }
-        function openFor(id) {
-            const task = backend.task(id)
-            if (task.id === undefined)
-                return
-            taskId = id
+        function populateEditor(task) {
+            taskId = task.id || ""
+            taskCompleted = Boolean(task.completed)
             titleField.text = task.title
             noteField.text = task.note
             urgentBox.checked = task.urgent
@@ -554,6 +994,8 @@ ApplicationWindow {
             recurrence = task.recurrence
             reminderOptions = task.reminderOptions
             reminder = task.reminder
+            snoozeMinutes = -1
+            initialSnoozedMs = task.snoozedUntilMs || 0
             subtasks.clear()
             for (const subtask of task.subtasks)
                 subtasks.append({ subtaskId: subtask.id, title: subtask.title, completed: subtask.completed })
@@ -570,9 +1012,18 @@ ApplicationWindow {
             scroller.contentY = 0
             open()
         }
+        function openFor(id) {
+            const task = backend.task(id)
+            if (task.id === undefined)
+                return
+            populateEditor(task)
+        }
+        function openCreate(captureText, quadrantOverride) {
+            populateEditor(backend.blankTask(captureText || "", quadrantOverride === undefined ? -1 : quadrantOverride))
+        }
         function save() {
             confirming = false
-            editorProblem.text = backend.save(taskId, draft())
+            editorProblem.text = creating ? backend.createTask(draft()) : backend.save(taskId, draft())
             if (editorProblem.text === "")
                 close()
         }
@@ -814,6 +1265,20 @@ ApplicationWindow {
                         font.pixelSize: 12
                         wrapMode: Text.Wrap
                     }
+                    Label {
+                        objectName: "editorEscalationHint"
+                        Layout.fillWidth: true
+                        readonly property int target: backend.editorEscalationTarget(
+                            urgentBox.checked ? (importantBox.checked ? 0 : 2) : (importantBox.checked ? 1 : 3),
+                            dateField.text, false, false)
+                        visible: target >= 0
+                        text: target >= 0 ? qsTr("Escalating: moves to %1 when marked urgent").arg(win.quadrantNames[target])
+                                          : ""
+                        color: target >= 0 ? win.quadrantInks[target] : win.muted
+                        font.pixelSize: 12
+                        font.bold: true
+                        wrapMode: Text.Wrap
+                    }
                     Flow {
                         Layout.fillWidth: true
                         spacing: 8
@@ -868,6 +1333,35 @@ ApplicationWindow {
                         onWantedChanged: follow()
                         onModelChanged: follow()
                         onActivated: editor.reminder = currentValue
+                    }
+
+                    // Snooze presets inside the editor for existing incomplete tasks,
+                    // matching the web EditDrawer's SnoozeField.
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        visible: !editor.creating && !editor.taskCompleted && dateField.text.trim() !== ""
+                        spacing: 6
+
+                        Label {
+                            text: qsTr("Snooze")
+                            font.bold: true
+                        }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Repeater {
+                                model: backend.snoozeOptions(editor.taskId)
+                                delegate: Chip {
+                                    required property var modelData
+                                    objectName: "editorSnooze-" + modelData.minutes
+                                    text: modelData.label
+                                    on: editor.snoozeMinutes === modelData.minutes
+                                    onClicked: editor.snoozeMinutes =
+                                        (editor.snoozeMinutes === modelData.minutes ? -1 : modelData.minutes)
+                                }
+                            }
+                        }
                     }
 
                     Label {
@@ -1116,6 +1610,19 @@ ApplicationWindow {
                     visible: !editor.confirming
                     spacing: 8
 
+                    Button {
+                        objectName: "editorDelete"
+                        visible: !editor.creating
+                        text: qsTr("Delete")
+                        flat: true
+                        Material.foreground: theme.colors.red || theme.accent
+                        Material.roundedScale: theme.radius
+                        onClicked: {
+                            const id = editor.taskId
+                            editor.close()
+                            backend.remove(id)
+                        }
+                    }
                     Item { Layout.fillWidth: true }
                     Button {
                         text: qsTr("Cancel")
@@ -1123,22 +1630,11 @@ ApplicationWindow {
                         Material.roundedScale: theme.radius
                         onClicked: editor.dismiss()
                     }
-                    Button {
+                    AccentButton {
                         id: saveButton
                         objectName: "editorSave"
-                        text: qsTr("Save")
-                        highlighted: true
-                        Material.roundedScale: theme.radius
+                        text: editor.creating ? qsTr("Add task") : qsTr("Save")
                         onClicked: editor.save()
-                        // A highlighted button colors its caption by Material's own
-                        // rule, not Material.foreground, so it can't read on every accent.
-                        contentItem: Label {
-                            text: saveButton.text
-                            font: saveButton.font
-                            color: theme.accentForeground
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
                     }
                 }
                 // Leaving with changes asks first. Keeping them is the answer
@@ -1161,20 +1657,11 @@ ApplicationWindow {
                         Material.roundedScale: theme.radius
                         onClicked: editor.close()
                     }
-                    Button {
+                    AccentButton {
                         id: keepButton
                         objectName: "editorKeep"
                         text: qsTr("Keep editing")
-                        highlighted: true
-                        Material.roundedScale: theme.radius
                         onClicked: editor.keepEditing()
-                        contentItem: Label {
-                            text: keepButton.text
-                            font: keepButton.font
-                            color: theme.accentForeground
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
                     }
                 }
             }
@@ -1275,20 +1762,11 @@ ApplicationWindow {
                     Material.roundedScale: theme.radius
                     onClicked: backend.applyImport(true)
                 }
-                Button {
+                AccentButton {
                     id: mergeButton
                     objectName: "importMerge"
                     text: qsTr("Merge")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
                     onClicked: backend.applyImport(false)
-                    contentItem: Label {
-                        text: mergeButton.text
-                        font: mergeButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
                 }
             }
         }
@@ -1311,15 +1789,24 @@ ApplicationWindow {
         property string consequence: ""
         property string actionLabel: ""
         property var then: null
+        property bool offerExport: false
+        property bool exportFirst: false
+        property bool hasExported: false
 
-        function ask(what, cost, label, action) {
+        function ask(what, cost, label, action, withExportGate) {
             question = what
             consequence = cost
             actionLabel = label
             then = action
+            offerExport = Boolean(withExportGate)
+            exportFirst = false
+            hasExported = false
+            exportFirstBox.checked = false
             open()
         }
         function go() {
+            if (offerExport && exportFirst && !hasExported)
+                return
             const action = then
             close()
             if (action)
@@ -1328,7 +1815,12 @@ ApplicationWindow {
         onOpened: cancelButton.forceActiveFocus()
         onClosed: {
             then = null
-            matrix.forceActiveFocus()
+            if (syncHistoryDialog.opened)
+                syncHistoryDialog.focusReturn()
+            else if (settingsDialog.opened)
+                settingsDone.forceActiveFocus()
+            else
+                matrix.forceActiveFocus()
         }
 
         ColumnLayout {
@@ -1351,6 +1843,37 @@ ApplicationWindow {
             }
             RowLayout {
                 Layout.fillWidth: true
+                visible: confirmDialog.offerExport
+                spacing: 8
+
+                CheckBox {
+                    id: exportFirstBox
+                    objectName: "confirmExportFirst"
+                    text: qsTr("Export my data first (recommended)")
+                    onToggled: {
+                        confirmDialog.exportFirst = checked
+                        if (!checked)
+                            confirmDialog.hasExported = false
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Chip {
+                    objectName: "confirmExportNow"
+                    visible: confirmDialog.exportFirst && !confirmDialog.hasExported
+                    text: qsTr("Export now")
+                    on: false
+                    onClicked: win.startExport()
+                }
+                Label {
+                    objectName: "confirmExportedOk"
+                    visible: confirmDialog.exportFirst && confirmDialog.hasExported
+                    text: qsTr("Exported successfully")
+                    color: theme.colors.green || theme.accent
+                    font.pixelSize: 12
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
                 Layout.topMargin: 6
                 spacing: 8
 
@@ -1359,24 +1882,16 @@ ApplicationWindow {
                     objectName: "confirmGo"
                     text: confirmDialog.actionLabel
                     flat: true
+                    enabled: !confirmDialog.offerExport || !confirmDialog.exportFirst || confirmDialog.hasExported
                     Material.foreground: theme.colors.red || theme.accent
                     Material.roundedScale: theme.radius
                     onClicked: confirmDialog.go()
                 }
-                Button {
+                AccentButton {
                     id: cancelButton
                     objectName: "confirmCancel"
                     text: qsTr("Cancel")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
                     onClicked: confirmDialog.close()
-                    contentItem: Label {
-                        text: cancelButton.text
-                        font: cancelButton.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
                 }
             }
         }
@@ -1448,20 +1963,11 @@ ApplicationWindow {
                 spacing: 8
                 layoutDirection: win.rightToLeft ? Qt.LeftToRight : Qt.RightToLeft
 
-                Button {
+                AccentButton {
                     id: accountCancel
                     objectName: "accountCancel"
                     text: qsTr("Cancel")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
                     onClicked: accountDialog.close()
-                    contentItem: Label {
-                        text: accountCancel.text
-                        font: accountCancel.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
                 }
                 Button {
                     objectName: "accountKeep"
@@ -1491,6 +1997,377 @@ ApplicationWindow {
                 accountDialog.open()
             else if (!sync.asking && accountDialog.opened)
                 accountDialog.close()
+            if (deleteAccountDialog.opened && !sync.deletingAccount && sync.deletionProblem !== "")
+                deleteAccountDialog.close()
+        }
+        function onAccountDeleted(erasedLocal) {
+            if (deleteAccountDialog.opened)
+                deleteAccountDialog.close()
+            win.noticeCanUndo = false
+            notice.text = erasedLocal ? qsTr("Account and local data deleted.")
+                                      : qsTr("Account deleted. Your tasks stay on this device.")
+            noticeTimer.restart()
+        }
+        function onEverywhereSignOutFinished(signedOut, otherSessionsEnded) {
+            win.noticeCanUndo = false
+            if (!signedOut) {
+                notice.text = qsTr("Couldn't sign out of all devices. Check your connection and try again.")
+            } else if (otherSessionsEnded) {
+                notice.text = qsTr("Signed out of all devices.")
+            } else {
+                notice.text = qsTr("Signed out on this device. This server can't end your other sessions.")
+            }
+            noticeTimer.restart()
+        }
+    }
+
+    // Confirmation before permanently deleting the synced cloud account
+    // and every task on the server. Local data stays untouched unless the
+    // user asks to erase it too, and only after the remote delete finishes.
+    Dialog {
+        id: deleteAccountDialog
+        objectName: "deleteAccount"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(480, win.width - 48)
+        modal: true
+        focus: true
+        closePolicy: sync.deletingAccount ? Popup.NoAutoClose : (Popup.CloseOnEscape | Popup.CloseOnPressOutside)
+        title: qsTr("Delete account?")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        property bool exportFirst: false
+        property bool hasExported: false
+        onAboutToShow: {
+            eraseLocalBox.checked = false
+            exportFirst = false
+            hasExported = false
+            deleteExportFirstBox.checked = false
+        }
+        onOpened: deleteAccountCancel.forceActiveFocus()
+        onClosed: {
+            if (settingsDialog.opened)
+                settingsDialog.focusSync()
+            else
+                matrix.forceActiveFocus()
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("This permanently deletes your account and every task synced to it. This can't be undone.")
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                CheckBox {
+                    id: deleteExportFirstBox
+                    objectName: "deleteAccountExportFirst"
+                    enabled: !sync.deletingAccount
+                    text: qsTr("Export my tasks first (recommended)")
+                    onToggled: {
+                        deleteAccountDialog.exportFirst = checked
+                        if (!checked)
+                            deleteAccountDialog.hasExported = false
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                Chip {
+                    objectName: "deleteAccountExportNow"
+                    visible: deleteAccountDialog.exportFirst && !deleteAccountDialog.hasExported
+                    enabled: !sync.deletingAccount
+                    text: qsTr("Export now")
+                    on: false
+                    onClicked: win.startExport()
+                }
+                Label {
+                    objectName: "deleteAccountExportedOk"
+                    visible: deleteAccountDialog.exportFirst && deleteAccountDialog.hasExported
+                    text: qsTr("Exported successfully")
+                    color: theme.colors.green || theme.accent
+                    font.pixelSize: 12
+                }
+            }
+            CheckBox {
+                id: eraseLocalBox
+                objectName: "deleteAccountEraseLocal"
+                enabled: !sync.deletingAccount
+                text: qsTr("Also erase tasks and views on this device")
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: eraseLocalBox.checked
+                text: qsTr("Your tasks, archive, trash, smart views and sync history on this device will be erased.")
+                color: theme.colors.red || theme.accent
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "deleteAccountGo"
+                    text: sync.deletingAccount ? qsTr("Deleting…") : qsTr("Delete account")
+                    flat: true
+                    enabled: !sync.deletingAccount && (!deleteAccountDialog.exportFirst || deleteAccountDialog.hasExported)
+                    Material.foreground: theme.colors.red || theme.accent
+                    Material.roundedScale: theme.radius
+                    onClicked: sync.deleteAccount(eraseLocalBox.checked)
+                }
+                AccentButton {
+                    id: deleteAccountCancel
+                    objectName: "deleteAccountCancel"
+                    text: qsTr("Cancel")
+                    enabled: !sync.deletingAccount
+                    onClicked: deleteAccountDialog.close()
+                }
+            }
+        }
+    }
+
+    // Recent sync runs and summary totals across all recorded runs.
+    Dialog {
+        id: syncHistoryDialog
+        objectName: "syncHistory"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, win.width - 48)
+        height: Math.min(implicitHeight, win.height - 48)
+        modal: true
+        focus: true
+        title: qsTr("Sync history")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        function whenText(ms, language) {
+            const when = new Date(ms)
+            const today = when.toDateString() === new Date().toDateString()
+            return "\u2068" + (today ? when.toLocaleTimeString(Qt.locale(), Locale.ShortFormat)
+                                      : when.toLocaleString(Qt.locale(), Locale.ShortFormat)) + "\u2069"
+        }
+        function statusLabel(status) {
+            if (status === "error")
+                return qsTr("Failed")
+            if (status === "partial")
+                return qsTr("Partial")
+            return qsTr("Synced")
+        }
+        function statusColor(status) {
+            if (status === "error")
+                return theme.colors.red || theme.accent
+            if (status === "partial")
+                return theme.colors.yellow || theme.accent
+            return theme.foreground
+        }
+        function detailText(entry, language) {
+            const parts = [
+                entry.triggeredBy === "user" ? qsTr("Manual") : qsTr("Auto"),
+                qsTr("%1 pushed").arg(win.digits(entry.pushed, language)),
+                qsTr("%1 pulled").arg(win.digits(entry.pulled, language))
+            ]
+            if (entry.conflicts > 0)
+                parts.push(qsTr("%Ln conflicts resolved", "", entry.conflicts))
+            if (entry.failed > 0)
+                parts.push(qsTr("%Ln failed", "", entry.failed))
+            parts.push(qsTr("%1 ms").arg(win.digits(entry.durationMs, language)))
+            return parts.join(" · ")
+        }
+        function focusReturn() {
+            if (sync.history.length > 0)
+                historyList.forceActiveFocus()
+            else
+                historyDone.forceActiveFocus()
+        }
+        onOpened: focusReturn()
+        onClosed: {
+            if (settingsDialog.opened)
+                settingsDialog.focusSync()
+            else
+                matrix.forceActiveFocus()
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 12
+                Layout.bottomMargin: 12
+                visible: sync.history.length === 0
+                spacing: 6
+
+                Label {
+                    objectName: "syncHistoryEmpty"
+                    Layout.fillWidth: true
+                    text: qsTr("No sync history yet.")
+                    font.bold: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Each sync run is recorded here once you sign in.")
+                    color: win.muted
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                }
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                visible: sync.history.length > 0
+                columns: 4
+                columnSpacing: 12
+                rowSpacing: 2
+
+                Repeater {
+                    model: [
+                        { name: "historyTotal", label: qsTr("Total syncs"), value: sync.historyStats.totalSyncs || 0 },
+                        { name: "historySuccessful", label: qsTr("Successful"), value: sync.historyStats.successful || 0 },
+                        { name: "historyPushed", label: qsTr("Pushed"), value: sync.historyStats.pushed || 0 },
+                        { name: "historyPulled", label: qsTr("Pulled"), value: sync.historyStats.pulled || 0 }
+                    ]
+                    delegate: ColumnLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: modelData.label
+                            color: win.muted
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            objectName: modelData.name
+                            Layout.fillWidth: true
+                            text: win.digits(modelData.value, translator.language)
+                            font.pixelSize: 16
+                            font.bold: true
+                        }
+                    }
+                }
+            }
+
+            ListView {
+                id: historyList
+                objectName: "syncHistoryList"
+                Layout.fillWidth: true
+                Layout.preferredHeight: visible ? Math.min(Math.max(contentHeight, 60), Math.max(120, win.height - 260)) : 0
+                visible: sync.history.length > 0
+                model: sync.history
+                clip: true
+                spacing: 4
+                boundsBehavior: Flickable.StopAtBounds
+                keyNavigationEnabled: true
+                Keys.onPressed: event => {
+                    if (event.key === Qt.Key_J) {
+                        incrementCurrentIndex()
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_K) {
+                        decrementCurrentIndex()
+                        event.accepted = true
+                    }
+                }
+                delegate: Rectangle {
+                    id: historyRow
+                    required property int index
+                    required property var modelData
+                    objectName: "historyRow-" + index
+                    width: ListView.view.width
+                    height: historyRowContent.implicitHeight + 14
+                    radius: Math.min(4, theme.radius)
+                    color: ListView.isCurrentItem
+                               ? Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g,
+                                                                   theme.foreground.b, 0.1))
+                               : Qt.tint(theme.background, Qt.rgba(theme.foreground.r, theme.foreground.g,
+                                                                   theme.foreground.b, 0.04))
+
+                    ColumnLayout {
+                        id: historyRowContent
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 2
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Label {
+                                text: syncHistoryDialog.statusLabel(historyRow.modelData.status)
+                                color: syncHistoryDialog.statusColor(historyRow.modelData.status)
+                                font.bold: true
+                            }
+                            Item { Layout.fillWidth: true }
+                            Label {
+                                text: syncHistoryDialog.whenText(historyRow.modelData.timestamp, translator.language)
+                                color: win.muted
+                                font.pixelSize: 12
+                            }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: syncHistoryDialog.detailText(historyRow.modelData, translator.language)
+                            color: win.muted
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: historyRow.modelData.error !== ""
+                            text: historyRow.modelData.error
+                            color: theme.colors.red || theme.accent
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                spacing: 8
+
+                Button {
+                    objectName: "syncHistoryClear"
+                    visible: sync.history.length > 0
+                    text: qsTr("Clear history")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: confirmDialog.ask(qsTr("Clear sync history?"), qsTr("This can't be undone."),
+                                                 qsTr("Clear history"), () => sync.clearHistory())
+                }
+                Item { Layout.fillWidth: true }
+                AccentButton {
+                    id: historyDone
+                    objectName: "syncHistoryDone"
+                    text: qsTr("Done")
+                    onClicked: syncHistoryDialog.close()
+                }
+            }
         }
     }
 
@@ -1500,7 +2377,7 @@ ApplicationWindow {
         id: settingsDialog
         objectName: "settings"
         anchors.centerIn: Overlay.overlay
-        width: Math.min(520, win.width - 48)
+        width: Math.min(860, win.width - 48)
         // Taller than a small window, it scrolls.
         height: Math.min(implicitHeight, win.height - 48)
         modal: true
@@ -1512,12 +2389,48 @@ ApplicationWindow {
             border.color: theme.colors.selection
             radius: theme.radius
         }
+        readonly property bool wide: width >= 700
+        readonly property var storage: opened ? backend.storageSummary : ({})
+        readonly property var weekdayNames: [
+            qsTr("Mon"), qsTr("Tue"), qsTr("Wed"), qsTr("Thu"), qsTr("Fri"), qsTr("Sat"), qsTr("Sun")
+        ]
         property string quietProblem: ""
+        property string sweepTimeProblem: ""
         // Takes the language so the label follows a switch of it.
         function offsetText(minutes, language) { return backend.reminderLabel(minutes) }
         function applyQuiet() {
             quietProblem = quietBox.checked ? backend.setQuietHours(quietFrom.text, quietUntil.text)
                                             : backend.setQuietHours("", "")
+        }
+        function applySweepTime() {
+            sweepTimeProblem = backend.setSweepReminderTime(sweepTimeField.text)
+        }
+        function retryFailed(queueId) {
+            const res = sync.retryFailedItem(queueId)
+            win.noticeCanUndo = false
+            notice.text = res === "queued" ? qsTr("Retry queued.") : qsTr("Failed operation cleared.")
+            noticeTimer.restart()
+        }
+        function dismissFailed(queueId) {
+            const res = sync.dismissFailedItem(queueId)
+            win.noticeCanUndo = false
+            notice.text = res === "trashed" ? qsTr("Unsynced task moved to Trash.")
+                                            : qsTr("Failed operation cleared.")
+            noticeTimer.restart()
+        }
+        function eraseSummaryText(language) {
+            const s = backend.storageSummary
+            const parts = [
+                qsTr("%Ln tasks (%1 active, %2 done)", "", (s.activeTasks || 0) + (s.completedTasks || 0) + (s.savedTasks || 0))
+                    .arg(win.digits(s.activeTasks || 0, language))
+                    .arg(win.digits(s.completedTasks || 0, language)),
+                qsTr("%Ln archived", "", s.archivedTasks || 0),
+                qsTr("%Ln in Trash", "", s.trashedTasks || 0)
+            ]
+            if (sync.signedIn && sync.pending > 0)
+                parts.push(qsTr("%Ln unsynced changes", "", sync.pending))
+            return qsTr("Every task, archived task, trashed task, and custom view on this device will be permanently removed (%1). This can't be undone.")
+                       .arg(parts.join(" · "))
         }
         onAboutToShow: {
             // A box that was ticked by hand no longer follows what it shows,
@@ -1525,11 +2438,15 @@ ApplicationWindow {
             remindersBox.checked = backend.remindersOn
             closedBox.checked = backend.remindWhenClosed
             archiveBox.checked = backend.autoArchive
+            sweepReminderBox.checked = backend.sweepReminderEnabled
+            sweepTimeField.text = backend.sweepReminderTime
+            autoSyncBox.checked = sync.autoSync
             // The times as they are kept, or the usual night when none are.
             quietBox.checked = backend.quietStart !== ""
             quietFrom.text = backend.quietStart !== "" ? backend.quietStart : "22:00"
             quietUntil.text = backend.quietEnd !== "" ? backend.quietEnd : "07:00"
             quietProblem = ""
+            sweepTimeProblem = ""
             settingsFlick.contentY = 0
         }
         // The section to start at, when it is not the first.
@@ -1560,6 +2477,14 @@ ApplicationWindow {
             contentHeight: settingsRows.implicitHeight
             clip: true
             boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {
+                parent: settingsFlick.parent
+                anchors.top: settingsFlick.top
+                anchors.bottom: settingsFlick.bottom
+                anchors.left: settingsFlick.right
+                anchors.leftMargin: 6
+                policy: settingsFlick.contentHeight > settingsFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            }
 
             // Tab can reach a control that is scrolled out of sight, and
             // then the view follows it.
@@ -1586,250 +2511,570 @@ ApplicationWindow {
         ColumnLayout {
             id: settingsRows
             width: settingsFlick.width
-            spacing: 4
+            spacing: 8
             LayoutMirroring.enabled: win.rightToLeft
             LayoutMirroring.childrenInherit: true
 
             Shortcut { sequence: "Ctrl+,"; enabled: settingsDialog.opened; onActivated: settingsDialog.close() }
 
-            Label {
-                text: qsTr("Reminders")
-                font.bold: true
-            }
-            CheckBox {
-                id: remindersBox
-                objectName: "settingsReminders"
-                text: qsTr("Remind me of due tasks")
-                onToggled: backend.remindersOn = checked
-            }
-            CheckBox {
-                id: closedBox
-                objectName: "settingsClosed"
-                visible: backend.canRemindWhenClosed
-                enabled: backend.remindersOn
-                text: qsTr("Also when GSD is closed")
-                onToggled: backend.remindWhenClosed = checked
-            }
-            Label {
+            GridLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 4
-                text: qsTr("The reminder a new task starts with. A task that has one keeps it.")
-                color: win.muted
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
+                Layout.maximumWidth: settingsFlick.width
+                columns: settingsDialog.wide ? 2 : 1
+                columnSpacing: 24
+                rowSpacing: 12
+                uniformCellWidths: true
+
+                // Left column: Reminders, Weekly sweep, Archive, Escalation
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    Layout.alignment: Qt.AlignTop
+                    spacing: 2
+
+                    Label {
+                        text: qsTr("Reminders")
+                        font.bold: true
+                    }
+                    CheckBox {
+                        id: remindersBox
+                        objectName: "settingsReminders"
+                        implicitHeight: 36
+                        text: qsTr("Remind me of due tasks")
+                        onToggled: backend.remindersOn = checked
+                    }
+                    CheckBox {
+                        id: closedBox
+                        objectName: "settingsClosed"
+                        implicitHeight: 36
+                        visible: backend.canRemindWhenClosed
+                        enabled: backend.remindersOn
+                        text: qsTr("Also when GSD is closed")
+                        onToggled: backend.remindWhenClosed = checked
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 2
+                        text: qsTr("The reminder a new task starts with. A task that has one keeps it.")
+                        color: win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 2
+                        spacing: 6
+                        Repeater {
+                            model: backend.defaultReminderOffsets
+                            delegate: Chip {
+                                required property int modelData
+                                objectName: "default-" + modelData
+                                text: settingsDialog.offsetText(modelData, translator.language)
+                                on: backend.defaultReminder === modelData
+                                onClicked: backend.defaultReminder = modelData
+                            }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        spacing: 10
+
+                        CheckBox {
+                            id: quietBox
+                            objectName: "settingsQuiet"
+                            implicitHeight: 36
+                            text: qsTr("Quiet hours")
+                            onToggled: settingsDialog.applyQuiet()
+                        }
+                        Item { Layout.fillWidth: true }
+                        TextField {
+                            id: quietFrom
+                            objectName: "settingsQuietFrom"
+                            Layout.preferredWidth: 104
+                            enabled: quietBox.checked
+                            placeholderText: qsTr("From")
+                            maximumLength: 5
+                            Material.roundedScale: theme.radius
+                            onTextEdited: settingsDialog.applyQuiet()
+                            onAccepted: settingsDialog.close()
+                        }
+                        TextField {
+                            id: quietUntil
+                            objectName: "settingsQuietUntil"
+                            Layout.preferredWidth: 104
+                            enabled: quietBox.checked
+                            placeholderText: qsTr("Until")
+                            maximumLength: 5
+                            Material.roundedScale: theme.radius
+                            onTextEdited: settingsDialog.applyQuiet()
+                            onAccepted: settingsDialog.close()
+                        }
+                    }
+                    Label {
+                        objectName: "settingsQuietHint"
+                        Layout.fillWidth: true
+                        visible: quietBox.checked
+                        text: settingsDialog.quietProblem !== ""
+                                  ? settingsDialog.quietProblem
+                                  : backend.describeQuietHours(quietFrom.text, quietUntil.text, translator.language)
+                        color: settingsDialog.quietProblem !== "" ? (theme.colors.red || theme.accent) : win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        spacing: 8
+
+                        Label {
+                            text: qsTr("Weekly sweep")
+                            font.bold: true
+                        }
+                        Item { Layout.fillWidth: true }
+                        Chip {
+                            objectName: "settingsStartSweep"
+                            text: qsTr("Start sweep")
+                            on: false
+                            onClicked: {
+                                settingsDialog.close()
+                                sweepDialog.openSweep()
+                            }
+                        }
+                    }
+                    CheckBox {
+                        id: sweepReminderBox
+                        objectName: "settingsSweepReminder"
+                        implicitHeight: 36
+                        text: qsTr("Weekly sweep reminder")
+                        onToggled: backend.sweepReminderEnabled = checked
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: sweepReminderBox.checked
+                        spacing: 8
+
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Repeater {
+                                model: 7
+                                delegate: Chip {
+                                    required property int index
+                                    objectName: "sweepDay-" + (index + 1)
+                                    text: settingsDialog.weekdayNames[index]
+                                    on: backend.sweepReminderWeekday === (index + 1)
+                                    onClicked: backend.sweepReminderWeekday = index + 1
+                                }
+                            }
+                        }
+                        TextField {
+                            id: sweepTimeField
+                            objectName: "settingsSweepTime"
+                            Layout.preferredWidth: 96
+                            placeholderText: qsTr("Time")
+                            maximumLength: 5
+                            Material.roundedScale: theme.radius
+                            onTextEdited: settingsDialog.applySweepTime()
+                            onAccepted: settingsDialog.close()
+                        }
+                    }
+                    Label {
+                        objectName: "settingsSweepHint"
+                        Layout.fillWidth: true
+                        visible: sweepReminderBox.checked && settingsDialog.sweepTimeProblem !== ""
+                        text: settingsDialog.sweepTimeProblem
+                        color: theme.colors.red || theme.accent
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        Layout.topMargin: 6
+                        text: qsTr("Archive")
+                        font.bold: true
+                    }
+                    CheckBox {
+                        id: archiveBox
+                        objectName: "settingsArchive"
+                        implicitHeight: 36
+                        text: qsTr("Archive completed tasks by themselves")
+                        onToggled: backend.autoArchive = checked
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Repeater {
+                            model: [30, 60, 90]
+                            delegate: Chip {
+                                required property int modelData
+                                objectName: "archive-" + modelData
+                                text: qsTr("After %Ln days", "", modelData)
+                                on: backend.archiveAfterDays === modelData
+                                onClicked: backend.archiveAfterDays = modelData
+                            }
+                        }
+                    }
+
+                    Label {
+                        Layout.topMargin: 6
+                        text: qsTr("Escalate due tasks")
+                        font.bold: true
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Repeater {
+                            model: [0, 1, 2, 3, 7]
+                            delegate: Chip {
+                                required property int modelData
+                                objectName: "escalation-" + modelData
+                                text: modelData === 0 ? qsTr("Off")
+                                    : modelData === 7 ? qsTr("1 week")
+                                    : qsTr("%Ln days", "", modelData)
+                                on: backend.escalationWindow === modelData
+                                onClicked: backend.escalationWindow = modelData
+                            }
+                        }
+                    }
+                }
+
+                // Right column: Sync & Data management
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    Layout.alignment: Qt.AlignTop
+                    spacing: 4
+
+                    Label {
+                        text: qsTr("Sync")
+                        font.bold: true
+                    }
+                    Label {
+                        objectName: "syncIntro"
+                        Layout.fillWidth: true
+                        visible: !sync.signedIn
+                        text: !sync.available
+                                  ? qsTr("Sync is for the tasks in the usual place, not for a file opened with --data.")
+                                  : sync.asking ? qsTr("Signed in as %1, with a question to answer first.").arg(sync.email)
+                                  : sync.signingIn ? qsTr("Finish signing in in your browser. It brings you back here.")
+                                  : sync.health === "expired"
+                                        ? qsTr("Your sign-in has ended. Sign in again to go on syncing. Your tasks and the changes that wait are kept.")
+                                        : qsTr("Sync your tasks with GSD on your other devices. Sign in as you do there.")
+                        color: win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    Label {
+                        objectName: "syncProblem"
+                        Layout.fillWidth: true
+                        visible: sync.problem !== "" && !sync.signedIn && !sync.signingIn
+                        text: sync.problem === "offline" ? qsTr("The server could not be reached. Check your connection and try again.")
+                                  : sync.problem === "browser" ? qsTr("No browser could be opened to sign in with.")
+                                  : qsTr("The sign-in was not completed. Try again.")
+                        color: theme.colors.red || theme.accent
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        visible: sync.available && !sync.signedIn && !sync.asking
+                        spacing: 8
+                        Chip {
+                            id: signInGoogle
+                            objectName: "signIn-google"
+                            visible: !sync.signingIn
+                            text: qsTr("Sign in with %1").arg("Google")
+                            onClicked: sync.signIn("google")
+                        }
+                        Chip {
+                            objectName: "signIn-apple"
+                            visible: !sync.signingIn
+                            text: qsTr("Sign in with %1").arg("Apple")
+                            onClicked: sync.signIn("apple")
+                        }
+                        Chip {
+                            objectName: "signIn-github"
+                            visible: !sync.signingIn
+                            text: qsTr("Sign in with %1").arg("GitHub")
+                            onClicked: sync.signIn("github")
+                        }
+                        Chip {
+                            objectName: "signInCancel"
+                            visible: sync.signingIn
+                            text: qsTr("Cancel")
+                            onClicked: sync.cancelSignIn()
+                        }
+                    }
+                    Label {
+                        objectName: "syncAccount"
+                        Layout.fillWidth: true
+                        visible: sync.signedIn
+                        text: sync.email !== "" ? qsTr("Signed in as %1").arg(sync.email) : qsTr("Signed in")
+                        elide: Text.ElideMiddle
+                    }
+                    Label {
+                        objectName: "syncStatus"
+                        Layout.fillWidth: true
+                        visible: sync.signedIn
+                        text: win.syncStatus(translator.language)
+                        color: sync.health === "ok" || sync.health === "offline" ? win.muted : (theme.colors.red || theme.accent)
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    CheckBox {
+                        id: autoSyncBox
+                        objectName: "settingsAutoSync"
+                        implicitHeight: 36
+                        visible: sync.signedIn
+                        checked: sync.autoSync
+                        text: qsTr("Auto-sync in background")
+                        onToggled: sync.autoSync = checked
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        visible: sync.signedIn && sync.autoSync
+                        spacing: 6
+                        Repeater {
+                            model: [1, 2, 5, 10, 15, 30]
+                            delegate: Chip {
+                                required property int modelData
+                                objectName: "syncInterval-" + modelData
+                                text: qsTr("%Ln min", "", modelData)
+                                on: sync.syncIntervalMinutes === modelData
+                                onClicked: sync.syncIntervalMinutes = modelData
+                            }
+                        }
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        visible: sync.signedIn || (sync.available && !sync.signingIn && sync.historyCount > 0)
+                        spacing: 6
+                        Chip {
+                            id: syncNowButton
+                            objectName: "syncNow"
+                            visible: sync.signedIn
+                            text: sync.busy ? qsTr("Syncing…") : qsTr("Sync now")
+                            enabled: !sync.busy && !sync.deletingAccount && !sync.signingOutEverywhere
+                            opacity: enabled ? 1 : 0.6
+                            onClicked: sync.syncNow()
+                        }
+                        Chip {
+                            objectName: "signOut"
+                            visible: sync.signedIn
+                            text: qsTr("Sign out")
+                            enabled: !sync.deletingAccount && !sync.signingOutEverywhere
+                            opacity: enabled ? 1 : 0.6
+                            onClicked: sync.signOut()
+                        }
+                        Chip {
+                            objectName: "signOutEverywhereButton"
+                            visible: sync.signedIn
+                            text: sync.signingOutEverywhere ? qsTr("Signing out…") : qsTr("Sign out everywhere…")
+                            enabled: !sync.deletingAccount && !sync.signingOutEverywhere
+                            opacity: enabled ? 1 : 0.6
+                            onClicked: {
+                                const msg = sync.pending > 0
+                                    ? qsTr("Signs out every device and assistant token for this account. %Ln unsynced changes on this device stay here until you sign in again.", "", sync.pending)
+                                    : qsTr("Signs out every device and assistant token for this account.")
+                                confirmDialog.ask(qsTr("Sign out of all devices?"), msg,
+                                                  qsTr("Sign out everywhere"), () => sync.signOutEverywhere())
+                            }
+                        }
+                        Chip {
+                            objectName: "copyAuthTokenButton"
+                            visible: sync.signedIn
+                            text: qsTr("Copy auth token")
+                            enabled: !sync.deletingAccount && !sync.signingOutEverywhere
+                            opacity: enabled ? 1 : 0.6
+                            onClicked: {
+                                win.noticeCanUndo = false
+                                notice.text = sync.copyAuthToken()
+                                    ? qsTr("Auth token copied to the clipboard.")
+                                    : qsTr("Sign in again to copy your token.")
+                                noticeTimer.restart()
+                            }
+                        }
+                        Chip {
+                            id: syncHistoryButton
+                            objectName: "syncHistoryButton"
+                            visible: sync.available && !sync.signingIn && (sync.signedIn || sync.historyCount > 0)
+                            text: qsTr("Sync history")
+                            enabled: !sync.deletingAccount && !sync.signingOutEverywhere
+                            opacity: enabled ? 1 : 0.6
+                            onClicked: syncHistoryDialog.open()
+                        }
+                        Button {
+                            id: deleteAccountButton
+                            objectName: "deleteAccountButton"
+                            visible: sync.signedIn
+                            text: sync.deletingAccount ? qsTr("Deleting…") : qsTr("Delete account…")
+                            flat: true
+                            topInset: 0
+                            bottomInset: 0
+                            implicitHeight: 30
+                            leftPadding: 10
+                            rightPadding: 10
+                            enabled: !sync.busy && !sync.deletingAccount && !sync.signingOutEverywhere
+                            Material.foreground: theme.colors.red || theme.accent
+                            Material.roundedScale: theme.radius
+                            onClicked: deleteAccountDialog.open()
+                        }
+                    }
+                    Label {
+                        objectName: "syncDeletionProblem"
+                        Layout.fillWidth: true
+                        visible: sync.deletionProblem !== ""
+                        text: sync.deletionProblem === "expired"
+                                  ? qsTr("Your sign-in has ended. Sign in again to delete your account.")
+                              : sync.deletionProblem === "partial-auth"
+                                  ? qsTr("Some synced tasks were removed from the server, and your sign-in ended before the account could be deleted. Your tasks on this device are kept. Sign in again to finish.")
+                              : sync.deletionProblem === "partial-retry"
+                                  ? qsTr("Some synced tasks were removed from the server, but your account could not be deleted. Your tasks on this device are kept. Sign in again to finish.")
+                              : sync.deletionProblem === "local-incomplete"
+                                  ? qsTr("Your account was deleted from the server, but some data on this device could not be erased.")
+                                  : qsTr("Your account could not be deleted right now. Check your connection and try again.")
+                        color: theme.colors.red || theme.accent
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+
+                    // Per-item recovery for failed sync operations.
+                    ColumnLayout {
+                        objectName: "failedSyncSection"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 4
+                        visible: sync.failedItems.length > 0
+                        spacing: 4
+
+                        Label {
+                            text: qsTr("Failed sync operations")
+                            font.bold: true
+                            font.pixelSize: 12
+                        }
+                        Repeater {
+                            model: sync.failedItems
+                            delegate: RowLayout {
+                                id: failRow
+                                required property int index
+                                required property var modelData
+                                objectName: "failedSyncRow-" + index
+                                Layout.fillWidth: true
+                                spacing: 6
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 1
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: failRow.modelData.title
+                                        font.pixelSize: 12
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: failRow.modelData.operation + " · "
+                                              + (failRow.modelData.error || qsTr("Sync failed"))
+                                        color: win.muted
+                                        font.pixelSize: 11
+                                        elide: Text.ElideRight
+                                    }
+                                }
+                                Chip {
+                                    objectName: "failedSyncRetry-" + failRow.index
+                                    text: qsTr("Retry")
+                                    on: false
+                                    onClicked: settingsDialog.retryFailed(failRow.modelData.id)
+                                }
+                                Chip {
+                                    objectName: "failedSyncDismiss-" + failRow.index
+                                    text: qsTr("Dismiss")
+                                    on: false
+                                    onClicked: settingsDialog.dismissFailed(failRow.modelData.id)
+                                }
+                            }
+                        }
+                    }
+
+                    // Local storage breakdown & data management actions.
+                    Label {
+                        Layout.topMargin: 8
+                        text: qsTr("Data & storage")
+                        font.bold: true
+                    }
+                    Label {
+                        objectName: "storageSummaryTotal"
+                        Layout.fillWidth: true
+                        text: qsTr("%1 KB · %Ln tasks on this device", "", settingsDialog.storage.totalTasks || 0)
+                                  .arg(settingsDialog.storage.estimatedKb || "0.0")
+                        font.pixelSize: 12
+                    }
+                    Label {
+                        objectName: "storageSummaryBreakdown"
+                        Layout.fillWidth: true
+                        text: qsTr("Active: %1 · Saved: %2 · Done: %3 · Archived: %4 · Trash: %5")
+                                  .arg(win.digits(settingsDialog.storage.activeTasks || 0, translator.language))
+                                  .arg(win.digits(settingsDialog.storage.savedTasks || 0, translator.language))
+                                  .arg(win.digits(settingsDialog.storage.completedTasks || 0, translator.language))
+                                  .arg(win.digits(settingsDialog.storage.archivedTasks || 0, translator.language))
+                                  .arg(win.digits(settingsDialog.storage.trashedTasks || 0, translator.language))
+                        color: win.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.Wrap
+                    }
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 2
+                        spacing: 6
+
+                        Chip {
+                            objectName: "settingsExportBtn"
+                            text: qsTr("Export backup")
+                            on: false
+                            onClicked: win.startExport()
+                        }
+                        Chip {
+                            objectName: "settingsImportBtn"
+                            text: qsTr("Import backup")
+                            on: false
+                            onClicked: win.startImport()
+                        }
+                        Button {
+                            id: eraseLocalDataButton
+                            objectName: "eraseLocalDataButton"
+                            text: qsTr("Erase local data…")
+                            flat: true
+                            topInset: 0
+                            bottomInset: 0
+                            implicitHeight: 30
+                            leftPadding: 10
+                            rightPadding: 10
+                            Material.foreground: theme.colors.red || theme.accent
+                            Material.roundedScale: theme.radius
+                            onClicked: confirmDialog.ask(
+                                qsTr("Erase all local data?"),
+                                settingsDialog.eraseSummaryText(translator.language),
+                                qsTr("Erase local data"),
+                                () => backend.eraseLocalData(),
+                                true)
+                        }
+                    }
+                }
             }
-            Flow {
+
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 2
                 spacing: 8
-                Repeater {
-                    model: backend.defaultReminderOffsets
-                    delegate: Chip {
-                        required property int modelData
-                        objectName: "default-" + modelData
-                        text: settingsDialog.offsetText(modelData, translator.language)
-                        on: backend.defaultReminder === modelData
-                        onClicked: backend.defaultReminder = modelData
-                    }
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 6
-                spacing: 12
 
-                CheckBox {
-                    id: quietBox
-                    objectName: "settingsQuiet"
-                    text: qsTr("Quiet hours")
-                    onToggled: settingsDialog.applyQuiet()
-                }
-                // The room is between the box and the times, so its label
-                // stays by its tick in a right-to-left language too.
                 Item { Layout.fillWidth: true }
-                TextField {
-                    id: quietFrom
-                    objectName: "settingsQuietFrom"
-                    Layout.preferredWidth: 120
-                    enabled: quietBox.checked
-                    placeholderText: qsTr("From")
-                    maximumLength: 5
-                    Material.roundedScale: theme.radius
-                    onTextEdited: settingsDialog.applyQuiet()
-                    onAccepted: settingsDialog.close()
-                }
-                TextField {
-                    id: quietUntil
-                    objectName: "settingsQuietUntil"
-                    Layout.preferredWidth: 120
-                    enabled: quietBox.checked
-                    placeholderText: qsTr("Until")
-                    maximumLength: 5
-                    Material.roundedScale: theme.radius
-                    onTextEdited: settingsDialog.applyQuiet()
-                    onAccepted: settingsDialog.close()
-                }
-            }
-            // What the hours do, read back in the user's clock, or what is
-            // wrong with them as typed. Wrong, the last good ones stay.
-            Label {
-                objectName: "settingsQuietHint"
-                Layout.fillWidth: true
-                visible: quietBox.checked
-                text: settingsDialog.quietProblem !== ""
-                          ? settingsDialog.quietProblem
-                          : backend.describeQuietHours(quietFrom.text, quietUntil.text, translator.language)
-                color: settingsDialog.quietProblem !== "" ? (theme.colors.red || theme.accent) : win.muted
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-
-            Label {
-                Layout.topMargin: 10
-                text: qsTr("Archive")
-                font.bold: true
-            }
-            CheckBox {
-                id: archiveBox
-                objectName: "settingsArchive"
-                text: qsTr("Archive completed tasks by themselves")
-                onToggled: backend.autoArchive = checked
-            }
-            // The days can be picked before it is turned on, so that the
-            // first tasks to go are the ones that were meant.
-            Flow {
-                Layout.fillWidth: true
-                spacing: 8
-                Repeater {
-                    model: [30, 60, 90]
-                    delegate: Chip {
-                        required property int modelData
-                        objectName: "archive-" + modelData
-                        text: qsTr("After %Ln days", "", modelData)
-                        on: backend.archiveAfterDays === modelData
-                        onClicked: backend.archiveAfterDays = modelData
-                    }
-                }
-            }
-
-            Label {
-                Layout.topMargin: 10
-                text: qsTr("Sync")
-                font.bold: true
-            }
-            // Signed out: what signing in is for, or why there is none.
-            Label {
-                objectName: "syncIntro"
-                Layout.fillWidth: true
-                visible: !sync.signedIn
-                text: !sync.available
-                          ? qsTr("Sync is for the tasks in the usual place, not for a file opened with --data.")
-                          : sync.asking ? qsTr("Signed in as %1, with a question to answer first.").arg(sync.email)
-                          : sync.signingIn ? qsTr("Finish signing in in your browser. It brings you back here.")
-                          : sync.health === "expired"
-                                ? qsTr("Your sign-in has ended. Sign in again to go on syncing. Your tasks and the changes that wait are kept.")
-                                : qsTr("Sync your tasks with GSD on your other devices. Sign in as you do there.")
-                color: win.muted
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-            Label {
-                objectName: "syncProblem"
-                Layout.fillWidth: true
-                visible: sync.problem !== "" && !sync.signedIn && !sync.signingIn
-                text: sync.problem === "offline" ? qsTr("The server could not be reached. Check your connection and try again.")
-                          : sync.problem === "browser" ? qsTr("No browser could be opened to sign in with.")
-                          : qsTr("The sign-in was not completed. Try again.")
-                color: theme.colors.red || theme.accent
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-            // Chips, as the other choices here are, so that the dialog
-            // still fits a window of the usual size.
-            Flow {
-                Layout.fillWidth: true
-                visible: sync.available && !sync.signedIn && !sync.asking
-                spacing: 8
-                Chip {
-                    id: signInGoogle
-                    objectName: "signIn-google"
-                    visible: !sync.signingIn
-                    text: qsTr("Sign in with %1").arg("Google")
-                    onClicked: sync.signIn("google")
-                }
-                Chip {
-                    objectName: "signIn-apple"
-                    visible: !sync.signingIn
-                    text: qsTr("Sign in with %1").arg("Apple")
-                    onClicked: sync.signIn("apple")
-                }
-                Chip {
-                    objectName: "signIn-github"
-                    visible: !sync.signingIn
-                    text: qsTr("Sign in with %1").arg("GitHub")
-                    onClicked: sync.signIn("github")
-                }
-                Chip {
-                    objectName: "signInCancel"
-                    visible: sync.signingIn
-                    text: qsTr("Cancel")
-                    onClicked: sync.cancelSignIn()
-                }
-            }
-            // Signed in: who, how it is going, and the two things to do.
-            Label {
-                objectName: "syncAccount"
-                Layout.fillWidth: true
-                visible: sync.signedIn
-                text: sync.email !== "" ? qsTr("Signed in as %1").arg(sync.email) : qsTr("Signed in")
-                elide: Text.ElideMiddle
-            }
-            Label {
-                objectName: "syncStatus"
-                Layout.fillWidth: true
-                visible: sync.signedIn
-                text: win.syncStatus(translator.language)
-                color: sync.health === "ok" || sync.health === "offline" ? win.muted : (theme.colors.red || theme.accent)
-                font.pixelSize: 12
-                wrapMode: Text.Wrap
-            }
-            Flow {
-                Layout.fillWidth: true
-                visible: sync.signedIn
-                spacing: 8
-                Chip {
-                    id: syncNowButton
-                    objectName: "syncNow"
-                    text: sync.busy ? qsTr("Syncing…") : qsTr("Sync now")
-                    enabled: !sync.busy
-                    opacity: enabled ? 1 : 0.6
-                    onClicked: sync.syncNow()
-                }
-                Chip {
-                    objectName: "signOut"
-                    text: qsTr("Sign out")
-                    onClicked: sync.signOut()
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 10
-                Item { Layout.fillWidth: true }
-                Button {
+                AccentButton {
                     id: settingsDone
                     objectName: "settingsDone"
                     text: qsTr("Done")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
                     onClicked: settingsDialog.close()
-                    contentItem: Label {
-                        text: settingsDone.text
-                        font: settingsDone.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
-                    }
                 }
             }
         }
@@ -2044,6 +3289,8 @@ ApplicationWindow {
             flags = { overdue: form.overdue, dueToday: form.dueToday, dueThisWeek: form.dueThisWeek,
                       noDueDate: form.noDueDate, recentlyAdded: form.recentlyAdded,
                       recentlyCompleted: form.recentlyCompleted, readyToWork: form.readyToWork }
+            viewDueFromField.text = form.dueFrom
+            viewDueUntilField.text = form.dueUntil
             viewTagsField.text = form.tags
             viewSearchField.text = form.search
             problem = ""
@@ -2064,7 +3311,8 @@ ApplicationWindow {
         }
         function save() {
             const form = Object.assign({ name: viewNameField.text, status: status, quadrants: quadrants,
-                                         recurrence: recurrence, tags: viewTagsField.text,
+                                         recurrence: recurrence, dueFrom: viewDueFromField.text,
+                                         dueUntil: viewDueUntilField.text, tags: viewTagsField.text,
                                          search: viewSearchField.text }, flags)
             problem = backend.saveView(viewId, form)
             if (problem === "") {
@@ -2081,6 +3329,14 @@ ApplicationWindow {
             contentHeight: viewRows.implicitHeight
             clip: true
             boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {
+                parent: viewFlick.parent
+                anchors.top: viewFlick.top
+                anchors.bottom: viewFlick.bottom
+                anchors.left: viewFlick.right
+                anchors.leftMargin: 6
+                policy: viewFlick.contentHeight > viewFlick.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            }
 
             // Tab can reach a control that is scrolled out of sight, and
             // then the view follows it.
@@ -2183,6 +3439,50 @@ ApplicationWindow {
                     }
                 }
             }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 2
+                spacing: 8
+                TextField {
+                    id: viewDueFromField
+                    objectName: "viewDueFrom"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    placeholderText: qsTr("From")
+                    maximumLength: 10
+                    Material.roundedScale: theme.radius
+                    Keys.onUpPressed: text = backend.shiftDate(text, 1)
+                    Keys.onDownPressed: text = backend.shiftDate(text, -1)
+                    onAccepted: viewEditor.save()
+                }
+                TextField {
+                    id: viewDueUntilField
+                    objectName: "viewDueUntil"
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 1
+                    placeholderText: qsTr("Until")
+                    maximumLength: 10
+                    Material.roundedScale: theme.radius
+                    Keys.onUpPressed: text = backend.shiftDate(text, 1)
+                    Keys.onDownPressed: text = backend.shiftDate(text, -1)
+                    onAccepted: viewEditor.save()
+                }
+            }
+            Label {
+                objectName: "viewDueHint"
+                Layout.fillWidth: true
+                readonly property string fromDesc: backend.describeDue(viewDueFromField.text, "", translator.language)
+                readonly property string untilDesc: backend.describeDue(viewDueUntilField.text, "", translator.language)
+                visible: viewDueFromField.activeFocus || viewDueUntilField.activeFocus
+                         || viewDueFromField.text.trim() !== "" || viewDueUntilField.text.trim() !== ""
+                text: fromDesc !== "" && untilDesc !== "" ? qsTr("%1 to %2").arg(fromDesc, untilDesc)
+                    : fromDesc !== "" ? qsTr("From %1").arg(fromDesc)
+                    : untilDesc !== "" ? qsTr("Until %1").arg(untilDesc)
+                    : qsTr("Write the date as year-month-day, like 2026-12-31")
+                color: fromDesc !== "" || untilDesc !== "" ? theme.foreground : win.muted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
 
             Label { text: qsTr("Repeating"); font.bold: true; Layout.topMargin: 6 }
             Flow {
@@ -2251,45 +3551,50 @@ ApplicationWindow {
                     onAccepted: viewEditor.save()
                 }
             }
+        }
+        }
 
-            Label {
-                objectName: "viewProblem"
-                Layout.fillWidth: true
-                visible: text !== ""
-                text: viewEditor.problem
-                color: theme.colors.red
-                wrapMode: Text.Wrap
-            }
+        footer: Item {
+            implicitHeight: viewClosing.implicitHeight + 20
 
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 10
+            ColumnLayout {
+                id: viewClosing
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 24
+                anchors.rightMargin: 24
                 spacing: 8
-                Item { Layout.fillWidth: true }
-                Button {
-                    objectName: "viewCancel"
-                    text: qsTr("Cancel")
-                    flat: true
-                    Material.roundedScale: theme.radius
-                    onClicked: viewEditor.close()
+                LayoutMirroring.enabled: win.rightToLeft
+                LayoutMirroring.childrenInherit: true
+
+                Label {
+                    objectName: "viewProblem"
+                    Layout.fillWidth: true
+                    visible: text !== ""
+                    text: viewEditor.problem
+                    color: theme.colors.red
+                    wrapMode: Text.Wrap
                 }
-                Button {
-                    id: viewSave
-                    objectName: "viewSave"
-                    text: qsTr("Save")
-                    highlighted: true
-                    Material.roundedScale: theme.radius
-                    onClicked: viewEditor.save()
-                    contentItem: Label {
-                        text: viewSave.text
-                        font: viewSave.font
-                        color: theme.accentForeground
-                        horizontalAlignment: Text.AlignHCenter
-                        verticalAlignment: Text.AlignVCenter
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Item { Layout.fillWidth: true }
+                    Button {
+                        objectName: "viewCancel"
+                        text: qsTr("Cancel")
+                        flat: true
+                        Material.roundedScale: theme.radius
+                        onClicked: viewEditor.close()
+                    }
+                    AccentButton {
+                        id: viewSave
+                        objectName: "viewSave"
+                        text: qsTr("Save")
+                        onClicked: viewEditor.save()
                     }
                 }
             }
-        }
         }
     }
 
@@ -2421,19 +3726,31 @@ ApplicationWindow {
 
         readonly property var commands: [
             { key: "new", label: qsTr("New task"), keys: "N" },
+            { key: "newDetails", label: qsTr("New task with details"), keys: "Shift+N" },
+            { key: "filterMatrix", label: qsTr("Filter matrix tasks"), keys: "Ctrl+F" },
+            { key: "inspect", label: qsTr("View task details"), keys: "I" },
+            { key: "saveLater", label: qsTr("Move to Saved"), keys: "B" },
+            { key: "todayPick", label: qsTr("Add or remove from today"), keys: "F" },
+            { key: "markUrgent", label: qsTr("Mark urgent"), keys: "U" },
+            { key: "duplicate", label: qsTr("Duplicate task"), keys: "Ctrl+D" },
+            { key: "share", label: qsTr("Share task"), keys: "Ctrl+Shift+C" },
             { key: "completed", label: backend.showCompleted ? qsTr("Hide completed tasks") : qsTr("Show completed tasks"), keys: "C" },
             { key: "import", label: qsTr("Import a backup"), keys: "Ctrl+O" },
             { key: "export", label: qsTr("Export a backup"), keys: "Ctrl+E" },
             { key: "archiveDone", label: qsTr("Archive the completed tasks"), keys: "" },
             { key: "matrix", label: qsTr("Show the matrix"), keys: "M" },
+            { key: "saved", label: qsTr("Show saved items"), keys: "Shift+S" },
             { key: "archive", label: qsTr("Show the archive"), keys: "Shift+A" },
             { key: "trash", label: qsTr("Show the trash"), keys: "T" },
+            { key: "sweep", label: qsTr("Weekly sweep"), keys: "W" },
+            { key: "dashboard", label: qsTr("Show dashboard"), keys: "G" },
             { key: "views", label: qsTr("Smart views"), keys: "V" },
             { key: "newView", label: qsTr("New smart view"), keys: "" },
             { key: "emptyTrash", label: qsTr("Empty the trash"), keys: "" },
             { key: "timer", label: qsTr("Start or stop the timer"), keys: "S" },
             { key: "settings", label: qsTr("Settings"), keys: "Ctrl+," },
             { key: "syncNow", label: qsTr("Sync now"), keys: "" },
+            { key: "syncHistory", label: qsTr("Sync history"), keys: "" },
             { key: "signIn", label: qsTr("Sign in to sync"), keys: "" },
             { key: "signOut", label: qsTr("Sign out"), keys: "" },
             { key: "reminders", label: backend.remindersOn ? qsTr("Turn reminders off") : qsTr("Turn reminders on"), keys: "" },
@@ -2445,9 +3762,15 @@ ApplicationWindow {
         function refresh() {
             results.clear()
             const query = paletteField.text.trim().toLowerCase()
-            for (const task of backend.find(paletteField.text))
-                results.append({ kind: "task", ref: task.id, label: task.title, detail: task.detail,
-                                 quadrant: task.quadrant, section: qsTr("Tasks") })
+            for (const task of backend.find(paletteField.text)) {
+                const detailParts = []
+                if (task.saved)
+                    detailParts.push(qsTr("Saved"))
+                if (task.detail !== "")
+                    detailParts.push(task.detail)
+                results.append({ kind: "task", ref: task.id, label: task.title, detail: detailParts.join(" · "),
+                                 quadrant: task.quadrant, saved: Boolean(task.saved), section: qsTr("Tasks") })
+            }
             // A view is found by its name, once something is typed.
             if (query !== "")
                 for (const view of backend.views) {
@@ -2455,7 +3778,7 @@ ApplicationWindow {
                     if (name.toLowerCase().includes(query))
                         results.append({ kind: "view", ref: view.id, label: name,
                                          detail: win.digits(view.count, translator.language),
-                                         quadrant: -1, section: qsTr("Views") })
+                                         quadrant: -1, saved: false, section: qsTr("Views") })
                 }
             for (const command of commands)
                 // Reminding with the app closed is offered where it can be
@@ -2464,10 +3787,11 @@ ApplicationWindow {
                         // The sync's commands are the ones that fit: signing
                         // in while signed out, the others while signed in.
                         && (command.key !== "signIn" || (sync.available && !sync.signedIn && !sync.asking))
+                        && (command.key !== "syncHistory" || (sync.available && (sync.signedIn || sync.historyCount > 0)))
                         && ((command.key !== "syncNow" && command.key !== "signOut") || sync.signedIn)
                         && (query === "" || command.label.toLowerCase().includes(query)))
                     results.append({ kind: "command", ref: command.key, label: command.label, detail: command.keys,
-                                     quadrant: -1, section: qsTr("Commands") })
+                                     quadrant: -1, saved: false, section: qsTr("Commands") })
             // A new search starts at the top of its results.
             paletteList.currentIndex = results.count > 0 ? 0 : -1
         }
@@ -2475,14 +3799,45 @@ ApplicationWindow {
             if (row < 0 || row >= results.count)
                 return
             const entry = results.get(row)
-            const kind = entry.kind, ref = entry.ref
+            const kind = entry.kind, ref = entry.ref, isSaved = entry.saved
             afterClose = () => {
                 if (kind === "task") {
-                    win.mode = 0
-                    backend.selectedId = ref
-                    editor.openFor(ref)
+                    if (isSaved) {
+                        win.show(4)
+                        savedPane.selectTask(ref)
+                    } else {
+                        win.mode = 0
+                        backend.selectedId = ref
+                        editor.openFor(ref)
+                    }
                 } else if (kind === "view") {
                     win.openView(ref)
+                } else if (ref === "newDetails") {
+                    win.openFullComposer(-1)
+                } else if (ref === "filterMatrix") {
+                    if (win.mode !== 0 && win.mode !== 3)
+                        win.mode = 0
+                    matrixSearchField.forceActiveFocus()
+                } else if (ref === "inspect") {
+                    if (backend.selectedId !== "")
+                        taskDetailDialog.openFor(backend.selectedId)
+                } else if (ref === "share") {
+                    if (backend.selectedId !== "")
+                        shareTaskDialog.openFor(backend.selectedId)
+                } else if (ref === "saveLater") {
+                    backend.moveToSaved(backend.selectedId)
+                } else if (ref === "saved") {
+                    win.show(4)
+                } else if (ref === "todayPick") {
+                    backend.toggleTodayPick(backend.selectedId)
+                } else if (ref === "markUrgent") {
+                    backend.markUrgent(backend.selectedId)
+                } else if (ref === "duplicate") {
+                    backend.duplicateTask(backend.selectedId)
+                } else if (ref === "sweep") {
+                    sweepDialog.openSweep()
+                } else if (ref === "dashboard") {
+                    dashboardDialog.open()
                 } else if (ref === "views") {
                     viewMenu.open()
                 } else if (ref === "newView") {
@@ -2500,6 +3855,8 @@ ApplicationWindow {
                     settingsDialog.openAt("sync")
                 } else if (ref === "syncNow") {
                     sync.syncNow()
+                } else if (ref === "syncHistory") {
+                    syncHistoryDialog.open()
                 } else if (ref === "signOut") {
                     sync.signOut()
                 } else if (ref === "reminders") {
@@ -2682,22 +4039,33 @@ ApplicationWindow {
             Repeater {
                 model: [
                     { keys: "N", action: qsTr("Capture a new task") },
+                    { keys: "Shift+N", action: qsTr("Open the full new-task form") },
                     { keys: "↑ ↓ ← →", action: qsTr("Move between tasks and quadrants") },
                     { keys: "Space", action: qsTr("Complete the task, or bring it back") },
+                    { keys: "I", action: qsTr("View task details and tick subtasks") },
                     { keys: "Enter", action: qsTr("Edit the task") },
                     { keys: "Ctrl+S", action: qsTr("Save the task being edited") },
                     { keys: "1 2 3 4", action: qsTr("Move the task to a quadrant") },
+                    { keys: "F", action: qsTr("Add or remove the task from today") },
+                    { keys: "U", action: qsTr("Mark the task urgent") },
+                    { keys: "B", action: qsTr("Move the incomplete task to Saved") },
+                    { keys: "Ctrl+D", action: qsTr("Duplicate the task") },
+                    { keys: "Ctrl+Shift+C", action: qsTr("Share or copy task details") },
                     { keys: "Delete", action: qsTr("Delete the task") },
                     { keys: "Z", action: qsTr("Snooze the task's reminders") },
                     { keys: "S", action: qsTr("Start or stop the task's timer") },
                     { keys: "A", action: qsTr("Archive the completed task") },
+                    { keys: "Shift+S", action: qsTr("Show saved items") },
                     { keys: "Shift+A", action: qsTr("Show the archive") },
                     { keys: "T", action: qsTr("Show the trash") },
+                    { keys: "W", action: qsTr("Weekly sweep") },
+                    { keys: "G", action: qsTr("Show the dashboard") },
                     { keys: "V", action: qsTr("Smart views: open, pin, make and change them") },
-                    { keys: "R", action: qsTr("Restore from the archive or the trash") },
+                    { keys: "R", action: qsTr("Restore from Saved, the archive or the trash") },
                     { keys: "Ctrl+Z", action: qsTr("Undo") },
                     { keys: "Ctrl+Shift+Z", action: qsTr("Redo") },
                     { keys: "C", action: qsTr("Show or hide completed tasks") },
+                    { keys: "Ctrl+F", action: qsTr("Filter tasks in the matrix or Saved") },
                     { keys: "Ctrl+K", action: qsTr("Search tasks and commands") },
                     { keys: "Ctrl+O", action: qsTr("Import a backup") },
                     { keys: "Ctrl+E", action: qsTr("Export a backup") },
@@ -2721,5 +4089,311 @@ ApplicationWindow {
             }
         }
         }
+    }
+
+    // Edit short notes and links on a Saved item.
+    Dialog {
+        id: savedNotesDialog
+        objectName: "savedNotesDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(500, win.width - 48)
+        modal: true
+        focus: true
+        title: qsTr("Notes")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        property string taskId: ""
+        property string taskTitle: ""
+        property string problemText: ""
+
+        function openFor(id, itemTitle, note) {
+            taskId = id
+            taskTitle = itemTitle
+            savedNotesField.text = note
+            problemText = ""
+            open()
+        }
+        function save() {
+            problemText = backend.saveSavedNotes(taskId, savedNotesField.text)
+            if (problemText === "")
+                close()
+        }
+        onOpened: savedNotesField.forceActiveFocus()
+        onClosed: matrix.forceActiveFocus()
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Shortcut {
+                sequences: ["Ctrl+Return", "Ctrl+Enter", "Ctrl+S"]
+                enabled: savedNotesDialog.opened
+                onActivated: savedNotesDialog.save()
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: savedNotesDialog.taskTitle
+                font.bold: true
+                wrapMode: Text.Wrap
+            }
+            TextArea {
+                id: savedNotesField
+                objectName: "savedNotesField"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 140
+                placeholderText: qsTr("Notes and links")
+                wrapMode: TextEdit.Wrap
+                Material.roundedScale: theme.radius
+            }
+            Label {
+                objectName: "savedNotesCount"
+                Layout.fillWidth: true
+                text: qsTr("%1 of 600 characters").arg(win.digits(savedNotesField.text.trim().length, translator.language))
+                color: savedNotesField.text.trim().length > 600 ? (theme.colors.red || theme.accent) : win.muted
+                font.pixelSize: 12
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: savedNotesDialog.problemText !== ""
+                text: savedNotesDialog.problemText
+                color: theme.colors.red || theme.accent
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: savedNotesDialog.close()
+                }
+                AccentButton {
+                    objectName: "savedNotesSave"
+                    text: qsTr("Save")
+                    enabled: savedNotesField.text.trim().length <= 600
+                    onClicked: savedNotesDialog.save()
+                }
+            }
+        }
+    }
+
+    // Return a Saved item to the matrix after reviewing its quadrant and optional due date.
+    Dialog {
+        id: savedReturnDialog
+        objectName: "savedReturnDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(500, win.width - 48)
+        modal: true
+        focus: true
+        title: qsTr("Return to matrix")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+
+        property string taskId: ""
+        property string taskTitle: ""
+        property int chosenQuadrant: 0
+        property string problemText: ""
+
+        function openFor(id, itemTitle, quadrant, dueDate, dueTime) {
+            taskId = id
+            taskTitle = itemTitle
+            chosenQuadrant = quadrant
+            returnDateField.text = dueDate
+            returnTimeField.text = dueTime
+            problemText = ""
+            open()
+        }
+        function apply() {
+            problemText = backend.returnSavedToMatrix(taskId, chosenQuadrant, returnDateField.text, returnTimeField.text)
+            if (problemText === "")
+                close()
+        }
+        onOpened: returnDateField.forceActiveFocus()
+        onClosed: matrix.forceActiveFocus()
+
+        contentItem: ColumnLayout {
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                text: savedReturnDialog.taskTitle
+                font.bold: true
+                wrapMode: Text.Wrap
+            }
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Review the quadrant and optional due date before returning this item to the matrix.")
+                color: win.muted
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: 4
+                    delegate: Chip {
+                        required property int index
+                        objectName: "savedReturnQuadrant-" + index
+                        text: win.quadrantNames[index]
+                        on: savedReturnDialog.chosenQuadrant === index
+                        onClicked: savedReturnDialog.chosenQuadrant = index
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                TextField {
+                    id: returnDateField
+                    objectName: "savedReturnDate"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Due date")
+                    maximumLength: 10
+                    Material.roundedScale: theme.radius
+                    onAccepted: savedReturnDialog.apply()
+                    Keys.onUpPressed: text = backend.shiftDate(text, 1)
+                    Keys.onDownPressed: text = backend.shiftDate(text, -1)
+                }
+                TextField {
+                    id: returnTimeField
+                    objectName: "savedReturnTime"
+                    Layout.preferredWidth: 110
+                    placeholderText: qsTr("Time")
+                    maximumLength: 5
+                    Material.roundedScale: theme.radius
+                    onAccepted: savedReturnDialog.apply()
+                }
+            }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Chip {
+                    text: qsTr("No date")
+                    on: returnDateField.text.trim() === ""
+                    onClicked: { returnDateField.text = ""; returnTimeField.text = "" }
+                }
+                Chip {
+                    text: qsTr("Today")
+                    on: returnDateField.text.trim() === backend.duePresets[0]
+                    onClicked: returnDateField.text = backend.duePresets[0]
+                }
+                Chip {
+                    text: qsTr("This week")
+                    on: returnDateField.text.trim() === backend.duePresets[1]
+                    onClicked: returnDateField.text = backend.duePresets[1]
+                }
+            }
+            Label {
+                objectName: "savedReturnProblem"
+                Layout.fillWidth: true
+                visible: savedReturnDialog.problemText !== ""
+                text: savedReturnDialog.problemText
+                color: theme.colors.red || theme.accent
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: savedReturnDialog.close()
+                }
+                AccentButton {
+                    objectName: "savedReturnSave"
+                    text: qsTr("Add to matrix")
+                    onClicked: savedReturnDialog.apply()
+                }
+            }
+        }
+    }
+
+    SweepDialog {
+        id: sweepDialog
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(540, win.width - 48)
+        height: Math.min(implicitHeight, win.height - 48)
+        rightToLeft: win.rightToLeft
+        quadrantInks: win.quadrantInks
+        quadrantNames: win.quadrantNames
+        onPickTopThree: {
+            win.show(0)
+            todayStrip.expanded = true
+        }
+        onClosed: matrix.forceActiveFocus()
+    }
+
+    DashboardDialog {
+        id: dashboardDialog
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(680, win.width - 48)
+        height: Math.min(implicitHeight, win.height - 48)
+        rightToLeft: win.rightToLeft
+        quadrantInks: win.quadrantInks
+        quadrantNames: win.quadrantNames
+        onOpenOverdue: win.openView("overdue")
+        onOpenSweep: sweepDialog.openSweep()
+        onOpenTask: taskId => {
+            win.show(0)
+            backend.selectedId = taskId
+            editor.openFor(taskId)
+        }
+        onClosed: matrix.forceActiveFocus()
+    }
+
+    TaskActionMenu {
+        id: taskActionMenu
+        parent: Overlay.overlay
+        rightToLeft: win.rightToLeft
+        quadrantNames: win.quadrantNames
+        quadrantInks: win.quadrantInks
+        onViewDetails: taskId => taskDetailDialog.openFor(taskId)
+        onEditTask: taskId => editor.openFor(taskId)
+        onSnoozeTask: taskId => snoozeMenu.openFor(taskId)
+        onShareTask: taskId => shareTaskDialog.openFor(taskId)
+        onReturnFocus: matrix.forceActiveFocus()
+    }
+
+    TaskDetailDialog {
+        id: taskDetailDialog
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(560, win.width - 48)
+        height: Math.min(implicitHeight, win.height - 48)
+        rightToLeft: win.rightToLeft
+        quadrantNames: win.quadrantNames
+        quadrantHints: win.quadrantHints
+        quadrantInks: win.quadrantInks
+        clock: win.clock
+        onEditTask: taskId => editor.openFor(taskId)
+        onShareTask: taskId => shareTaskDialog.openFor(taskId)
+        onClosed: matrix.forceActiveFocus()
+    }
+
+    ShareTaskDialog {
+        id: shareTaskDialog
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, win.width - 48)
+        rightToLeft: win.rightToLeft
+        onClosed: matrix.forceActiveFocus()
     }
 }

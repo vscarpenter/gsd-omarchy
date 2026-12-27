@@ -1,13 +1,18 @@
 #include "backend.h"
 
+#include "analytics.h"
 #include "dependencies.h"
+#include "escalation.h"
 #include "timetracking.h"
+#include "topthree.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QLocale>
 #include <QPointer>
 #include <QRegularExpression>
@@ -38,10 +43,24 @@ bool before(const Task &a, const Task &b) {
     return a.id < b.id;
 }
 
+bool matchesMatrixQuery(const Task &task, const QString &needle) {
+    if (needle.isEmpty())
+        return true;
+    if (task.title.contains(needle, Qt::CaseInsensitive) || task.description.contains(needle, Qt::CaseInsensitive))
+        return true;
+    for (const QString &tag : task.tags)
+        if (tag.contains(needle, Qt::CaseInsensitive))
+            return true;
+    for (const Subtask &sub : task.subtasks)
+        if (sub.title.contains(needle, Qt::CaseInsensitive))
+            return true;
+    return false;
+}
+
 } // namespace
 
 Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeTimer *wake, QObject *parent)
-    : QObject(parent), m_store(store), m_picker(picker), m_wake(notifier ? wake : nullptr) {
+    : QObject(parent), m_store(store), m_picker(picker), m_notifier(notifier), m_wake(notifier ? wake : nullptr) {
     if (m_picker) {
         connect(m_picker, &FilePicker::openSelected, this, &Backend::readBackup);
         connect(m_picker, &FilePicker::saveSelected, this, &Backend::writeBackup);
@@ -52,8 +71,31 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeT
     // A task the sync changed is no longer what an undo step remembers.
     connect(m_store, &TaskStore::remoteChanged, this,
             [this](const QStringList &ids) { forget(QSet<QString>(ids.cbegin(), ids.cend())); });
+    connect(m_store, &TaskStore::dataErased, this, [this] {
+        m_history.clear();
+        m_undone = 0;
+        m_viewId.clear();
+        m_matrixSearch.clear();
+        m_selectedId.clear();
+        m_inspectedId.clear();
+        m_sweep.reset();
+        armSweepReminder();
+        emit historyChanged();
+        emit archiveSettingsChanged();
+        emit escalationWindowChanged();
+        emit matrixSearchChanged();
+        emit viewChanged();
+        emit selectedIdChanged();
+        emit sweepChanged();
+        emit sweepReminderChanged();
+        emit dashboardChanged();
+        emit inspectedTaskChanged();
+    });
     m_today = m_store->today();
     refresh();
+
+    m_sweepTimer.setSingleShot(true);
+    connect(&m_sweepTimer, &QTimer::timeout, this, &Backend::checkSweepReminder);
 
     // One wake a day, just after midnight, rather than a clock that is polled.
     m_midnight.setSingleShot(true);
@@ -84,6 +126,7 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeT
         });
         applyWake();
     }
+    checkSweepReminder();
 }
 
 void Backend::setDefaultReminder(int minutes) {
@@ -180,6 +223,12 @@ void Backend::setRemindersOn(bool on) {
 }
 
 void Backend::reminderChosen(const QString &id, const QString &action) {
+    if (id == QLatin1String("__weekly_sweep__")) {
+        if (m_notifier)
+            m_notifier->withdraw(id);
+        emit sweepReminderOpened();
+        return;
+    }
     const auto task = m_store->task(id);
     if (!task)
         return;
@@ -317,6 +366,7 @@ void Backend::checkDay() {
     // the clock may have been set, or the machine may have slept.
     if (m_reminders)
         m_reminders->check();
+    checkSweepReminder();
     const QDateTime midnight = DueTime::at(today.addDays(1), QTime(0, 0), m_store->timeZone());
     m_midnight.start(std::max<qint64>(1000, m_store->currentTime().msecsTo(midnight) + 1000));
 }
@@ -332,11 +382,28 @@ QString Backend::storeProblem() const {
     return m_store->isOpen() ? QString() : tr("Your tasks could not be opened: %1").arg(m_store->error());
 }
 
+void Backend::setMatrixSearch(const QString &query) {
+    if (m_matrixSearch == query)
+        return;
+    m_matrixSearch = query;
+    emit matrixSearchChanged();
+    refresh();
+}
+
 void Backend::refresh() {
+    const QString needle = m_matrixSearch.trimmed();
+    QList<Task> allMatrixTasks;
     QList<Task> sorted[4];
+    QList<ShelfEntry> savedEntries;
     for (const Task &task : m_store->tasks()) {
-        // A saved item is kept outside the matrix.
-        if (task.savedAt.isValid() || (task.completed && !m_showCompleted))
+        if (task.savedAt.isValid()) {
+            savedEntries << ShelfEntry{task, task.savedAt};
+            continue;
+        }
+        allMatrixTasks << task;
+        if (task.completed && !m_showCompleted)
+            continue;
+        if (!needle.isEmpty() && !matchesMatrixQuery(task, needle))
             continue;
         sorted[static_cast<int>(task.quadrant())] << task;
     }
@@ -346,19 +413,28 @@ void Backend::refresh() {
     const int row = was < 0 ? -1 : m_lists[was].indexOf(m_selectedId);
     const int viewRow = m_viewList.indexOf(m_selectedId);
 
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const std::optional<int> escWindow = Escalation::windowDaysForSetting(m_store->escalationWindow());
+    const TopThree::Picks picks = TopThree::todaysPicks(m_store->tasks(), now, zone);
+    QHash<QString, int> todayRanks;
+    for (int i = 0; i < picks.picks.size(); ++i)
+        todayRanks.insert(picks.picks[i], i + 1);
+
     // Counted over every task: a blocker may be hidden, or saved for later.
     const DependencyGraph::Counts links = DependencyGraph::counts(m_store->tasks());
     for (int i = 0; i < 4; ++i) {
         std::sort(sorted[i].begin(), sorted[i].end(), before);
-        m_lists[i].setTasks(sorted[i], m_today, m_store->timeZone(), m_store->currentTime(), links);
+        m_lists[i].setTasks(sorted[i], m_today, zone, now, links, escWindow, todayRanks);
     }
+    m_saved.setEntries(savedEntries, m_today, zone);
     QList<ShelfEntry> archive, trash;
     for (const ArchivedTask &archived : m_store->archived())
         archive << ShelfEntry{archived.task, archived.archivedAt};
     for (const DeletedTask &trashed : m_store->trashed())
         trash << ShelfEntry{trashed.task, trashed.deletedAt};
-    m_archived.setEntries(archive, m_today, m_store->timeZone());
-    m_trashed.setEntries(trash, m_today, m_store->timeZone());
+    m_archived.setEntries(archive, m_today, zone);
+    m_trashed.setEntries(trash, m_today, zone);
     // The open view's list, should there be one. A view that was deleted
     // or replaced away closes.
     const auto open = smartView(m_viewId);
@@ -366,11 +442,51 @@ void Backend::refresh() {
         m_viewId.clear();
         emit viewChanged();
     }
-    m_viewList.setTasks(open ? SmartViews::list(open->criteria, m_store->tasks(), m_store->currentTime(),
-                                                m_store->timeZone())
-                             : QList<Task>(),
-                        m_today, m_store->timeZone(), m_store->currentTime(), links);
+    QList<Task> viewListed = open ? SmartViews::list(open->criteria, m_store->tasks(), now, zone) : QList<Task>();
+    if (!needle.isEmpty() && !viewListed.isEmpty())
+        viewListed.removeIf([&](const Task &task) { return !matchesMatrixQuery(task, needle); });
+    m_viewList.setTasks(viewListed, m_today, zone, now, links, escWindow, todayRanks);
+
+    // Tally caption figures for whichever task set is currently shown.
+    const bool isFiltered = open.has_value() || !needle.isEmpty();
+    QList<Task> counted;
+    int matchCount = 0;
+    if (open.has_value()) {
+        counted = viewListed;
+        matchCount = static_cast<int>(viewListed.size());
+    } else if (!needle.isEmpty()) {
+        for (int i = 0; i < 4; ++i)
+            counted << sorted[i];
+        matchCount = static_cast<int>(counted.size());
+    } else {
+        counted = allMatrixTasks;
+        for (int i = 0; i < 4; ++i)
+            matchCount += static_cast<int>(sorted[i].size());
+    }
+    int activeCnt = 0, completedCnt = 0, overdueCnt = 0;
+    for (const Task &task : counted) {
+        if (task.completed) {
+            ++completedCnt;
+        } else {
+            ++activeCnt;
+            if (task.dueDate.isValid() && DueTime::dateOf(task.dueDate, zone) < m_today)
+                ++overdueCnt;
+        }
+    }
+    m_matrixCaption = {{"active", activeCnt},
+                       {"completed", completedCnt},
+                       {"overdue", overdueCnt},
+                       {"total", activeCnt + completedCnt},
+                       {"matchCount", matchCount},
+                       {"isFiltered", isFiltered}};
+    if (m_sweep.has_value())
+        settleSweep();
+    if (!m_inspectedId.isEmpty() && !m_store->task(m_inspectedId).has_value())
+        m_inspectedId.clear();
     emit tasksChanged();
+    emit sweepChanged();
+    emit dashboardChanged();
+    emit inspectedTaskChanged();
 
     if (open) {
         // In a view the selection keeps to its list.
@@ -471,6 +587,7 @@ QVariantMap Backend::view(const QString &id) const {
         if (custom.id == id)
             shown = custom;
     const FilterCriteria &criteria = shown.criteria;
+    const QTimeZone zone = m_store->timeZone();
     QStringList tags;
     for (const QString &tag : criteria.tags)
         tags << tag;
@@ -481,6 +598,10 @@ QVariantMap Backend::view(const QString &id) const {
                                                                               : QStringLiteral("all")},
             {"quadrants", criteria.quadrants},
             {"tags", tags.join(QStringLiteral(", "))},
+            {"dueFrom", criteria.dueFrom.isValid() ? DueTime::dateOf(criteria.dueFrom, zone).toString(Qt::ISODate)
+                                                   : QString()},
+            {"dueUntil", criteria.dueUntil.isValid() ? DueTime::dateOf(criteria.dueUntil, zone).toString(Qt::ISODate)
+                                                     : QString()},
             {"overdue", criteria.overdue},
             {"dueToday", criteria.dueToday},
             {"dueThisWeek", criteria.dueThisWeek},
@@ -517,9 +638,8 @@ QString Backend::saveView(const QString &id, const QVariantMap &form) {
     if (saved.name.size() > SmartViews::maxNameTyped)
         return tr("A view's name can be 60 characters at most");
 
-    // What the form does not show, a range of due dates from another app,
-    // stays as it was.
     FilterCriteria &criteria = saved.criteria;
+    const QTimeZone zone = m_store->timeZone();
     const QString status = form.value("status").toString();
     criteria.status = status == QLatin1String("active")      ? FilterCriteria::Status::Active
                       : status == QLatin1String("completed") ? FilterCriteria::Status::Completed
@@ -534,6 +654,32 @@ QString Backend::saveView(const QString &id, const QVariantMap &form) {
     for (const QString &tag : criteria.tags)
         if (tag.size() > 30)
             return tr("Tags must be 1 to 30 characters");
+    if (form.contains("dueFrom")) {
+        const QString text = form.value("dueFrom").toString().trimmed();
+        if (text.isEmpty()) {
+            criteria.dueFrom = {};
+        } else {
+            const QDate date = QDate::fromString(text, Qt::ISODate);
+            if (!date.isValid())
+                return tr("Write the date as year-month-day, like 2026-12-31");
+            if (!criteria.dueFrom.isValid() || DueTime::dateOf(criteria.dueFrom, zone) != date)
+                criteria.dueFrom = DueTime::at(date, QTime(0, 0), zone);
+        }
+    }
+    if (form.contains("dueUntil")) {
+        const QString text = form.value("dueUntil").toString().trimmed();
+        if (text.isEmpty()) {
+            criteria.dueUntil = {};
+        } else {
+            const QDate date = QDate::fromString(text, Qt::ISODate);
+            if (!date.isValid())
+                return tr("Write the date as year-month-day, like 2026-12-31");
+            if (!criteria.dueUntil.isValid() || DueTime::dateOf(criteria.dueUntil, zone) != date)
+                criteria.dueUntil = DueTime::endOfDay(date, zone);
+        }
+    }
+    if (criteria.dueFrom.isValid() && criteria.dueUntil.isValid() && criteria.dueFrom > criteria.dueUntil)
+        return tr("The start date must not be after the end date");
     criteria.overdue = form.value("overdue").toBool();
     criteria.dueToday = form.value("dueToday").toBool();
     criteria.dueThisWeek = form.value("dueThisWeek").toBool();
@@ -595,7 +741,7 @@ QVariantMap Backend::preview(const QString &text) const {
             {"tags", parsed.tags}};
 }
 
-QString Backend::capture(const QString &text) {
+QString Backend::capture(const QString &text, int quadrantOverride) {
     if (!m_store->isOpen())
         return storeProblem();
     const ParsedCapture parsed = CaptureParser::parse(text);
@@ -605,8 +751,14 @@ QString Backend::capture(const QString &text) {
         return tr("A title can be 80 characters at most");
     Task draft;
     draft.title = parsed.title;
-    draft.urgent = parsed.urgent;
-    draft.important = parsed.important;
+    if (quadrantOverride >= 0 && quadrantOverride <= 3) {
+        const auto q = static_cast<Quadrant>(quadrantOverride);
+        draft.urgent = quadrantUrgent(q);
+        draft.important = quadrantImportant(q);
+    } else {
+        draft.urgent = parsed.urgent;
+        draft.important = parsed.important;
+    }
     draft.tags = parsed.tags;
     // Links leave the title for the note, each on its own line, as typed.
     draft.description = parsed.urls.join(QLatin1Char('\n'));
@@ -617,6 +769,86 @@ QString Backend::capture(const QString &text) {
         return tr("This task could not be saved");
     record(std::nullopt, added);
     select(added->id);
+    return {};
+}
+
+QString Backend::clipboardText() const {
+    const QClipboard *cb = QGuiApplication::clipboard();
+    return cb ? cb->text() : QString();
+}
+
+bool Backend::hasMultiLineClipboard() const {
+    const QString text = clipboardText();
+    if (!text.contains(QLatin1Char('\n')) && !text.contains(QLatin1Char('\r')))
+        return false;
+    static const QRegularExpression lineBreak(QStringLiteral("\\r?\\n|\\r"));
+    const QStringList rawLines = text.split(lineBreak);
+    int visible = 0;
+    for (const QString &line : rawLines) {
+        if (!line.trimmed().isEmpty() && ++visible >= 2)
+            return true;
+    }
+    return false;
+}
+
+QString Backend::captureLines(const QString &multiLineText, int quadrantOverride) {
+    if (!m_store->isOpen())
+        return storeProblem();
+    static const QRegularExpression lineBreak(QStringLiteral("\\r?\\n|\\r"));
+    QStringList visibleLines;
+    for (const QString &line : multiLineText.split(lineBreak)) {
+        if (!line.trimmed().isEmpty())
+            visibleLines << line;
+    }
+    if (visibleLines.size() < 2)
+        return capture(multiLineText, quadrantOverride);
+    if (visibleLines.size() > 20)
+        return tr("Paste up to 20 lines at a time.");
+
+    QList<ParsedCapture> parsedItems;
+    for (const QString &line : visibleLines) {
+        const ParsedCapture parsed = CaptureParser::parse(line);
+        if (!parsed.title.isEmpty())
+            parsedItems << parsed;
+    }
+    if (parsedItems.isEmpty())
+        return tr("Type a title first");
+
+    for (int i = 0; i < parsedItems.size(); ++i) {
+        if (parsedItems[i].title.size() > 80)
+            return tr("Line %1 is over 80 characters, so nothing was added.").arg(i + 1);
+        if (parsedItems[i].urls.join(QLatin1Char('\n')).size() > 600)
+            return tr("A note can be 600 characters at most");
+    }
+
+    Step step;
+    QString lastId;
+    for (const ParsedCapture &parsed : parsedItems) {
+        Task draft;
+        draft.title = parsed.title;
+        if (quadrantOverride >= 0 && quadrantOverride <= 3) {
+            const auto q = static_cast<Quadrant>(quadrantOverride);
+            draft.urgent = quadrantUrgent(q);
+            draft.important = quadrantImportant(q);
+        } else {
+            draft.urgent = parsed.urgent;
+            draft.important = parsed.important;
+        }
+        draft.tags = parsed.tags;
+        draft.description = parsed.urls.join(QLatin1Char('\n'));
+        const auto added = m_store->add(draft);
+        if (!added)
+            break;
+        step << Change{std::nullopt, added};
+        lastId = added->id;
+    }
+    if (!step.isEmpty()) {
+        record(step);
+        select(lastId);
+    }
+    if (step.size() < parsedItems.size())
+        return tr("Added %1 of %2 lines. The rest were not added.").arg(step.size()).arg(parsedItems.size());
+    emit notice(tr("Added %Ln tasks. Ctrl+Z removes them.", "", static_cast<int>(step.size())));
     return {};
 }
 
@@ -894,7 +1126,7 @@ QVariantList Backend::find(const QString &query, int limit) const {
         return {};
     QList<Task> found;
     for (const Task &task : m_store->tasks()) {
-        if (task.completed || task.savedAt.isValid())
+        if (task.completed)
             continue;
         bool matches = task.title.toLower().contains(needle) || task.description.toLower().contains(needle);
         for (qsizetype i = 0; !matches && i < task.tags.size(); ++i)
@@ -913,7 +1145,8 @@ QVariantList Backend::find(const QString &query, int limit) const {
         results << QVariantMap{{"id", found[i].id},
                                {"title", found[i].title},
                                {"detail", tags.join(QLatin1Char(' '))},
-                               {"quadrant", static_cast<int>(found[i].quadrant())}};
+                               {"quadrant", static_cast<int>(found[i].quadrant())},
+                               {"saved", found[i].savedAt.isValid()}};
     }
     return results;
 }
@@ -948,17 +1181,23 @@ QVariantMap Backend::task(const QString &id) const {
     QVariantList reminderOptions{QVariantMap{{"minutes", -1}, {"label", reminderLabel(-1)}}};
     for (const int minutes : ReminderOptions::including(offset))
         reminderOptions << QVariantMap{{"minutes", minutes}, {"label", reminderLabel(minutes)}};
+    const QDateTime now = m_store->currentTime();
+    const double snoozedMs = current->snoozedUntil.isValid() && current->snoozedUntil > now && !current->completed
+                                 ? static_cast<double>(current->snoozedUntil.toMSecsSinceEpoch())
+                                 : 0.0;
     return {{"id", current->id},
             {"title", current->title},
             {"note", current->description},
             {"urgent", current->urgent},
             {"important", current->important},
+            {"completed", current->completed},
             {"tags", current->tags.join(QStringLiteral(", "))},
             {"dueDate", dueDate},
             {"dueTime", dueTime},
             {"recurrence", current->recurrence},
             {"reminder", reminder},
             {"reminderOptions", reminderOptions},
+            {"snoozedUntilMs", snoozedMs},
             {"subtasks", subtasks},
             {"blockers", blockers},
             {"blocking", blocking},
@@ -967,11 +1206,41 @@ QVariantMap Backend::task(const QString &id) const {
             {"timed", !current->timeEntries.isEmpty()}};
 }
 
-QString Backend::save(const QString &id, const QVariantMap &draft) {
-    const auto current = m_store->task(id);
-    if (!current)
-        return tr("This task is no longer here");
-    Task edited = *current;
+QVariantMap Backend::blankTask(const QString &captureText, int quadrantOverride) const {
+    const ParsedCapture parsed = CaptureParser::parse(captureText);
+    bool urgent = parsed.urgent;
+    bool important = parsed.important;
+    if (quadrantOverride >= 0 && quadrantOverride <= 3) {
+        const auto q = static_cast<Quadrant>(quadrantOverride);
+        urgent = quadrantUrgent(q);
+        important = quadrantImportant(q);
+    }
+    const int offset = m_store->reminderSettings().defaultReminder;
+    QVariantList reminderOptions{QVariantMap{{"minutes", -1}, {"label", reminderLabel(-1)}}};
+    for (const int minutes : ReminderOptions::including(offset))
+        reminderOptions << QVariantMap{{"minutes", minutes}, {"label", reminderLabel(minutes)}};
+    return {{"id", QString()},
+            {"title", parsed.title},
+            {"note", parsed.urls.join(QLatin1Char('\n'))},
+            {"urgent", urgent},
+            {"important", important},
+            {"completed", false},
+            {"tags", parsed.tags.join(QStringLiteral(", "))},
+            {"dueDate", QString()},
+            {"dueTime", QString()},
+            {"recurrence", QStringLiteral("none")},
+            {"reminder", offset},
+            {"reminderOptions", reminderOptions},
+            {"snoozedUntilMs", 0.0},
+            {"subtasks", QVariantList{}},
+            {"blockers", QVariantList{}},
+            {"blocking", QStringList{}},
+            {"estimate", QString()},
+            {"tracked", 0},
+            {"timed", false}};
+}
+
+QString Backend::populateFromDraft(Task &edited, const Task *current, const QVariantMap &draft) const {
     edited.title = draft.value("title").toString().trimmed();
     edited.description = draft.value("note").toString().trimmed();
     edited.urgent = draft.value("urgent").toBool();
@@ -996,9 +1265,6 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
         if (tag.size() > 30)
             return tr("A tag can be 30 characters at most");
 
-    // The due date moves only as far as it was changed: a date typed over
-    // keeps the time of day, and one left alone keeps the very instant
-    // another app gave it, seconds and all.
     const QTimeZone zone = m_store->timeZone();
     const QString dateText = draft.value("dueDate").toString().trimmed();
     const QString timeText = draft.value("dueTime").toString().trimmed();
@@ -1024,21 +1290,26 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
         if (!sameTime)
             edited.dueDate = DueTime::atTime(edited.dueDate, time, zone);
     }
-    // No reminder switches it off and keeps the offset, so that switching
-    // it back on restores it. An offset switches it on.
     if (draft.contains("reminder")) {
         const int reminder = draft.value("reminder").toInt();
         edited.notificationEnabled = reminder >= 0;
         if (reminder >= 0)
             edited.notifyBefore = reminder;
     }
-    // A due date or an offset that moved is one to be reminded of again.
     const int fallback = m_store->reminderSettings().defaultReminder;
-    if (edited.dueDate != current->dueDate
-        || ReminderOffset::effective(edited, fallback) != ReminderOffset::effective(*current, fallback)) {
+    if (current
+        && (edited.dueDate != current->dueDate
+            || ReminderOffset::effective(edited, fallback) != ReminderOffset::effective(*current, fallback))) {
         edited.notificationSent = false;
         edited.lastNotificationAt = {};
         edited.snoozedUntil = {};
+    }
+    if (draft.contains("snoozeMinutes")) {
+        const int snoozeMins = draft.value("snoozeMinutes", -1).toInt();
+        if (snoozeMins == 0)
+            edited.snoozedUntil = {};
+        else if (snoozeMins > 0)
+            edited.snoozedUntil = m_store->currentTime().addSecs(qint64(snoozeMins) * 60);
     }
 
     static const QStringList repeats{QStringLiteral("none"), QStringLiteral("daily"), QStringLiteral("weekly"),
@@ -1056,7 +1327,6 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
         const QString subtaskId = subtask.value("id").toString();
         subtasks << Subtask{subtaskId.isEmpty() ? newId() : subtaskId, title, subtask.value("completed").toBool()};
     }
-    // A subtask typed and never added is added, rather than lost at Save.
     const QString typedSubtask = draft.value("typedSubtask").toString().trimmed();
     if (!typedSubtask.isEmpty() && subtasks.size() < 50)
         subtasks << Subtask{newId(), typedSubtask, false};
@@ -1067,8 +1337,6 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
             return tr("A subtask can be 100 characters at most");
     edited.subtasks = subtasks;
 
-    // How long it should take: whole minutes up to a week, or nothing. A
-    // draft that says nothing of it leaves it be.
     if (draft.contains("estimate")) {
         const QString typed = draft.value("estimate").toString().trimmed();
         bool whole = false;
@@ -1081,30 +1349,55 @@ QString Backend::save(const QString &id, const QVariantMap &draft) {
             edited.estimatedMinutes = minutes;
     }
 
-    // The blockers as the editor has them. One the task already has that
-    // is not among the tasks, archived perhaps, was never shown and stays.
-    // A draft that says nothing of them leaves them be.
     QStringList picked;
     for (const QVariant &entry : draft.value("blockers").toList())
         picked << (entry.typeId() == QMetaType::QString ? entry.toString() : entry.toMap().value("id").toString());
     const bool said = draft.contains("blockers");
     QStringList blockers;
-    for (const QString &had : current->dependencies)
-        if ((!said || !m_store->task(had) || picked.contains(had)) && !blockers.contains(had))
-            blockers << had;
+    if (current) {
+        for (const QString &had : current->dependencies)
+            if ((!said || !m_store->task(had) || picked.contains(had)) && !blockers.contains(had))
+                blockers << had;
+    }
     for (const QString &added : picked) {
         if (blockers.contains(added))
             continue;
         const auto blocker = m_store->task(added);
         if (!blocker)
             return tr("A task picked as a blocker is no longer here");
-        if (DependencyGraph::wouldCreateCycle(m_store->tasks(), id, added))
+        if (current && DependencyGraph::wouldCreateCycle(m_store->tasks(), current->id, added))
             return tr("\"%1\" waits for this task, so this one can't wait for it").arg(blocker->title);
         blockers << added;
     }
     if (blockers.size() > 50)
         return tr("A task can be blocked by 50 others at most");
     edited.dependencies = blockers;
+    return {};
+}
+
+QString Backend::createTask(const QVariantMap &draft) {
+    if (!m_store->isOpen())
+        return storeProblem();
+    Task fresh;
+    const QString err = populateFromDraft(fresh, nullptr, draft);
+    if (!err.isEmpty())
+        return err;
+    const auto added = m_store->add(fresh);
+    if (!added)
+        return tr("This task could not be saved");
+    record(std::nullopt, added);
+    select(added->id);
+    return {};
+}
+
+QString Backend::save(const QString &id, const QVariantMap &draft) {
+    const auto current = m_store->task(id);
+    if (!current)
+        return tr("This task is no longer here");
+    Task edited = *current;
+    const QString err = populateFromDraft(edited, &*current, draft);
+    if (!err.isEmpty())
+        return err;
 
     const auto stored = m_store->update(edited);
     if (!stored)
@@ -1149,6 +1442,926 @@ QString Backend::describeDue(const QString &date, const QString &time, const QSt
 QString Backend::shiftDate(const QString &date, int days) const {
     const QDate day = QDate::fromString(date.trimmed(), Qt::ISODate);
     return (day.isValid() ? day.addDays(days) : m_today).toString(Qt::ISODate);
+}
+
+std::optional<QDateTime> Backend::parseEditorDue(const QDateTime &existing, const QString &dateText,
+                                                 const QString &timeText, QString *problemOut) const {
+    if (problemOut)
+        problemOut->clear();
+    const QString dText = dateText.trimmed();
+    const QString tText = timeText.trimmed();
+    if (dText.isEmpty()) {
+        if (!tText.isEmpty()) {
+            if (problemOut)
+                *problemOut = tr("A time needs a date to go with it");
+            return std::nullopt;
+        }
+        return QDateTime();
+    }
+    const QDate date = QDate::fromString(dText, Qt::ISODate);
+    if (!date.isValid()) {
+        if (problemOut)
+            *problemOut = tr("Write the date as year-month-day, like 2026-12-31");
+        return std::nullopt;
+    }
+    std::optional<QTime> time;
+    if (!tText.isEmpty()) {
+        time = QTime::fromString(tText, QStringLiteral("H:mm"));
+        if (!time->isValid()) {
+            if (problemOut)
+                *problemOut = tr("Write the time on the 24-hour clock, like 14:30");
+            return std::nullopt;
+        }
+    }
+    const QTimeZone zone = m_store->timeZone();
+    QDateTime out = existing;
+    if (!out.isValid() || DueTime::dateOf(out, zone) != date)
+        out = DueTime::onDate(out, date, zone);
+    const auto had = DueTime::timeOf(out, zone);
+    const bool sameTime = had && time ? had->hour() == time->hour() && had->minute() == time->minute()
+                                      : had.has_value() == time.has_value();
+    if (!sameTime)
+        out = DueTime::atTime(out, time, zone);
+    return out;
+}
+
+void Backend::duplicateTask(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current) {
+        emit notice(tr("Select a task to duplicate first."));
+        return;
+    }
+    const QString copyTitle = tr("Copy of %1").arg(current->title).left(80);
+    const auto added = m_store->duplicate(id, copyTitle);
+    if (!added) {
+        emit problem(tr("This task could not be duplicated"));
+        return;
+    }
+    record(std::nullopt, added);
+    select(added->id);
+    emit notice(tr("Duplicated \"%1\". Ctrl+Z removes the copy.").arg(current->title));
+}
+
+void Backend::eraseLocalData() {
+    if (!m_store->eraseAllData()) {
+        emit problem(tr("Local data could not be erased"));
+        return;
+    }
+    m_history.clear();
+    m_undone = 0;
+    emit historyChanged();
+    select({});
+    setInspectedId({});
+    emit notice(tr("Erased all tasks and views on this device."));
+}
+
+void Backend::moveToSaved(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current) {
+        emit notice(tr("Select a task to save for later first."));
+        return;
+    }
+    if (current->savedAt.isValid())
+        return;
+    switch (SavedPlacement::refusal(*current)) {
+    case SavedPlacement::Refusal::Completed:
+        emit notice(tr("Only an incomplete task can be moved to Saved."));
+        return;
+    case SavedPlacement::Refusal::TimerRunning:
+        emit notice(tr("Stop the timer on \"%1\" before moving it to Saved.").arg(current->title));
+        return;
+    case SavedPlacement::Refusal::None:
+        break;
+    }
+    const auto saved = m_store->moveToSaved(id);
+    if (!saved) {
+        emit problem(tr("This task could not be moved to Saved"));
+        return;
+    }
+    record(current, saved);
+    emit notice(tr("Moved \"%1\" to Saved. Ctrl+Z brings it back.").arg(current->title));
+}
+
+QString Backend::saveSavedNotes(const QString &id, const QString &notes) {
+    const auto current = m_store->task(id);
+    if (!current || !current->savedAt.isValid())
+        return tr("This saved item is no longer here");
+    const QString trimmed = notes.trimmed();
+    if (trimmed.size() > 600)
+        return tr("A note can be 600 characters at most");
+    if (trimmed == current->description)
+        return {};
+    const auto stored = m_store->updateSavedNotes(id, trimmed);
+    if (!stored)
+        return tr("This saved item could not be updated");
+    record(current, stored);
+    return {};
+}
+
+QString Backend::returnSavedToMatrix(const QString &id, int quadrant, const QString &dueDate, const QString &dueTime) {
+    const auto current = m_store->task(id);
+    if (!current || !current->savedAt.isValid())
+        return tr("This saved item is no longer here");
+    if (quadrant < 0 || quadrant > 3)
+        return tr("Choose a quadrant first");
+    QString dueProblem;
+    const auto parsedDue = parseEditorDue(current->dueDate, dueDate, dueTime, &dueProblem);
+    if (!parsedDue.has_value())
+        return dueProblem;
+    const auto stored = m_store->returnToMatrix(id, static_cast<Quadrant>(quadrant), *parsedDue);
+    if (!stored)
+        return tr("This item could not be returned to the matrix");
+    record(current, stored);
+    select(stored->id);
+    emit notice(tr("Returned \"%1\" to the matrix. Ctrl+Z puts it back.").arg(stored->title));
+    return {};
+}
+
+void Backend::setEscalationWindow(int days) {
+    const int normalized = Escalation::normalizeWindowSetting(days);
+    if (m_store->escalationWindow() == normalized)
+        return;
+    m_store->setEscalationWindow(normalized);
+    emit escalationWindowChanged();
+    refresh();
+}
+
+void Backend::markUrgent(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current || current->completed || current->savedAt.isValid())
+        return;
+    if (current->urgent) {
+        emit notice(tr("\"%1\" is already marked urgent.").arg(current->title));
+        return;
+    }
+    const Quadrant target = current->important ? Quadrant::DoFirst : Quadrant::Delegate;
+    const auto stored = m_store->setQuadrant(id, target);
+    if (!stored)
+        return;
+    record(current, stored);
+    select(stored->id);
+    emit notice(tr("Marked \"%1\" urgent. Ctrl+Z moves it back.").arg(current->title));
+}
+
+int Backend::editorEscalationTarget(int quadrant, const QString &dueDate, bool completed, bool saved) const {
+    if (quadrant < 0 || quadrant > 3)
+        return -1;
+    const QDate day = QDate::fromString(dueDate.trimmed(), Qt::ISODate);
+    if (!day.isValid())
+        return -1;
+    const QTimeZone zone = m_store->timeZone();
+    const QDateTime due = DueTime::onDate(QDateTime(), day, zone);
+    const auto target = Escalation::editorTarget(static_cast<Quadrant>(quadrant), due, completed, saved,
+                                                 m_store->currentTime(),
+                                                 Escalation::windowDaysForSetting(m_store->escalationWindow()), zone);
+    return target.has_value() ? static_cast<int>(Escalation::targetQuadrant(*target)) : -1;
+}
+
+QVariantList Backend::todayPicks() const {
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const TopThree::Picks picks = TopThree::todaysPicks(m_store->tasks(), now, zone);
+    QVariantList out;
+    for (int i = 0; i < picks.picks.size(); ++i) {
+        const auto t = m_store->task(picks.picks[i]);
+        if (!t)
+            continue;
+        int dueDays = 0;
+        int dueMinutes = -1;
+        if (t->dueDate.isValid()) {
+            dueDays = static_cast<int>(m_today.daysTo(DueTime::dateOf(t->dueDate, zone)));
+            if (const auto tm = DueTime::timeOf(t->dueDate, zone))
+                dueMinutes = tm->hour() * 60 + tm->minute();
+        }
+        out << QVariantMap{{"id", t->id},
+                           {"title", t->title},
+                           {"quadrant", static_cast<int>(t->quadrant())},
+                           {"rank", t->focusRank.value_or(i + 1)},
+                           {"hasDue", t->dueDate.isValid()},
+                           {"dueDays", dueDays},
+                           {"dueMinutes", dueMinutes},
+                           {"tags", t->tags}};
+    }
+    return out;
+}
+
+bool Backend::todayHasFreeSlot() const {
+    return TopThree::nextRank(m_store->tasks(), m_store->currentTime(), m_store->timeZone()).has_value();
+}
+
+bool Backend::todayNeedsTidy() const {
+    return !m_tidyDismissed
+           && TopThree::todaysPicks(m_store->tasks(), m_store->currentTime(), m_store->timeZone()).needsTidy;
+}
+
+QVariantMap Backend::todayCarryOver() const {
+    if (!todayHasFreeSlot())
+        return {};
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const TopThree::CarryOver offer = TopThree::carryOver(m_store->tasks(), now, zone);
+    if (!offer.fromDate.has_value() || offer.ids.isEmpty())
+        return {};
+    QVariantList tasks;
+    for (const QString &id : offer.ids) {
+        if (const auto t = m_store->task(id)) {
+            tasks << QVariantMap{{"id", t->id},
+                                 {"title", t->title},
+                                 {"quadrant", static_cast<int>(t->quadrant())}};
+        }
+    }
+    if (tasks.isEmpty())
+        return {};
+    return {{"fromDate", *offer.fromDate}, {"tasks", tasks}};
+}
+
+QString Backend::todayCarryOverLabel(const QString &) const {
+    if (!todayHasFreeSlot())
+        return {};
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const TopThree::CarryOver offer = TopThree::carryOver(m_store->tasks(), now, zone);
+    if (!offer.fromDate.has_value())
+        return {};
+    const QString today = TopThree::localDate(now, zone);
+    const auto back = TopThree::daysBetween(*offer.fromDate, today);
+    if (!back.has_value())
+        return {};
+    if (*back <= 1)
+        return tr("From yesterday");
+    if (*back >= TopThree::carryOverDays)
+        return tr("From a week ago");
+    const auto date = TopThree::parseStrictDate(*offer.fromDate);
+    if (!date.has_value())
+        return {};
+    return tr("From %1").arg(QLocale().dayName(date->dayOfWeek(), QLocale::LongFormat));
+}
+
+QVariantList Backend::todaySuggestions() const {
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    QSet<QString> carried;
+    if (todayHasFreeSlot()) {
+        const TopThree::CarryOver offer = TopThree::carryOver(m_store->tasks(), now, zone);
+        for (const QString &id : offer.ids)
+            carried.insert(id);
+    }
+    const QStringList suggested = TopThree::suggest(
+        m_store->tasks(), now, Escalation::windowDaysForSetting(m_store->escalationWindow()), zone);
+    QVariantList out;
+    for (const QString &id : suggested) {
+        if (carried.contains(id))
+            continue;
+        const auto t = m_store->task(id);
+        if (!t)
+            continue;
+        const int dueDays = t->dueDate.isValid() ? static_cast<int>(m_today.daysTo(DueTime::dateOf(t->dueDate, zone)))
+                                                 : 0;
+        out << QVariantMap{{"id", t->id},
+                           {"title", t->title},
+                           {"quadrant", static_cast<int>(t->quadrant())},
+                           {"hasDue", t->dueDate.isValid()},
+                           {"dueDays", dueDays}};
+        if (out.size() >= TopThree::maxPicks)
+            break;
+    }
+    return out;
+}
+
+bool Backend::isPickedForToday(const QString &id) const {
+    const TopThree::Picks picks = TopThree::todaysPicks(m_store->tasks(), m_store->currentTime(), m_store->timeZone());
+    return picks.picks.contains(id);
+}
+
+void Backend::addToToday(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current || current->completed || current->savedAt.isValid())
+        return;
+    if (isPickedForToday(id))
+        return;
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const auto rank = TopThree::nextRank(m_store->tasks(), now, zone);
+    if (!rank.has_value()) {
+        emit notice(tr("Today already has three tasks. Remove one first."));
+        return;
+    }
+    const auto stored = m_store->setFocus(id, TopThree::localDate(now, zone), *rank);
+    if (!stored)
+        return;
+    record(current, stored);
+    emit notice(tr("Added \"%1\" to today.").arg(current->title));
+}
+
+void Backend::removeFromToday(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current || (!current->focusDate.has_value() && !current->focusRank.has_value()))
+        return;
+    const auto stored = m_store->setFocus(id, std::nullopt, std::nullopt);
+    if (!stored)
+        return;
+    record(current, stored);
+    emit notice(tr("Removed \"%1\" from today.").arg(current->title));
+}
+
+void Backend::toggleTodayPick(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current) {
+        emit notice(tr("Select a task first."));
+        return;
+    }
+    if (current->completed || current->savedAt.isValid()) {
+        emit notice(tr("Only an active task in the matrix can be picked for today."));
+        return;
+    }
+    if (isPickedForToday(id))
+        removeFromToday(id);
+    else
+        addToToday(id);
+}
+
+void Backend::moveTodayPick(const QString &id, int delta) {
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const TopThree::Picks picks = TopThree::todaysPicks(m_store->tasks(), now, zone);
+    if (picks.needsTidy)
+        return;
+    const qsizetype idx = picks.picks.indexOf(id);
+    const qsizetype otherIdx = idx + delta;
+    if (idx < 0 || otherIdx < 0 || otherIdx >= picks.picks.size())
+        return;
+    const auto mine = m_store->task(id);
+    const auto other = m_store->task(picks.picks[otherIdx]);
+    if (!mine || !other)
+        return;
+    const auto storedMine = m_store->setFocus(mine->id, mine->focusDate, other->focusRank);
+    const auto storedOther = m_store->setFocus(other->id, other->focusDate, mine->focusRank);
+    if (storedMine && storedOther)
+        record(Step{{mine, storedMine}, {other, storedOther}});
+}
+
+void Backend::tidyToday() {
+    const QList<TopThree::Write> writes = TopThree::tidy(m_store->tasks(), m_store->currentTime(), m_store->timeZone());
+    if (writes.isEmpty())
+        return;
+    Step step;
+    for (const TopThree::Write &w : writes) {
+        const auto before = m_store->task(w.id);
+        if (!before)
+            continue;
+        if (const auto after = m_store->setFocus(w.id, w.focusDate, w.focusRank))
+            step << Change{before, after};
+    }
+    if (!step.isEmpty())
+        record(step);
+}
+
+void Backend::dismissTodayTidy() {
+    if (m_tidyDismissed)
+        return;
+    m_tidyDismissed = true;
+    emit tasksChanged();
+}
+
+int Backend::sweepCandidateCount() const {
+    return static_cast<int>(WeeklySweep::cards(m_store->tasks(), m_store->currentTime(),
+                                               Escalation::windowDaysForSetting(m_store->escalationWindow()),
+                                               m_store->timeZone())
+                                .size());
+}
+
+bool Backend::sweepEntryShown() const {
+    const int count = sweepCandidateCount();
+    return WeeklySweep::entryShown(m_store->lastSweptAt(), count, m_store->currentTime(), m_store->timeZone());
+}
+
+void Backend::settleSweep() {
+    if (!m_sweep.has_value())
+        return;
+    const QList<WeeklySweep::Card> live = WeeklySweep::cards(
+        m_store->tasks(), m_store->currentTime(), Escalation::windowDaysForSetting(m_store->escalationWindow()),
+        m_store->timeZone());
+    QSet<QString> qualifying;
+    for (const WeeklySweep::Card &c : live)
+        qualifying.insert(c.id);
+    m_sweep->settle(qualifying);
+    if (m_sweep->reachedEnd())
+        m_store->setLastSweptAt(m_store->currentTime());
+}
+
+void Backend::advanceSweep() {
+    if (!m_sweep.has_value())
+        return;
+    m_sweep->advance();
+    settleSweep();
+    emit sweepChanged();
+}
+
+void Backend::startSweep() {
+    const QList<WeeklySweep::Card> cards = WeeklySweep::cards(
+        m_store->tasks(), m_store->currentTime(), Escalation::windowDaysForSetting(m_store->escalationWindow()),
+        m_store->timeZone());
+    m_sweep.emplace(cards);
+    settleSweep();
+    emit sweepChanged();
+}
+
+void Backend::skipSweepCard() {
+    advanceSweep();
+}
+
+void Backend::finishSweep() {
+    m_store->setLastSweptAt(m_store->currentTime());
+    m_sweep.reset();
+    emit sweepChanged();
+}
+
+void Backend::closeSweep() {
+    if (m_sweep.has_value() && m_sweep->reachedEnd())
+        m_store->setLastSweptAt(m_store->currentTime());
+    m_sweep.reset();
+    emit sweepChanged();
+}
+
+QVariantMap Backend::sweepCard() const {
+    if (!m_sweep.has_value())
+        return {{"open", false}};
+    if (m_sweep->isFinished()) {
+        return {{"open", true},
+                {"finished", true},
+                {"positionIndex", m_sweep->total()},
+                {"positionTotal", m_sweep->total()},
+                {"offersTopThree", SweepSession::offersTopThree(todayHasFreeSlot())}};
+    }
+    const auto card = m_sweep->current();
+    const auto t = card.has_value() ? m_store->task(card->id) : std::nullopt;
+    if (!t.has_value()) {
+        return {{"open", true},
+                {"finished", true},
+                {"positionIndex", m_sweep->total()},
+                {"positionTotal", m_sweep->total()},
+                {"offersTopThree", SweepSession::offersTopThree(todayHasFreeSlot())}};
+    }
+    const QTimeZone zone = m_store->timeZone();
+    QString dueDate, dueTime;
+    int dueDays = 0;
+    int dueMinutes = -1;
+    if (t->dueDate.isValid()) {
+        dueDate = DueTime::dateOf(t->dueDate, zone).toString(Qt::ISODate);
+        dueDays = static_cast<int>(m_today.daysTo(DueTime::dateOf(t->dueDate, zone)));
+        if (const auto tm = DueTime::timeOf(t->dueDate, zone)) {
+            dueTime = tm->toString(QStringLiteral("HH:mm"));
+            dueMinutes = tm->hour() * 60 + tm->minute();
+        }
+    }
+    return {{"open", true},
+            {"finished", false},
+            {"positionIndex", m_sweep->index() + 1},
+            {"positionTotal", m_sweep->total()},
+            {"offersTopThree", false},
+            {"id", t->id},
+            {"title", t->title},
+            {"note", t->description},
+            {"quadrant", static_cast<int>(t->quadrant())},
+            {"urgent", t->urgent},
+            {"saved", t->savedAt.isValid()},
+            {"reason", WeeklySweep::reasonId(card->reason)},
+            {"hasDue", t->dueDate.isValid()},
+            {"dueDays", dueDays},
+            {"dueMinutes", dueMinutes},
+            {"dueDate", dueDate},
+            {"dueTime", dueTime},
+            {"tags", t->tags}};
+}
+
+void Backend::sweepComplete() {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return;
+    const QString id = m_sweep->current()->id;
+    toggleCompleted(id);
+    advanceSweep();
+}
+
+void Backend::sweepMarkUrgent() {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return;
+    const QString id = m_sweep->current()->id;
+    markUrgent(id);
+    advanceSweep();
+}
+
+void Backend::sweepMoveToQuadrant(int quadrant) {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return;
+    const QString id = m_sweep->current()->id;
+    moveToQuadrant(id, quadrant);
+    advanceSweep();
+}
+
+void Backend::sweepMoveToSaved() {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return;
+    const auto current = m_store->task(m_sweep->current()->id);
+    if (!current || !SavedPlacement::canSave(*current)) {
+        if (current)
+            moveToSaved(current->id);
+        return;
+    }
+    moveToSaved(current->id);
+    advanceSweep();
+}
+
+QString Backend::sweepSetDueDate(const QString &dueDate, const QString &dueTime) {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return {};
+    const auto current = m_store->task(m_sweep->current()->id);
+    if (!current)
+        return tr("This task is no longer here");
+    if (dueDate.trimmed().isEmpty())
+        return tr("Write the date as year-month-day, like 2026-12-31");
+    QString dueProblem;
+    const auto parsed = parseEditorDue(current->dueDate, dueDate, dueTime, &dueProblem);
+    if (!parsed.has_value())
+        return dueProblem;
+    Task edited = *current;
+    edited.dueDate = *parsed;
+    if (edited.dueDate != current->dueDate) {
+        edited.notificationSent = false;
+        edited.lastNotificationAt = {};
+        edited.snoozedUntil = {};
+    }
+    const auto stored = m_store->update(edited);
+    if (!stored)
+        return tr("This task could not be saved");
+    record(current, stored);
+    advanceSweep();
+    return {};
+}
+
+QString Backend::sweepReturnToMatrix(int quadrant, const QString &dueDate, const QString &dueTime) {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return {};
+    const QString err = returnSavedToMatrix(m_sweep->current()->id, quadrant, dueDate, dueTime);
+    if (err.isEmpty())
+        advanceSweep();
+    return err;
+}
+
+void Backend::sweepDelete() {
+    if (!m_sweep.has_value() || m_sweep->isFinished())
+        return;
+    const QString id = m_sweep->current()->id;
+    remove(id);
+    advanceSweep();
+}
+
+void Backend::setSweepReminderEnabled(bool on) {
+    WeeklySweep::Reminder rem = m_store->sweepReminder();
+    if (rem.enabled == on)
+        return;
+    rem.enabled = on;
+    m_store->setSweepReminder(rem);
+    emit sweepReminderChanged();
+    checkSweepReminder();
+}
+
+void Backend::setSweepReminderWeekday(int weekday) {
+    WeeklySweep::Reminder rem = m_store->sweepReminder();
+    const int clamped = std::clamp(weekday, 1, 7);
+    if (rem.weekday == clamped)
+        return;
+    rem.weekday = clamped;
+    m_store->setSweepReminder(rem);
+    emit sweepReminderChanged();
+    checkSweepReminder();
+}
+
+QString Backend::sweepReminderTime() const {
+    const WeeklySweep::Reminder rem = m_store->sweepReminder();
+    return QTime(rem.hour, rem.minute).toString(QStringLiteral("HH:mm"));
+}
+
+QString Backend::setSweepReminderTime(const QString &hhmm) {
+    const QTime parsed = QTime::fromString(hhmm.trimmed(), QStringLiteral("H:mm"));
+    if (!parsed.isValid())
+        return tr("Write the time on the 24-hour clock, like 09:00");
+    WeeklySweep::Reminder rem = m_store->sweepReminder();
+    if (rem.hour == parsed.hour() && rem.minute == parsed.minute())
+        return {};
+    rem.hour = parsed.hour();
+    rem.minute = parsed.minute();
+    m_store->setSweepReminder(rem);
+    emit sweepReminderChanged();
+    checkSweepReminder();
+    return {};
+}
+
+void Backend::armSweepReminder() {
+    m_sweepTimer.stop();
+    const WeeklySweep::Reminder rem = m_store->sweepReminder();
+    if (!rem.enabled)
+        return;
+    const QDateTime now = m_store->currentTime();
+    const QDateTime next = WeeklySweep::nextReminder(rem, now, m_store->timeZone());
+    if (!next.isValid())
+        return;
+    const qint64 waitMs = std::clamp<qint64>(now.msecsTo(next) + 250, 1000, 1000LL * 3600 * 24 * 14);
+    m_sweepTimer.start(static_cast<int>(waitMs));
+}
+
+void Backend::checkSweepReminder() {
+    m_sweepTimer.stop();
+    const WeeklySweep::Reminder rem = m_store->sweepReminder();
+    if (!rem.enabled)
+        return;
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    // Fires while GSD is open within an hour after the scheduled slot, at most
+    // once per slot, and only when at least one task needs a sweep decision.
+    const QDateTime recent = WeeklySweep::nextReminder(rem, now.addSecs(-3600), zone);
+    if (recent.isValid() && recent <= now) {
+        const QString slotKey = QString::number(recent.toMSecsSinceEpoch());
+        if (m_store->setting(QStringLiteral("weeklySweep.reminderFired")) != slotKey) {
+            m_store->setSetting(QStringLiteral("weeklySweep.reminderFired"), slotKey);
+            if (const int count = sweepCandidateCount(); count > 0) {
+                if (m_notifier) {
+                    m_notifier->show(QStringLiteral("__weekly_sweep__"),
+                                     tr("Weekly sweep"),
+                                     tr("%Ln tasks need a decision in your weekly sweep.", "", count),
+                                     {{QStringLiteral("sweep"), tr("Start sweep")}});
+                }
+                emit notice(tr("Weekly sweep: %Ln tasks need a decision.", "", count));
+            }
+        }
+    }
+    armSweepReminder();
+}
+
+void Backend::setDashboardWindow(int days) {
+    if (days != 7 && days != 30 && days != 90)
+        return;
+    if (m_dashboardWindow == days)
+        return;
+    m_dashboardWindow = days;
+    emit dashboardChanged();
+}
+
+QVariantMap Backend::dashboardStats() const {
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    const Analytics::DashboardStats s = Analytics::compute(m_store->tasks(), m_dashboardWindow, now, zone);
+
+    QVariantList trend;
+    for (const Analytics::TrendPoint &pt : s.trend) {
+        trend << QVariantMap{{"day", pt.day.toString(Qt::ISODate)},
+                             {"created", pt.created},
+                             {"completed", pt.completed}};
+    }
+    QVariantList quadrants;
+    for (int i = 0; i < 4; ++i) {
+        const Analytics::QuadrantStat &qs = s.quadrantStats[i];
+        quadrants << QVariantMap{{"quadrant", i},
+                                 {"active", qs.active()},
+                                 {"completed", qs.completed},
+                                 {"total", qs.total},
+                                 {"ratePercent", Analytics::percentInt(qs.completionRate())},
+                                 {"minutes", s.minutesByQuadrant[i]}};
+    }
+    QVariantList tags;
+    for (const Analytics::TagStat &ts : s.topTags) {
+        tags << QVariantMap{{"tag", ts.tag},
+                            {"count", ts.count},
+                            {"completed", ts.completed},
+                            {"ratePercent", Analytics::percentInt(ts.completionRate())}};
+    }
+    QVariantList upcoming;
+    for (const Task &t : s.upcoming) {
+        const int dueDays = static_cast<int>(m_today.daysTo(DueTime::dateOf(t.dueDate, zone)));
+        upcoming << QVariantMap{{"id", t.id},
+                                {"title", t.title},
+                                {"quadrant", static_cast<int>(t.quadrant())},
+                                {"dueDate", DueTime::dateOf(t.dueDate, zone).toString(Qt::ISODate)},
+                                {"dueDays", dueDays}};
+    }
+
+    QVariantList last7;
+    for (const bool activeDay : s.last7Days)
+        last7 << activeDay;
+
+    return {{"active", s.active},
+            {"completed", s.completed},
+            {"total", s.active + s.completed},
+            {"ratePercent", Analytics::percentInt(s.completionRate)},
+            {"trackedMinutes", s.trackedTotalMinutes},
+            {"estimatedMinutes", s.estimatedTotalMinutes},
+            {"overdueCount", s.overdueCount},
+            {"dueTodayCount", s.dueTodayCount},
+            {"dueThisWeekCount", s.dueThisWeekCount},
+            {"noDueDateCount", s.noDueDateCount},
+            {"completedToday", s.completedToday},
+            {"completedThisWeek", s.completedThisWeek},
+            {"currentStreak", s.currentStreak},
+            {"longestStreak", s.longestStreak},
+            {"last7Days", last7},
+            {"trend", trend},
+            {"quadrants", quadrants},
+            {"topTags", tags},
+            {"upcoming", upcoming}};
+}
+
+QVariantMap Backend::storageSummary() const {
+    int activeTasks = 0;
+    int savedTasks = 0;
+    int completedTasks = 0;
+    for (const Task &task : m_store->tasks()) {
+        if (task.savedAt.isValid())
+            ++savedTasks;
+        else if (task.completed)
+            ++completedTasks;
+        else
+            ++activeTasks;
+    }
+    const int archivedTasks = static_cast<int>(m_store->archived().size());
+    const int trashedTasks = static_cast<int>(m_store->trashed().size());
+    const int totalTasks = static_cast<int>(m_store->tasks().size()) + archivedTasks + trashedTasks;
+    const qsizetype bytes = totalTasks > 0 ? BackupFile::write(m_store->backup(), m_store->currentTime()).size() : 0;
+    const QString kb = QLocale().toString(static_cast<double>(bytes) / 1024.0, 'f', 1);
+    return {{"activeTasks", activeTasks},
+            {"savedTasks", savedTasks},
+            {"completedTasks", completedTasks},
+            {"archivedTasks", archivedTasks},
+            {"trashedTasks", trashedTasks},
+            {"totalTasks", totalTasks},
+            {"estimatedBytes", static_cast<qint64>(bytes)},
+            {"estimatedKb", kb}};
+}
+
+void Backend::toggleSubtask(const QString &taskId, const QString &subtaskId) {
+    const auto current = m_store->task(taskId);
+    if (!current)
+        return;
+    Task edited = *current;
+    bool found = false;
+    for (Subtask &sub : edited.subtasks) {
+        if (sub.id == subtaskId) {
+            sub.completed = !sub.completed;
+            found = true;
+            break;
+        }
+    }
+    if (!found)
+        return;
+    if (const auto stored = m_store->update(edited))
+        record(current, stored);
+}
+
+void Backend::setInspectedId(const QString &id) {
+    if (m_inspectedId == id)
+        return;
+    m_inspectedId = id;
+    emit inspectedTaskChanged();
+}
+
+QVariantMap Backend::inspectedTask() const {
+    if (m_inspectedId.isEmpty())
+        return {};
+    const auto current = m_store->task(m_inspectedId);
+    if (!current)
+        return {};
+    const QDateTime now = m_store->currentTime();
+    const QTimeZone zone = m_store->timeZone();
+    QString dueDateText, dueTimeText;
+    int dueDays = 0;
+    if (current->dueDate.isValid()) {
+        dueDateText = DueTime::dateOf(current->dueDate, zone).toString(Qt::ISODate);
+        dueDays = static_cast<int>(m_today.daysTo(DueTime::dateOf(current->dueDate, zone)));
+        if (const auto tm = DueTime::timeOf(current->dueDate, zone))
+            dueTimeText = tm->toString(QStringLiteral("HH:mm"));
+    }
+    QVariantList subtasks;
+    int subtasksDone = 0;
+    for (const Subtask &sub : current->subtasks) {
+        if (sub.completed)
+            ++subtasksDone;
+        subtasks << QVariantMap{{"id", sub.id}, {"title", sub.title}, {"completed", sub.completed}};
+    }
+    QVariantList dependencies;
+    for (const QString &depId : current->dependencies) {
+        if (const auto dep = m_store->task(depId)) {
+            dependencies << QVariantMap{{"id", dep->id},
+                                        {"title", dep->title},
+                                        {"completed", dep->completed},
+                                        {"available", true}};
+        } else {
+            dependencies << QVariantMap{{"id", depId},
+                                        {"title", tr("Unavailable task")},
+                                        {"completed", false},
+                                        {"available", false}};
+        }
+    }
+    QStringList blocking;
+    for (const Task &waiting : DependencyGraph::blocking(m_store->tasks(), *current))
+        blocking << waiting.title;
+    const Escalation::Result esc = Escalation::evaluate(
+        *current, now, Escalation::windowDaysForSetting(m_store->escalationWindow()), zone);
+    const int offset = ReminderOffset::effective(*current, m_store->reminderSettings().defaultReminder);
+    double runningSinceMs = 0.0;
+    if (const auto since = TimeTracking::runningSince(*current))
+        runningSinceMs = static_cast<double>(since->toMSecsSinceEpoch());
+    const double snoozedMs = current->snoozedUntil.isValid() && current->snoozedUntil > now && !current->completed
+                                 ? static_cast<double>(current->snoozedUntil.toMSecsSinceEpoch())
+                                 : 0.0;
+
+    return {{"id", current->id},
+            {"title", current->title},
+            {"note", current->description},
+            {"links", CaptureParser::parse(current->description).urls},
+            {"quadrant", static_cast<int>(current->quadrant())},
+            {"urgent", current->urgent},
+            {"important", current->important},
+            {"completed", current->completed},
+            {"saved", current->savedAt.isValid()},
+            {"tags", current->tags},
+            {"hasDue", current->dueDate.isValid()},
+            {"dueDate", dueDateText},
+            {"dueTime", dueTimeText},
+            {"dueDays", dueDays},
+            {"recurrence", current->recurrence},
+            {"reminderText", current->notificationEnabled ? reminderLabel(offset) : reminderLabel(-1)},
+            {"snoozedUntilMs", snoozedMs},
+            {"subtasks", subtasks},
+            {"subtasksDone", subtasksDone},
+            {"dependencies", dependencies},
+            {"blocking", blocking},
+            {"estimateMinutes", current->estimatedMinutes.value_or(0)},
+            {"trackedMinutes", TimeTracking::spent(*current)},
+            {"runningSinceMs", runningSinceMs},
+            {"pickedForToday", isPickedForToday(current->id)},
+            {"todayHasFreeSlot", todayHasFreeSlot()},
+            {"escalating", esc.escalating},
+            {"escalationTarget", esc.target.has_value() ? static_cast<int>(Escalation::targetQuadrant(*esc.target)) : -1}};
+}
+
+QString Backend::formatTaskDetails(const QString &id, const QString &) const {
+    const auto current = m_store->task(id);
+    if (!current)
+        return {};
+    const QLocale locale;
+    const QTimeZone zone = m_store->timeZone();
+    QStringList lines;
+    lines << tr("Task: %1").arg(current->title) << QString();
+    if (!current->description.isEmpty())
+        lines << tr("Description:") << current->description << QString();
+    lines << tr("Details:");
+    lines << tr("Status: %1").arg(current->completed ? tr("Completed") : tr("To do"));
+    const QString priority = current->urgent && current->important ? tr("Urgent and important")
+                             : current->urgent                     ? tr("Urgent, not important")
+                             : current->important                  ? tr("Important, not urgent")
+                                                                   : tr("Neither");
+    lines << tr("Priority: %1").arg(priority);
+    if (current->dueDate.isValid()) {
+        const QDate d = DueTime::dateOf(current->dueDate, zone);
+        const QString dStr = locale.toString(d, QLocale::LongFormat);
+        if (const auto t = DueTime::timeOf(current->dueDate, zone))
+            lines << tr("Due: %1").arg(tr("%1 at %2").arg(dStr, locale.toString(*t, QLocale::ShortFormat)));
+        else
+            lines << tr("Due: %1").arg(dStr);
+    }
+    if (!current->tags.isEmpty())
+        lines << tr("Tags: %1").arg(current->tags.join(QStringLiteral(", ")));
+    if (!current->subtasks.isEmpty()) {
+        lines << QString() << tr("Subtasks:");
+        for (const Subtask &sub : current->subtasks)
+            lines << QStringLiteral("  %1 %2").arg(sub.completed ? QStringLiteral("☑") : QStringLiteral("☐"), sub.title);
+    }
+    if (current->createdAt.isValid()) {
+        lines << QString()
+              << tr("Created: %1").arg(locale.toString(current->createdAt.toTimeZone(zone).date(), QLocale::ShortFormat));
+    }
+    return lines.join(QLatin1Char('\n'));
+}
+
+void Backend::copyText(const QString &text) {
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(text);
+}
+
+void Backend::copyTaskDetails(const QString &id) {
+    const auto current = m_store->task(id);
+    if (!current) {
+        emit notice(tr("Select a task first."));
+        return;
+    }
+    copyText(formatTaskDetails(id));
+    emit notice(tr("Copied \"%1\" to the clipboard.").arg(current->title));
+}
+
+bool Backend::isValidShareEmail(const QString &email) const {
+    const QString trimmed = email.trimmed();
+    if (trimmed.isEmpty())
+        return true;
+    static const QRegularExpression pattern(QStringLiteral("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"));
+    return pattern.match(trimmed).hasMatch();
 }
 
 void Backend::setBusy(bool busy) {
@@ -1315,6 +2528,7 @@ void Backend::writeBackup(const QUrl &url) {
                 emit self->notice(tr("%Ln tasks exported to %1.", "", count).arg(QFileInfo(path).fileName()));
             else
                 emit self->problem(tr("The backup could not be saved: %1").arg(error));
+            emit self->backupExported(saved);
         });
     });
 }

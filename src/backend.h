@@ -22,6 +22,7 @@
 #include "smartview.h"
 #include "tasklistmodel.h"
 #include "taskstore.h"
+#include "weeklysweep.h"
 
 // What the window shows and does: the four quadrants' lists, which task is
 // selected, and every action on a task. All changes go through the store.
@@ -42,8 +43,34 @@ class Backend : public QObject {
     Q_PROPERTY(QString viewId READ viewId WRITE setViewId NOTIFY viewChanged)
     Q_PROPERTY(QString viewName READ viewName NOTIFY viewChanged)
     Q_PROPERTY(QObject *viewTasks READ viewTasks CONSTANT)
+    Q_PROPERTY(QObject *saved READ saved CONSTANT)
     Q_PROPERTY(QObject *archived READ archived CONSTANT)
     Q_PROPERTY(QObject *trashed READ trashed CONSTANT)
+    // Live in-matrix search filter and summary counts for what is on screen.
+    Q_PROPERTY(QString matrixSearch READ matrixSearch WRITE setMatrixSearch NOTIFY matrixSearchChanged)
+    Q_PROPERTY(QVariantMap matrixCaption READ matrixCaption NOTIFY tasksChanged)
+    // Due-soon escalation window in days: 0 (Off), 1, 2, 3, or 7.
+    Q_PROPERTY(int escalationWindow READ escalationWindow WRITE setEscalationWindow NOTIFY escalationWindowChanged)
+    // Today's top three picks, carry-over offer, and suggestions.
+    Q_PROPERTY(QVariantList todayPicks READ todayPicks NOTIFY tasksChanged)
+    Q_PROPERTY(bool todayHasFreeSlot READ todayHasFreeSlot NOTIFY tasksChanged)
+    Q_PROPERTY(bool todayNeedsTidy READ todayNeedsTidy NOTIFY tasksChanged)
+    Q_PROPERTY(QVariantMap todayCarryOver READ todayCarryOver NOTIFY tasksChanged)
+    Q_PROPERTY(QVariantList todaySuggestions READ todaySuggestions NOTIFY tasksChanged)
+    // Weekly sweep entry state, active sweep session card, and weekly reminder.
+    Q_PROPERTY(int sweepCandidateCount READ sweepCandidateCount NOTIFY sweepChanged)
+    Q_PROPERTY(bool sweepEntryShown READ sweepEntryShown NOTIFY sweepChanged)
+    Q_PROPERTY(QVariantMap sweepCard READ sweepCard NOTIFY sweepChanged)
+    Q_PROPERTY(bool sweepReminderEnabled READ sweepReminderEnabled WRITE setSweepReminderEnabled NOTIFY sweepReminderChanged)
+    Q_PROPERTY(int sweepReminderWeekday READ sweepReminderWeekday WRITE setSweepReminderWeekday NOTIFY sweepReminderChanged)
+    Q_PROPERTY(QString sweepReminderTime READ sweepReminderTime NOTIFY sweepReminderChanged)
+    // Review dashboard metrics (7, 30, or 90 days) and device storage summary.
+    Q_PROPERTY(int dashboardWindow READ dashboardWindow WRITE setDashboardWindow NOTIFY dashboardChanged)
+    Q_PROPERTY(QVariantMap dashboardStats READ dashboardStats NOTIFY dashboardChanged)
+    Q_PROPERTY(QVariantMap storageSummary READ storageSummary NOTIFY tasksChanged)
+    // Task currently open in the detail inspector, updated live on any task change.
+    Q_PROPERTY(QString inspectedId READ inspectedId WRITE setInspectedId NOTIFY inspectedTaskChanged)
+    Q_PROPERTY(QVariantMap inspectedTask READ inspectedTask NOTIFY inspectedTaskChanged)
     // Whether this device reminds of due tasks at all.
     Q_PROPERTY(bool remindersOn READ remindersOn WRITE setRemindersOn NOTIFY remindersOnChanged)
     // Whether reminders also come with the app closed, and whether this
@@ -89,8 +116,36 @@ public:
                      WakeTimer *wake = nullptr, QObject *parent = nullptr);
 
     QList<QObject *> quadrants() const;
+    QObject *saved() { return &m_saved; }
     QObject *archived() { return &m_archived; }
     QObject *trashed() { return &m_trashed; }
+    QString matrixSearch() const { return m_matrixSearch; }
+    void setMatrixSearch(const QString &query);
+    QVariantMap matrixCaption() const { return m_matrixCaption; }
+    int escalationWindow() const { return m_store->escalationWindow(); }
+    void setEscalationWindow(int days);
+    QVariantList todayPicks() const;
+    bool todayHasFreeSlot() const;
+    bool todayNeedsTidy() const;
+    QVariantMap todayCarryOver() const;
+    QVariantList todaySuggestions() const;
+    int sweepCandidateCount() const;
+    bool sweepEntryShown() const;
+    QVariantMap sweepCard() const;
+    bool sweepReminderEnabled() const { return m_store->sweepReminder().enabled; }
+    void setSweepReminderEnabled(bool on);
+    int sweepReminderWeekday() const { return m_store->sweepReminder().weekday; }
+    void setSweepReminderWeekday(int weekday);
+    QString sweepReminderTime() const;
+    Q_INVOKABLE QString setSweepReminderTime(const QString &hhmm);
+    Q_INVOKABLE void checkSweepReminder();
+    int dashboardWindow() const { return m_dashboardWindow; }
+    void setDashboardWindow(int days);
+    QVariantMap dashboardStats() const;
+    QVariantMap storageSummary() const;
+    QString inspectedId() const { return m_inspectedId; }
+    void setInspectedId(const QString &id);
+    QVariantMap inspectedTask() const;
     bool remindersOn() const { return m_store->reminderSettings().enabled; }
     void setRemindersOn(bool on);
     QVariantList views() const;
@@ -141,13 +196,61 @@ public:
     // (0 to 3) and the tags. A pure function of the text, so a binding on
     // the field's text stays current.
     Q_INVOKABLE QVariantMap preview(const QString &text) const;
-    // Adds the task the text describes. An empty string when it was added,
-    // and otherwise why not, for the bar to show while the text stays put.
-    Q_INVOKABLE QString capture(const QString &text);
+    // Adds the task the text describes, optionally forcing a quadrant (0..3).
+    // An empty string when it was added, and otherwise why not.
+    Q_INVOKABLE QString capture(const QString &text, int quadrantOverride = -1);
+    // Multi-line clipboard batch capture (2 to 20 lines, validated up front).
+    Q_INVOKABLE bool hasMultiLineClipboard() const;
+    Q_INVOKABLE QString clipboardText() const;
+    Q_INVOKABLE QString captureLines(const QString &multiLineText, int quadrantOverride = -1);
 
     Q_INVOKABLE void toggleCompleted(const QString &id);
+    Q_INVOKABLE void toggleSubtask(const QString &taskId, const QString &subtaskId);
     Q_INVOKABLE void moveToQuadrant(const QString &id, int quadrant);
     Q_INVOKABLE void remove(const QString &id);
+    Q_INVOKABLE void duplicateTask(const QString &id);
+    Q_INVOKABLE void eraseLocalData();
+
+    // Share / copy formatted task details.
+    Q_INVOKABLE QString formatTaskDetails(const QString &id, const QString &language = {}) const;
+    Q_INVOKABLE void copyTaskDetails(const QString &id);
+    Q_INVOKABLE void copyText(const QString &text);
+    Q_INVOKABLE bool isValidShareEmail(const QString &email) const;
+
+    // Saved items: move an incomplete task out of the matrix, edit its note,
+    // or bring it back with a chosen quadrant and optional due date.
+    Q_INVOKABLE void moveToSaved(const QString &id);
+    Q_INVOKABLE QString saveSavedNotes(const QString &id, const QString &notes);
+    Q_INVOKABLE QString returnSavedToMatrix(const QString &id, int quadrant, const QString &dueDate,
+                                            const QString &dueTime);
+
+    // Due-soon escalation: mark a non-urgent task urgent in one stroke, or
+    // preview where an editor draft would escalate.
+    Q_INVOKABLE void markUrgent(const QString &id);
+    Q_INVOKABLE int editorEscalationTarget(int quadrant, const QString &dueDate, bool completed, bool saved) const;
+
+    // Today's top three picks.
+    Q_INVOKABLE bool isPickedForToday(const QString &id) const;
+    Q_INVOKABLE void toggleTodayPick(const QString &id);
+    Q_INVOKABLE void addToToday(const QString &id);
+    Q_INVOKABLE void removeFromToday(const QString &id);
+    Q_INVOKABLE void moveTodayPick(const QString &id, int delta);
+    Q_INVOKABLE void tidyToday();
+    Q_INVOKABLE void dismissTodayTidy();
+    Q_INVOKABLE QString todayCarryOverLabel(const QString &language = {}) const;
+
+    // Weekly sweep session actions.
+    Q_INVOKABLE void startSweep();
+    Q_INVOKABLE void skipSweepCard();
+    Q_INVOKABLE void finishSweep();
+    Q_INVOKABLE void closeSweep();
+    Q_INVOKABLE void sweepComplete();
+    Q_INVOKABLE void sweepMarkUrgent();
+    Q_INVOKABLE void sweepMoveToQuadrant(int quadrant);
+    Q_INVOKABLE void sweepMoveToSaved();
+    Q_INVOKABLE QString sweepSetDueDate(const QString &dueDate, const QString &dueTime);
+    Q_INVOKABLE QString sweepReturnToMatrix(int quadrant, const QString &dueDate, const QString &dueTime);
+    Q_INVOKABLE void sweepDelete();
     // Puts a completed task away in the archive, or every completed task.
     // Both can be undone, and both say what they did.
     Q_INVOKABLE void archive(const QString &id);
@@ -236,6 +339,11 @@ public:
     // day, or empty) and dueTime (hours:minutes, or empty for all day), its
     // recurrence, and its subtasks as a list of {id, title, completed}.
     Q_INVOKABLE QVariantMap task(const QString &id) const;
+    // Initial draft for the full new-task composer, seeded from any capture text
+    // and optional quadrant override (0..3).
+    Q_INVOKABLE QVariantMap blankTask(const QString &captureText = {}, int quadrantOverride = -1) const;
+    // Creates a brand-new task from the full composer's draft.
+    Q_INVOKABLE QString createTask(const QVariantMap &draft);
     // Saves a draft of the same shape. typedSubtask is text still sitting in
     // the editor's new-subtask field, which is added as if it had been. An
     // empty string when saved, and otherwise why not.
@@ -264,7 +372,15 @@ signals:
     void remindWhenClosedChanged();
     void reminderSettingsChanged();
     void archiveSettingsChanged();
+    void escalationWindowChanged();
+    void matrixSearchChanged();
+    void sweepChanged();
+    void sweepReminderChanged();
+    void sweepReminderOpened();
+    void dashboardChanged();
+    void inspectedTaskChanged();
     void viewChanged();
+    void backupExported(bool ok);
     // The reminder shown for this task was pressed: the window comes
     // forward with the task selected.
     void reminderOpened(const QString &id);
@@ -298,10 +414,12 @@ private:
 
     TaskStore *m_store;
     FilePicker *m_picker;
+    Notifier *m_notifier = nullptr;
     bool m_busy = false;
     std::optional<BackupImport> m_pending;
     QString m_pendingName;
     TaskListModel m_lists[4];
+    ShelfModel m_saved;
     ShelfModel m_archived;
     void applyWake();
     ReminderScheduler *m_reminders = nullptr;
@@ -309,9 +427,22 @@ private:
     ShelfModel m_trashed;
     QString m_selectedId;
     QString m_viewId;
+    QString m_matrixSearch;
+    QVariantMap m_matrixCaption;
     TaskListModel m_viewList;
     std::optional<SmartView> smartView(const QString &id) const;
     bool m_showCompleted = true;
+    bool m_tidyDismissed = false;
+    int m_dashboardWindow = 7;
+    QString m_inspectedId;
+    std::optional<SweepSession> m_sweep;
+    QTimer m_sweepTimer;
+    void armSweepReminder();
+    void advanceSweep();
+    void settleSweep();
+    QString populateFromDraft(Task &edited, const Task *current, const QVariantMap &draft) const;
+    std::optional<QDateTime> parseEditorDue(const QDateTime &existing, const QString &dateText,
+                                            const QString &timeText, QString *problemOut) const;
     QList<Step> m_history;
     // How many steps from the end of m_history are currently undone.
     qsizetype m_undone = 0;

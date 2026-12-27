@@ -20,28 +20,39 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `#tag` | A tag |
 | a link | Moves to the task's note |
 
-`Ship the deck !! #work` becomes "Ship the deck" in Do First, tagged work. The chip beside the bar shows where the task will land as you type.
+`Ship the deck !! #work` becomes "Ship the deck" in Do First, tagged work. The pill beside the bar shows where the task will land as you type; click it to cycle a manual quadrant override, click **Add** (or press `Enter`) to capture immediately, or click **Details** (or press `Shift+N`, or `+` on any quadrant header) to open the full new-task composer. Pasting 2–20 lines into the capture bar adds each line as its own parsed task in order (undone together with a single `Ctrl+Z`).
 
 ## Shortcuts
 
 | Key | Action |
 |---|---|
 | `N` | Capture a new task |
+| `Shift+N` | Open the full new-task composer |
 | Arrows, or `H` `J` `K` `L` | Move between tasks and quadrants |
 | `Space` | Complete the task, or bring it back |
+| `I` | View task details and tick subtasks in place |
 | `Enter` or `E` | Edit the task |
-| `1` `2` `3` `4` | Move the task to a quadrant |
+| `1` `2` `3` `4` | Move the task to a quadrant (or drag its `⋮⋮` handle between quadrants) |
+| `F` | Add or remove the task from Today's top three |
+| `U` | Mark a non-urgent task urgent |
+| `B` | Move an incomplete task to Saved |
+| `Ctrl+D` | Duplicate the task |
+| `Ctrl+Shift+C` | Share or copy formatted task details |
 | `Delete` or `D` | Delete the task |
 | `Z` | Snooze the task's reminders |
 | `S` | Start or stop the task's timer |
 | `A` | Archive the completed task |
+| `Shift+S` | Show Saved items |
 | `Shift+A` | Show the archive |
 | `T` | Show the trash |
+| `W` | Weekly sweep |
+| `G` | Show the review dashboard |
 | `V` | Smart views: open, pin, make and change them |
-| `R` | In the archive or the trash, restore the task |
+| `R` | In Saved, return to the matrix; in the archive or the trash, restore the task |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Shift+Z` | Redo |
 | `C` | Show or hide completed tasks |
+| `Ctrl+F` | Filter tasks live in the matrix or in Saved |
 | `Ctrl+K` or `/` | Search tasks and commands |
 | `Ctrl+O` | Import a backup |
 | `Ctrl+E` | Export a backup |
@@ -50,6 +61,14 @@ Press `N` and type. Shorthand in the line files the task as you add it:
 | `Ctrl+S` or `Ctrl+Enter` | Save in the editor |
 | `?` | Show or hide the shortcuts |
 | `Q` | Quit |
+
+## Saved, Today's top three, escalation, sweep and dashboard
+
+- **Saved (`B` to save, `Shift+S` to open).** Keeps reading material, links and ideas outside the matrix so they do not count as active tasks or trigger reminders. In Saved, `Enter` edits notes and links, `R` returns the item to a chosen quadrant and optional due date, `Ctrl+F` filters by title, note or tag, and `Delete` sends it to the trash. Saved items travel in backups and cloud sync.
+- **Today's top three (`F`).** Pick up to three active tasks for today in the strip above the matrix, carry picks forward from the last seven days, or expand suggestions without anything being picked automatically.
+- **Due-soon escalation (`U`).** Non-urgent tasks due within the escalation window configured in Settings (`Off`, `1`, `2`, `3` days or `1 week`) show an escalating cue; `U` marks the task urgent in one stroke (`Schedule` → `Do First`, `Eliminate` → `Delegate`).
+- **Weekly sweep (`W`).** Steps one card at a time through overdue tasks, due-soon tasks not marked urgent, tasks untouched for 14+ days, Saved items over 30 days old, and undated Schedule tasks. Settings (`Ctrl+,`) also offers an optional weekly sweep reminder (weekday and 24-hour time) while GSD is open.
+- **Dashboard (`G`).** Review verdict, active and completed counts, completion rate, tracked time, current and longest completion streaks with a 7-day strip, 7/30/90-day created-vs-completed trend, quadrant distribution and reflection prompts, top tags, upcoming deadlines, and a shortcut to start the weekly sweep.
 
 ## The archive and the trash
 
@@ -68,11 +87,13 @@ A smart view is one list of the tasks that answer a question, whichever quadrant
 
 In a view the task keys are those of the matrix: `Space` completes, `Enter` edits, `Delete` deletes, `1` to `4` move, `S` times. A task that no longer answers the view leaves its list. Tasks with a due date come first, soonest first; a list of completed tasks has the latest first.
 
-In the list of views, `P` pins the view the keyboard is on, so it comes first; five can be pinned. `N` makes a view of your own: a name, and what a task must be to show in it (to do or completed, its quadrants, when it is due, how it repeats, its tags, a piece of text). Everything chosen must hold. `E` changes one of your own and `D` deletes it. The command palette finds a view by its name.
+In the list of views, `P` pins the view the keyboard is on, so it comes first; five can be pinned. `N` makes a view of your own: a name, and what a task must be to show in it (to do or completed, its quadrants, when it is due or a range of due dates, how it repeats, its tags, a piece of text). Everything chosen must hold. `E` changes one of your own and `D` deletes it. The command palette finds a view by its name.
 
-## The editor
+## Task-level controls, inspector and the editor
 
-`Enter` on a task opens it: title, note, quadrant and tags on one side; due date, repeat and subtasks on the other. `Ctrl+S` saves, and `Esc` asks before it throws changes away.
+Hovering or selecting any task row reveals inline quick actions (**Details**, **Save** / **Archive**, **Edit**, **Delete**, and **`⋯` More actions** — also reachable by right-clicking the row) for inspecting, editing, marking urgent, adding/removing Today picks, starting/stopping timers, moving quadrants, snoozing, sharing/copying task text, duplicating, and deleting, plus a `⋮⋮` grip to drag tasks between quadrants. Pinned smart views appear in a one-click pill strip above the matrix, and transient notices offer an inline **Undo** button alongside `Ctrl+Z`.
+
+`I` (or **Details**) opens the read-only task detail inspector with clickable links and interactive subtask checkboxes. `Enter` (or **Edit**) opens the full editor (`Shift+N` or `+` opens it for a new task): title, note, quadrant and tags on one side; due date, reminder, snooze, repeat, subtasks and blockers on the other, with **Delete** in the footer for existing tasks. `Ctrl+S` saves, and `Esc` asks before it throws changes away.
 
 - **Due date.** Type it as `2026-12-31`, step it a day with `Up` and `Down`, or pick Today, This week (its Friday) or Next week (its Monday). Add a time as `14:30`, or leave it empty for all day. The task's row then says Overdue, Due today, Due tomorrow or Due in so many days.
 - **Reminder.** Once there is a date: none, at the due time, or 5, 15 or 30 minutes, 1 or 2 hours, or a day before. A new task starts at 15 minutes, or at the default you set.
@@ -129,19 +150,18 @@ Sign in with Google, Apple or GitHub, the way you do in the other apps. GSD open
 - **Deleting and archiving.** A task deleted or archived here is removed from the server, unless another device has changed it since, in which case it comes back. A task deleted on another device is removed here. Completed tasks are archived by themselves only after a sync that finished, so one taken up again elsewhere is not put away.
 - **Signed out.** Changes wait and are sent after the next sign-in, except deletes: a task deleted while signed out comes back from the server.
 - **Another account.** Signing in to a different account than the tasks here were synced with asks first: keep them, which sends them to the new account too, start fresh, which erases them from this device, or cancel.
+- **History, recovery, sessions and account deletion.** Settings (`Ctrl+,`) includes an **Auto-sync** toggle and interval selector (`1`–`30` min), per-item **Failed sync operations** recovery (`Retry` or `Dismiss` to Trash), **Sign out everywhere** (`DELETE /api/gsd/sessions`), **Copy auth token** (for MCP / CLI clients), **Sync history**, a local **Data & storage** breakdown, and **Delete account…** / **Erase local data…** with optional export-first backup gates.
 - **When it cannot.** The foot of the window says so in a word, and Settings in a sentence: offline, a sign-in that has ended, or changes that could not be sent. Nothing is lost by any of them: the changes wait.
 
 Sync is for the tasks in the usual place. A run with `--data` never signs in and never syncs.
 
 ## Status
 
-Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), complete, move, delete, undo and redo, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, smart views, the command palette, import and export, and sync with the other GSD apps.
-
-Not here yet: the history of past syncs, and deleting the account, which the other apps do. A smart view from another app that asks for a range of due dates keeps the range, though this app's own editor has no field for it.
+Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), duplicate, complete, move, delete, undo and redo, Saved items, Today's top three, due-soon escalation, weekly sweep, the review dashboard, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, smart views (including due date ranges), the command palette, import and export, local data erase, sync with the other GSD apps, sync history, and account deletion.
 
 ## Staying in step with the other apps
 
-The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus, the due-time corpus (all 118 cases: 66 for dates and times, 52 for when a reminder fires), and three backup files, which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
+The task record and the capture shorthand are a contract shared with the web, iOS and Android clients. `tests/fixtures/cross-platform/` holds byte-identical copies of the fixtures from [gsd-task-manager](https://github.com/vscarpenter/gsd-task-manager): the 40-case capture corpus, the 118-case due-time corpus (66 for dates and times, 52 for when a reminder fires), the 38-case escalation corpus, the 123-case top-three corpus, the 74-case weekly-sweep corpus, and four backup files (including Top Three and Saved exports), which are read, merged, replaced and written back out. The tests run every case, so this client cannot drift from the others unnoticed. When a fixture changes there, copy it here.
 
 ## Building
 

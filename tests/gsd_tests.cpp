@@ -1,3 +1,4 @@
+#include <QClipboard>
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDBusServer>
@@ -26,6 +27,8 @@
 #include <QtTest>
 #include <atomic>
 
+#include "accountdeleter.h"
+#include "analytics.h"
 #include "applink.h"
 #include "backend.h"
 #include "background.h"
@@ -33,6 +36,7 @@
 #include "captureparser.h"
 #include "duedate.h"
 #include "desktopnotifier.h"
+#include "escalation.h"
 #include "filepicker.h"
 #include "notifier.h"
 #include "pocketbase.h"
@@ -42,6 +46,8 @@
 #include "reminders.h"
 #include "shelfmodel.h"
 #include "syncauth.h"
+#include "topthree.h"
+#include "weeklysweep.h"
 #include "synccoordinator.h"
 #include "syncengine.h"
 #include "syncports.h"
@@ -243,6 +249,14 @@ public:
     QStringList failTaskIds;
     QStringList conflictTaskIds;
     QStringList calls;
+    bool accountRouteDeployed = false;
+    bool sessionsRouteDeployed = true;
+    int sessionsFailureStatus = 0;
+    int routeFailureStatus = 0;
+    int failDeleteTaskDirectAfter = -1;
+    int deleteDirectCalls = 0;
+    bool failDeleteUserRecord = false;
+    bool accountDeletedOnServer = false;
     std::function<void()> onList;
     QDateTime serverClock = QDateTime::fromString("2026-12-24T11:00:00.000Z", Qt::ISODateWithMs);
     int nextRecord = 1;
@@ -347,6 +361,56 @@ public:
             throw Unauthorized(401);
         if (owner != ownerId)
             throw IdentityMismatch();
+    }
+    void deleteAccountViaRoute() override {
+        calls << "deleteAccountRoute";
+        if (guest)
+            throw Unauthorized(401);
+        if (!accountRouteDeployed)
+            throw HttpError(404, "not found");
+        if (routeFailureStatus > 0) {
+            if (routeFailureStatus == 401 || routeFailureStatus == 403)
+                throw Unauthorized(routeFailureStatus);
+            throw HttpError(routeFailureStatus, "route error");
+        }
+        records.clear();
+        accountDeletedOnServer = true;
+    }
+    void deleteTaskDirect(const QString &recordId) override {
+        calls << "deleteDirect " + recordId;
+        if (guest)
+            throw Unauthorized(401);
+        if (failDeleteTaskDirectAfter >= 0 && deleteDirectCalls >= failDeleteTaskDirectAfter)
+            throw HttpError(500, "delete failed");
+        ++deleteDirectCalls;
+        for (qsizetype i = 0; i < records.size(); ++i) {
+            if (records[i].value("id").toString() == recordId) {
+                records.removeAt(i);
+                return;
+            }
+        }
+    }
+    void deleteUserRecord(const QString &userId) override {
+        calls << "deleteUser " + userId;
+        if (guest)
+            throw Unauthorized(401);
+        if (owner != userId)
+            throw Unauthorized(403);
+        if (failDeleteUserRecord)
+            throw HttpError(500, "user delete failed");
+        accountDeletedOnServer = true;
+    }
+    void revokeAllSessions() override {
+        calls << "revokeSessions";
+        if (guest)
+            throw Unauthorized(401);
+        if (!sessionsRouteDeployed)
+            throw HttpError(404, "not found");
+        if (sessionsFailureStatus > 0) {
+            if (sessionsFailureStatus == 401 || sessionsFailureStatus == 403)
+                throw Unauthorized(sessionsFailureStatus);
+            throw HttpError(sessionsFailureStatus, "sessions route error");
+        }
     }
 };
 
@@ -594,6 +658,29 @@ struct PocketBaseStub {
             }
             if (request.path == "/api/collections/tasks/records" && request.verb == "POST")
                 return {200, QJsonDocument(server.createTask(request.json())).toJson(QJsonDocument::Compact)};
+            if (request.path.startsWith("/api/collections/tasks/records/") && request.verb == "DELETE") {
+                const QString recordId = QUrl::fromPercentEncoding(request.path.section('/', -1).toUtf8());
+                server.deleteTaskDirect(recordId);
+                return {204, ""};
+            }
+            if (request.path == "/api/gsd/account" && request.verb == "DELETE") {
+                server.deleteAccountViaRoute();
+                if (server.accountDeletedOnServer)
+                    accepted.clear();
+                return {204, ""};
+            }
+            if (request.path == "/api/gsd/sessions" && request.verb == "DELETE") {
+                server.revokeAllSessions();
+                accepted.clear();
+                return {204, ""};
+            }
+            if (request.path.startsWith("/api/collections/users/records/") && request.verb == "DELETE") {
+                const QString userId = QUrl::fromPercentEncoding(request.path.section('/', -1).toUtf8());
+                server.deleteUserRecord(userId);
+                if (server.accountDeletedOnServer)
+                    accepted.clear();
+                return {204, ""};
+            }
             if (request.path.startsWith("/api/gsd/tasks/")) {
                 const QString recordId = request.path.section('/', -1);
                 const QString expected = request.json().value("expected_version").toString();
@@ -3064,14 +3151,17 @@ private slots:
         QCOMPARE(listed(), (QStringList{room, deck}));
         QCOMPARE(row(made.id).value("builtIn").toBool(), false);
 
-        // Changed, it keeps its id and when it was made; what its form does
-        // not show stays as it was.
+        // Changed, it keeps its id and when it was made; an unchanged date
+        // keeps the exact instant from another app, and editing the range
+        // updates and validates both ends.
         SmartView ranged = made;
         ranged.criteria.dueFrom = QDateTime::fromString("2026-12-01T00:00:00.000Z", Qt::ISODateWithMs);
         QVERIFY(store.putView(ranged));
         QCOMPARE(listed(), QStringList{room});
         form = backend.view(made.id);
         QCOMPARE(form.value("tags").toString(), QString("work"));
+        QCOMPARE(form.value("dueFrom").toString(), QString("2026-12-01"));
+        QCOMPARE(form.value("dueUntil").toString(), QString());
         form["name"] = "Dated work";
         form["overdue"] = true;
         QCOMPARE(backend.saveView(made.id, form), QString());
@@ -3080,6 +3170,23 @@ private slots:
         QVERIFY(store.customViews().first().updatedAt > made.updatedAt);
         QVERIFY(store.customViews().first().criteria.dueFrom.isValid());
         QCOMPARE(backend.viewName(), QString("Dated work"));
+        // Invalid range or order is refused; valid bounds filter timed tasks
+        // up to the end of the until day.
+        form["dueFrom"] = "bad";
+        QVERIFY(!backend.saveView(made.id, form).isEmpty());
+        form["dueFrom"] = "2026-12-25";
+        form["dueUntil"] = "2026-12-20";
+        QCOMPARE(backend.saveView(made.id, form), QString("The start date must not be after the end date"));
+        form["dueFrom"] = "2026-12-20";
+        form["dueUntil"] = "2026-12-20";
+        QVERIFY(saveWith(backend, room, {{"dueDate", "2026-12-20"}, {"dueTime", "14:30"}}).isEmpty());
+        QCOMPARE(backend.saveView(made.id, form), QString());
+        QCOMPARE(listed(), QStringList{room});
+        form["dueFrom"] = "";
+        form["dueUntil"] = "";
+        QCOMPARE(backend.saveView(made.id, form), QString());
+        QVERIFY(!store.customViews().first().criteria.dueFrom.isValid());
+        QVERIFY(!store.customViews().first().criteria.dueUntil.isValid());
         QCOMPARE(backend.saveView("gone", form), QString("This view is no longer here"));
 
         // Deleted, the open view closes; a built-in one is never deleted.
@@ -4055,6 +4162,299 @@ private slots:
         // With no server there, the network is what failed.
         PocketBaseApi nowhere("http://127.0.0.1:1", [] { return QString(); });
         QVERIFY_THROWS_EXCEPTION(NetworkError, nowhere.listTasks(1, PbDates::epochCursor));
+
+        // Account erasure routes: transactional endpoint, direct task
+        // delete, and user record delete.
+        token = "the-raw-token";
+        answer(204, "");
+        api.deleteAccountViaRoute();
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("DELETE"));
+        QCOMPARE(sent.path, QString("/api/gsd/account"));
+        QCOMPARE(sent.authorization, QByteArray("the-raw-token"));
+        api.deleteTaskDirect("rec 9");
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("DELETE"));
+        QCOMPARE(sent.path, QString("/api/collections/tasks/records/rec 9"));
+        api.deleteUserRecord("user 1");
+        sent = stub.requests().last();
+        QCOMPARE(sent.verb, QByteArray("DELETE"));
+        QCOMPARE(sent.path, QString("/api/collections/users/records/user 1"));
+    }
+
+    void syncHistoryTracksRunsTotalsAndClears() {
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        TaskStore store(":memory:", [&] { return clock = clock.addSecs(1); });
+        QCOMPARE(store.historyStats().totalSyncs, 0);
+
+        for (int i = 0; i < 55; ++i) {
+            SyncHistoryEntry entry;
+            entry.timestamp = clock.addSecs(i).toMSecsSinceEpoch();
+            entry.status = (i % 5 == 0) ? "error" : (i % 5 == 1) ? "partial" : "success";
+            entry.pushedCount = 2;
+            entry.pulledCount = 1;
+            entry.triggeredBy = (i % 2 == 0) ? "user" : "auto";
+            store.insertHistory(entry);
+        }
+        // Recent list caps at 50 while stats sum across all retained runs.
+        QCOMPARE(store.history(50).size(), 50);
+        const SyncHistoryStats stats = store.historyStats();
+        QCOMPARE(stats.totalSyncs, 55);
+        QCOMPARE(stats.successful, 33);
+        QCOMPARE(stats.pushed, 110);
+        QCOMPARE(stats.pulled, 55);
+
+        SyncCoordinator coordinator(&store, SyncCoordinator::Options());
+        QCOMPARE(coordinator.history().size(), 50);
+        QCOMPARE(coordinator.historyCount(), 55);
+        QCOMPARE(coordinator.historyStats().value("successful").toInt(), 33);
+        int historySignals = 0;
+        connect(&coordinator, &SyncCoordinator::historyChanged, this, [&] { ++historySignals; });
+        coordinator.clearHistory();
+        QCOMPARE(historySignals, 1);
+        QVERIFY(coordinator.history().isEmpty());
+        QCOMPARE(coordinator.historyCount(), 0);
+        QCOMPARE(store.historyStats().totalSyncs, 0);
+    }
+
+    void accountDeletionFollowsTheContract() {
+        // 1. Transactional route succeeds directly without falling back.
+        {
+            FakeServer server;
+            server.accountRouteDeployed = true;
+            Task t;
+            t.id = "task-000000000000001";
+            t.title = "On server";
+            t.createdAt = t.updatedAt = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+            server.put(t);
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::Deleted);
+            QVERIFY(server.accountDeletedOnServer);
+            QVERIFY(server.records.isEmpty());
+            QCOMPARE(server.calls, QStringList{"deleteAccountRoute"});
+        }
+        // 2. Auth or non-404 errors on the route stop immediately without fallback.
+        {
+            FakeServer server;
+            server.guest = true;
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::SessionExpired);
+            QCOMPARE(server.calls, QStringList{"deleteAccountRoute"});
+        }
+        {
+            FakeServer server;
+            server.accountRouteDeployed = true;
+            server.routeFailureStatus = 500;
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::Failed);
+            QCOMPARE(server.calls, QStringList{"deleteAccountRoute"});
+        }
+        // 3. 404 falls back to listing, deleting each task, confirming identity
+        //    on the empty pass, and deleting the user record.
+        {
+            FakeServer server;
+            for (int i = 0; i < 3; ++i) {
+                Task t;
+                t.id = QString("task-00000000000000%1").arg(i);
+                t.title = QString("Task %1").arg(i);
+                t.createdAt = t.updatedAt = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+                server.put(t);
+            }
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::Deleted);
+            QVERIFY(server.accountDeletedOnServer);
+            QVERIFY(server.records.isEmpty());
+            QVERIFY(server.calls.contains("identity"));
+            QVERIFY(server.calls.contains("deleteUser user1"));
+        }
+        // 4. Empty listing with a wrong owner/guest token never touches deleteUser.
+        {
+            FakeServer server;
+            server.owner = "someone-else";
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::SessionExpired);
+            QVERIFY(!server.calls.contains("deleteUser user1"));
+        }
+        // 5. Failing after deleting at least one task surfaces PartialRetry,
+        //    or PartialAuthRejected on auth rejection, and leaves user record intact.
+        {
+            FakeServer server;
+            for (int i = 0; i < 2; ++i) {
+                Task t;
+                t.id = QString("task-00000000000001%1").arg(i);
+                t.title = QString("Task %1").arg(i);
+                t.createdAt = t.updatedAt = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+                server.put(t);
+            }
+            server.failDeleteTaskDirectAfter = 1;
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::PartialRetry);
+            QVERIFY(!server.accountDeletedOnServer);
+            QCOMPARE(server.records.size(), 1);
+        }
+        {
+            FakeServer server;
+            Task t;
+            t.id = "task-000000000000020";
+            t.title = "Task";
+            t.createdAt = t.updatedAt = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+            server.put(t);
+            server.failDeleteUserRecord = true;
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::PartialRetry);
+            QVERIFY(!server.accountDeletedOnServer);
+        }
+        // 6. Tasks reappearing past maxPasses (3) never delete the user record.
+        {
+            struct ReappearingServer : FakeServer {
+                TaskListPage listTasks(int page, const QString &cursor) override {
+                    if (records.isEmpty()) {
+                        Task t;
+                        t.id = "task-reappearing-001";
+                        t.title = "Reappearing";
+                        t.createdAt = t.updatedAt = QDateTime::fromString("2026-12-24T10:00:00.000Z", Qt::ISODateWithMs);
+                        put(t);
+                    }
+                    return FakeServer::listTasks(page, cursor);
+                }
+            } server;
+            QCOMPARE(AccountDeleter::run(server, "user1", 0), DeleteAccountOutcome::PartialRetry);
+            QVERIFY(!server.accountDeletedOnServer);
+            QVERIFY(!server.calls.contains("deleteUser user1"));
+        }
+    }
+
+    void accountDeletionCoordinatesLocalStateAndErrors() {
+        auto signIn = [](SyncDesk &desk) {
+            desk.sync->signIn("google");
+            QTRY_COMPARE(desk.opened.size(), 1);
+            desk.opened.clear();
+            desk.sync->openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+            QTRY_VERIFY(desk.sync->signedIn());
+            QTRY_VERIFY(!desk.sync->busy());
+        };
+
+        // Keeping local tasks deletes remote account + tasks, clears sync state
+        // and token, and keeps local tasks/views intact.
+        {
+            PocketBaseStub pocketbase;
+            StubServer stub(pocketbase.handler());
+            SyncDesk desk(stub.url());
+            Task draft;
+            draft.title = "Keep me locally";
+            const Task kept = *desk.store.add(draft);
+            SmartView custom;
+            custom.id = "custom-view-1";
+            custom.name = "My view";
+            custom.createdAt = custom.updatedAt = desk.clock;
+            QVERIFY(desk.store.putView(custom));
+            desk.sync->start();
+            signIn(desk);
+            QCOMPARE(desk.sync->historyCount(), 1);
+
+            int deletedSignals = 0;
+            bool erasedSignal = true;
+            connect(desk.sync.get(), &SyncCoordinator::accountDeleted, this, [&](bool erased) {
+                ++deletedSignals;
+                erasedSignal = erased;
+            });
+            desk.sync->deleteAccount(false);
+            QTRY_COMPARE(deletedSignals, 1);
+            QVERIFY(!erasedSignal);
+            QVERIFY(!desk.sync->signedIn());
+            QVERIFY(desk.tokens.load().isEmpty());
+            QCOMPARE(desk.sync->deletionProblem(), QString());
+            QVERIFY(desk.store.task(kept.id).has_value());
+            QCOMPARE(desk.store.customViews().size(), 1);
+            QVERIFY(desk.store.syncCursor().isEmpty());
+            QVERIFY(desk.store.pendingQueue().isEmpty());
+            QMutexLocker lock(&pocketbase.mutex);
+            QVERIFY(pocketbase.server.accountDeletedOnServer);
+            QVERIFY(pocketbase.server.records.isEmpty());
+        }
+
+        // Erasing local data wipes tasks, archive, trash, custom views and
+        // sync history once remote deletion succeeds.
+        {
+            PocketBaseStub pocketbase;
+            StubServer stub(pocketbase.handler());
+            SyncDesk desk(stub.url());
+            Task draft;
+            draft.title = "Erase me everywhere";
+            const Task gone = *desk.store.add(draft);
+            Task archived;
+            archived.title = "Archived";
+            archived.completed = true;
+            archived.completedAt = desk.clock;
+            const Task done = *desk.store.add(archived);
+            QCOMPARE(desk.store.archive({done.id}), QStringList{done.id});
+            SmartView custom;
+            custom.id = "custom-view-2";
+            custom.name = "Gone view";
+            custom.createdAt = custom.updatedAt = desk.clock;
+            QVERIFY(desk.store.putView(custom));
+            desk.sync->start();
+            signIn(desk);
+            QVERIFY(desk.store.task(gone.id).has_value());
+
+            int deletedSignals = 0;
+            bool erasedSignal = false;
+            connect(desk.sync.get(), &SyncCoordinator::accountDeleted, this, [&](bool erased) {
+                ++deletedSignals;
+                erasedSignal = erased;
+            });
+            desk.sync->deleteAccount(true);
+            QTRY_COMPARE(deletedSignals, 1);
+            QVERIFY(erasedSignal);
+            QVERIFY(!desk.sync->signedIn());
+            QVERIFY(desk.tokens.load().isEmpty());
+            QVERIFY(desk.store.tasks().isEmpty());
+            QVERIFY(desk.store.archived().isEmpty());
+            QVERIFY(desk.store.trashed().isEmpty());
+            QVERIFY(desk.store.customViews().isEmpty());
+            QCOMPARE(desk.sync->historyCount(), 0);
+            QVERIFY(desk.store.syncOwner().isEmpty());
+        }
+
+        // Partial remote failure must sign out locally so the next sync does
+        // not wipe local tasks, while keeping every local task intact.
+        {
+            PocketBaseStub pocketbase;
+            StubServer stub(pocketbase.handler());
+            SyncDesk desk(stub.url());
+            Task d1, d2;
+            d1.title = "One";
+            d2.title = "Two";
+            desk.store.add(d1);
+            desk.store.add(d2);
+            desk.sync->start();
+            signIn(desk);
+            {
+                QMutexLocker lock(&pocketbase.mutex);
+                pocketbase.server.failDeleteTaskDirectAfter = 1;
+            }
+            desk.sync->deleteAccount(true);
+            QTRY_VERIFY(!desk.sync->deletingAccount());
+            QVERIFY(!desk.sync->signedIn());
+            QVERIFY(desk.tokens.load().isEmpty());
+            QCOMPARE(desk.sync->deletionProblem(), QString("partial-retry"));
+            QCOMPARE(desk.store.tasks().size(), 2);
+        }
+
+        // A failure before anything is erased keeps the session and local data.
+        {
+            PocketBaseStub pocketbase;
+            StubServer stub(pocketbase.handler());
+            SyncDesk desk(stub.url());
+            Task d;
+            d.title = "Safe";
+            desk.store.add(d);
+            desk.sync->start();
+            signIn(desk);
+            {
+                QMutexLocker lock(&pocketbase.mutex);
+                pocketbase.server.accountRouteDeployed = true;
+                pocketbase.server.routeFailureStatus = 500;
+            }
+            desk.sync->deleteAccount(true);
+            QTRY_VERIFY(!desk.sync->deletingAccount());
+            QVERIFY(desk.sync->signedIn());
+            QCOMPARE(desk.sync->deletionProblem(), QString("failed"));
+            QCOMPARE(desk.store.tasks().size(), 1);
+        }
     }
 
     void aSignInIsMadeKeptAndRefreshed() {
@@ -5115,7 +5515,8 @@ private slots:
         // back with nothing lost. The files also carry two keys this client
         // derives rather than stores.
         int seen = 0;
-        for (const QString name : {"web-backup-2.1.0.json", "ios-backup-export.json", "web-top-three-2.2.0.json"}) {
+        for (const QString name : {"web-backup-2.1.0.json", "ios-backup-export.json", "web-top-three-2.2.0.json",
+                                   "web-saved-14.2.0.json"}) {
             const QJsonObject backup = readCatalog(QFINDTESTDATA("fixtures/cross-platform/" + name));
             for (const QString store : {"tasks", "archivedTasks", "deletedTasks"}) {
                 for (const QJsonValue &entry : backup.value(store).toArray()) {
@@ -5369,6 +5770,14 @@ private slots:
         QCOMPARE(picks.version, QString("2.2.0"));
         QCOMPARE(picks.backup.tasks.size(), 3);
         QCOMPARE(picks.skippedRows, 0);
+
+        const BackupImport saved = BackupFile::read(
+            read(QFINDTESTDATA("fixtures/cross-platform/web-saved-14.2.0.json")), importTime);
+        QCOMPARE(saved.problem, BackupImport::Problem::None);
+        QCOMPARE(saved.version, QString("2.1.0"));
+        QCOMPARE(saved.backup.tasks.size(), 1);
+        QVERIFY(saved.backup.tasks.first().savedAt.isValid());
+        QCOMPARE(saved.skippedRows, 0);
     }
 
     void dueTimesFollowTheSharedCorpus() {
@@ -5611,7 +6020,8 @@ private slots:
 
     void anExportReadsBackTheSame() {
         // What the other clients wrote goes out again with every task intact.
-        for (const QString name : {"web-backup-2.1.0.json", "ios-backup-export.json", "web-top-three-2.2.0.json"}) {
+        for (const QString name : {"web-backup-2.1.0.json", "ios-backup-export.json", "web-top-three-2.2.0.json",
+                                   "web-saved-14.2.0.json"}) {
             const BackupImport first = BackupFile::read(read(QFINDTESTDATA("fixtures/cross-platform/" + name)),
                                                         importTime);
             const QByteArray written = BackupFile::write(first.backup, importTime);
@@ -5621,10 +6031,17 @@ private slots:
             QCOMPARE(second.backup.tasks.size(), first.backup.tasks.size());
             for (qsizetype i = 0; i < first.backup.tasks.size(); ++i)
                 QCOMPARE(second.backup.tasks[i].toJson(), first.backup.tasks[i].toJson());
-            QCOMPARE(second.backup.archivedTasks->size(), first.backup.archivedTasks->size());
-            QCOMPARE(second.backup.archivedTasks->first().archivedAt, first.backup.archivedTasks->first().archivedAt);
-            QCOMPARE(second.backup.deletedTasks->first().deletedAt, first.backup.deletedTasks->first().deletedAt);
-            QCOMPARE(second.backup.deletedTasks->first().task.toJson(), first.backup.deletedTasks->first().task.toJson());
+            if (first.backup.archivedTasks.has_value() && !first.backup.archivedTasks->isEmpty()) {
+                QCOMPARE(second.backup.archivedTasks->size(), first.backup.archivedTasks->size());
+                QCOMPARE(second.backup.archivedTasks->first().archivedAt,
+                         first.backup.archivedTasks->first().archivedAt);
+            }
+            if (first.backup.deletedTasks.has_value() && !first.backup.deletedTasks->isEmpty()) {
+                QCOMPARE(second.backup.deletedTasks->size(), first.backup.deletedTasks->size());
+                QCOMPARE(second.backup.deletedTasks->first().deletedAt, first.backup.deletedTasks->first().deletedAt);
+                QCOMPARE(second.backup.deletedTasks->first().task.toJson(),
+                         first.backup.deletedTasks->first().task.toJson());
+            }
         }
     }
 
@@ -5867,6 +6284,602 @@ private slots:
                            false, &applied);
         QVERIFY(applied);
         QCOMPARE(store.contents().archive.size(), 1);
+    }
+
+    void escalationMatchesTheSharedCorpus() {
+        const QJsonObject doc = QJsonDocument::fromJson(
+                                    read(QFINDTESTDATA("fixtures/cross-platform/escalation-corpus.json")))
+                                    .object();
+        QCOMPARE(doc.value("version").toInt(), 1);
+        const QJsonArray cases = doc.value("cases").toArray();
+        QCOMPARE(cases.size(), 38);
+        for (const QJsonValue &val : cases) {
+            const QJsonObject c = val.toObject();
+            const QString name = c.value("name").toString();
+            const QTimeZone zone(c.value("zone").toString().toUtf8());
+            QVERIFY2(zone.isValid(), qPrintable(name + ": zone"));
+            const QDateTime now = parseIsoDate(c.value("now").toString());
+            QVERIFY2(now.isValid(), qPrintable(name + ": now"));
+            std::optional<int> windowDays;
+            if (!c.value("windowDays").isNull() && !c.value("windowDays").isUndefined())
+                windowDays = c.value("windowDays").toInt();
+
+            const QJsonObject t = c.value("task").toObject();
+            Task task;
+            task.id = QStringLiteral("t");
+            task.title = QStringLiteral("t");
+            task.urgent = t.value("urgent").toBool(false);
+            task.important = t.value("important").toBool(false);
+            task.completed = t.value("completed").toBool(false);
+            task.createdAt = QDateTime::fromMSecsSinceEpoch(0, QTimeZone::UTC);
+            task.updatedAt = task.createdAt;
+            if (t.value("dueDate").isString())
+                task.dueDate = parseIsoDate(t.value("dueDate").toString());
+            if (t.value("savedAt").isString())
+                task.savedAt = parseIsoDate(t.value("savedAt").toString());
+            if (t.value("snoozedUntil").isString())
+                task.snoozedUntil = parseIsoDate(t.value("snoozedUntil").toString());
+            if (t.value("recurrence").isString())
+                task.recurrence = t.value("recurrence").toString();
+
+            const Escalation::Result r = Escalation::evaluate(task, now, windowDays, zone);
+            const QJsonObject exp = c.value("expect").toObject();
+            QVERIFY2(r.escalating == exp.value("escalating").toBool(), qPrintable(name + ": escalating"));
+            if (exp.value("daysUntilDue").isNull()) {
+                QVERIFY2(!r.daysUntilDue.has_value(), qPrintable(name + ": daysUntilDue null"));
+            } else {
+                QVERIFY2(r.daysUntilDue.has_value(), qPrintable(name + ": daysUntilDue value"));
+                QVERIFY2(*r.daysUntilDue == exp.value("daysUntilDue").toInt(), qPrintable(name + ": daysUntilDue"));
+            }
+            const QString reason = r.reason ? Escalation::reasonId(*r.reason) : QString();
+            const QString expReason = exp.value("reason").isString() ? exp.value("reason").toString() : QString();
+            QVERIFY2(reason == expReason, qPrintable(name + ": reason"));
+            const QString target = r.target ? Escalation::targetId(*r.target) : QString();
+            const QString expTarget = exp.value("target").isString() ? exp.value("target").toString() : QString();
+            QVERIFY2(target == expTarget, qPrintable(name + ": target"));
+        }
+    }
+
+    void topThreeMatchesTheSharedCorpus() {
+        const QJsonObject doc = QJsonDocument::fromJson(
+                                    read(QFINDTESTDATA("fixtures/cross-platform/top-three-corpus.json")))
+                                    .object();
+        QCOMPARE(doc.value("version").toInt(), 1);
+        const QJsonArray cases = doc.value("cases").toArray();
+        QCOMPARE(cases.size(), 123);
+
+        const auto activeTasks = [](const QJsonObject &c) {
+            QList<Task> out;
+            const QDateTime defaultStamp = parseIsoDate(QStringLiteral("2026-10-01T00:00:00.000Z"));
+            for (const QJsonValue &val : c.value("tasks").toArray()) {
+                const QJsonObject t = val.toObject();
+                const QString loc = t.value("location").isString() ? t.value("location").toString()
+                                                                   : QStringLiteral("active");
+                if (loc != QLatin1String("active"))
+                    continue;
+                Task task;
+                task.id = t.value("id").toString();
+                task.title = task.id;
+                task.urgent = t.value("urgent").toBool(false);
+                task.important = t.value("important").toBool(false);
+                task.completed = t.value("completed").toBool(false);
+                task.createdAt = t.value("createdAt").isString() ? parseIsoDate(t.value("createdAt").toString())
+                                                                 : defaultStamp;
+                task.updatedAt = t.value("updatedAt").isString() ? parseIsoDate(t.value("updatedAt").toString())
+                                                                 : defaultStamp;
+                if (t.value("dueDate").isString())
+                    task.dueDate = parseIsoDate(t.value("dueDate").toString());
+                if (t.value("savedAt").isString())
+                    task.savedAt = parseIsoDate(t.value("savedAt").toString());
+                if (t.value("focusDate").isString())
+                    task.focusDate = t.value("focusDate").toString();
+                if (t.value("focusRank").isDouble()) {
+                    const double raw = t.value("focusRank").toDouble();
+                    task.focusRank = std::floor(raw) == raw ? static_cast<int>(raw) : 0;
+                }
+                out << task;
+            }
+            return out;
+        };
+
+        const auto parseSyncRow = [](const QJsonObject &r) {
+            TopThree::SyncRow row;
+            row.updatedAtMs = parseIsoDate(r.value("updatedAt").toString()).toMSecsSinceEpoch();
+            if (r.value("focusDate").isString())
+                row.focusDate = r.value("focusDate").toString();
+            if (r.value("focusRank").isDouble())
+                row.focusRank = r.value("focusRank").toInt();
+            if (r.value("savedAt").isString())
+                row.savedAtMs = parseIsoDate(r.value("savedAt").toString()).toMSecsSinceEpoch();
+            return row;
+        };
+
+        const auto toStrings = [](const QJsonArray &arr) {
+            QStringList out;
+            for (const QJsonValue &v : arr)
+                out << v.toString();
+            return out;
+        };
+
+        for (const QJsonValue &val : cases) {
+            const QJsonObject c = val.toObject();
+            const QString name = c.value("name").toString();
+            const QString op = c.value("op").toString();
+            const QTimeZone zone = c.value("zone").isString() ? QTimeZone(c.value("zone").toString().toUtf8())
+                                                              : QTimeZone::UTC;
+            QVERIFY2(zone.isValid(), qPrintable(name + ": zone"));
+            const QDateTime now = c.value("now").isString() ? parseIsoDate(c.value("now").toString())
+                                                            : QDateTime::fromMSecsSinceEpoch(0, QTimeZone::UTC);
+            std::optional<int> windowDays;
+            if (c.value("windowDays").isDouble())
+                windowDays = c.value("windowDays").toInt();
+            const QJsonObject exp = c.value("expect").toObject();
+
+            if (op == QLatin1String("picks")) {
+                const TopThree::Picks r = TopThree::todaysPicks(activeTasks(c), now, zone);
+                QVERIFY2(r.picks == toStrings(exp.value("picks").toArray()), qPrintable(name + ": picks"));
+                QVERIFY2(r.overflow == toStrings(exp.value("overflow").toArray()), qPrintable(name + ": overflow"));
+                QVERIFY2(r.needsTidy == exp.value("needsTidy").toBool(), qPrintable(name + ": needsTidy"));
+            } else if (op == QLatin1String("nextRank")) {
+                const auto r = TopThree::nextRank(activeTasks(c), now, zone);
+                if (exp.value("rank").isNull())
+                    QVERIFY2(!r.has_value(), qPrintable(name + ": rank null"));
+                else
+                    QVERIFY2(r == exp.value("rank").toInt(), qPrintable(name + ": rank"));
+            } else if (op == QLatin1String("tidy")) {
+                const QList<TopThree::Write> writes = TopThree::tidy(activeTasks(c), now, zone);
+                const QJsonArray expWrites = exp.value("writes").toArray();
+                QVERIFY2(writes.size() == expWrites.size(), qPrintable(name + ": writes size"));
+                for (int i = 0; i < writes.size(); ++i) {
+                    const QJsonObject ew = expWrites[i].toObject();
+                    QVERIFY2(writes[i].id == ew.value("id").toString(), qPrintable(name + ": write id"));
+                    const std::optional<QString> ed = ew.value("focusDate").isString()
+                                                          ? std::optional<QString>(ew.value("focusDate").toString())
+                                                          : std::nullopt;
+                    const std::optional<int> er = ew.value("focusRank").isDouble()
+                                                      ? std::optional<int>(ew.value("focusRank").toInt())
+                                                      : std::nullopt;
+                    QVERIFY2(writes[i].focusDate == ed, qPrintable(name + ": write date"));
+                    QVERIFY2(writes[i].focusRank == er, qPrintable(name + ": write rank"));
+                }
+            } else if (op == QLatin1String("suggest")) {
+                const QStringList ids = TopThree::suggest(activeTasks(c), now, windowDays, zone);
+                QVERIFY2(ids == toStrings(exp.value("ids").toArray()), qPrintable(name + ": suggest ids"));
+            } else if (op == QLatin1String("carryOver")) {
+                const TopThree::CarryOver r = TopThree::carryOver(activeTasks(c), now, zone);
+                const std::optional<QString> ef = exp.value("fromDate").isString()
+                                                      ? std::optional<QString>(exp.value("fromDate").toString())
+                                                      : std::nullopt;
+                QVERIFY2(r.fromDate == ef, qPrintable(name + ": fromDate"));
+                QVERIFY2(r.ids == toStrings(exp.value("ids").toArray()), qPrintable(name + ": carryOver ids"));
+            } else if (op == QLatin1String("fromWire")) {
+                const QJsonObject w = c.value("wire").toObject();
+                const std::optional<QString> fd = w.value("focus_date").isString()
+                                                      ? std::optional<QString>(w.value("focus_date").toString())
+                                                      : std::nullopt;
+                const std::optional<double> fr = w.value("focus_rank").isDouble()
+                                                     ? std::optional<double>(w.value("focus_rank").toDouble())
+                                                     : std::nullopt;
+                const auto r = TopThree::fromWire(fd, fr);
+                const std::optional<QString> ed = exp.value("focusDate").isString()
+                                                      ? std::optional<QString>(exp.value("focusDate").toString())
+                                                      : std::nullopt;
+                const std::optional<int> er = exp.value("focusRank").isDouble()
+                                                  ? std::optional<int>(exp.value("focusRank").toInt())
+                                                  : std::nullopt;
+                QVERIFY2(r.first == ed, qPrintable(name + ": focusDate"));
+                QVERIFY2(r.second == er, qPrintable(name + ": focusRank"));
+            } else if (op == QLatin1String("toWire")) {
+                const QJsonObject t = c.value("task").toObject();
+                const std::optional<QString> fd = t.value("focusDate").isString()
+                                                      ? std::optional<QString>(t.value("focusDate").toString())
+                                                      : std::nullopt;
+                const std::optional<int> fr = t.value("focusRank").isDouble()
+                                                  ? std::optional<int>(t.value("focusRank").toInt())
+                                                  : std::nullopt;
+                const auto r = TopThree::toWire(fd, fr);
+                QVERIFY2(r.first == exp.value("focus_date").toString(), qPrintable(name + ": focus_date"));
+                QVERIFY2(r.second == exp.value("focus_rank").toInt(), qPrintable(name + ": focus_rank"));
+            } else if (op == QLatin1String("pushFocus")) {
+                const auto readFocus = [](const QJsonObject &o) -> TopThree::FocusPair {
+                    const std::optional<QString> fd = o.value("focusDate").isString()
+                                                          ? std::optional<QString>(o.value("focusDate").toString())
+                                                          : std::nullopt;
+                    const std::optional<int> fr = o.value("focusRank").isDouble()
+                                                      ? std::optional<int>(o.value("focusRank").toInt())
+                                                      : std::nullopt;
+                    return {fd, fr};
+                };
+                const TopThree::FocusPair payload = readFocus(c.value("payload").toObject());
+                std::optional<TopThree::FocusPair> current;
+                if (c.value("current").isObject())
+                    current = readFocus(c.value("current").toObject());
+                const auto r = TopThree::pushFocus(payload, current);
+                if (exp.value("omit").toBool(false)) {
+                    QVERIFY2(!r.has_value(), qPrintable(name + ": omit"));
+                } else {
+                    QVERIFY2(r.has_value(), qPrintable(name + ": has value"));
+                    QVERIFY2(r->first == exp.value("focus_date").toString(), qPrintable(name + ": focus_date"));
+                    QVERIFY2(r->second == exp.value("focus_rank").toInt(), qPrintable(name + ": focus_rank"));
+                }
+            } else if (op == QLatin1String("pullMerge")) {
+                std::optional<int> storedContract;
+                if (c.value("storedContract").isDouble())
+                    storedContract = c.value("storedContract").toInt();
+                std::optional<TopThree::SyncRow> local;
+                if (c.value("local").isObject())
+                    local = parseSyncRow(c.value("local").toObject());
+                const TopThree::SyncRow remote = parseSyncRow(c.value("remote").toObject());
+                const TopThree::PullResult r = TopThree::pullMerge(storedContract, c.value("tombstoned").toBool(false),
+                                                                   local, remote);
+                QVERIFY2(r.action == exp.value("action").toString(), qPrintable(name + ": action"));
+                QVERIFY2(r.conflict == exp.value("conflict").toBool(), qPrintable(name + ": conflict"));
+                if (exp.value("row").isNull() || exp.value("row").isUndefined()) {
+                    QVERIFY2(!r.row.has_value(), qPrintable(name + ": row null"));
+                } else {
+                    const TopThree::SyncRow er = parseSyncRow(exp.value("row").toObject());
+                    QVERIFY2(r.row == er, qPrintable(name + ": row"));
+                }
+            } else {
+                QFAIL(qPrintable(name + ": unknown op " + op));
+            }
+        }
+    }
+
+    void weeklySweepMatchesTheSharedCorpus() {
+        const QJsonObject doc = QJsonDocument::fromJson(
+                                    read(QFINDTESTDATA("fixtures/cross-platform/sweep-corpus.json")))
+                                    .object();
+        QCOMPARE(doc.value("version").toInt(), 1);
+        const QJsonArray cases = doc.value("cases").toArray();
+        QCOMPARE(cases.size(), 74);
+
+        const QDateTime defaultStamp = parseIsoDate(QStringLiteral("2026-11-07T00:00:00.000Z"));
+        for (const QJsonValue &val : cases) {
+            const QJsonObject c = val.toObject();
+            const QString name = c.value("name").toString();
+            const QString op = c.value("op").toString();
+            const QTimeZone zone(c.value("zone").toString().toUtf8());
+            QVERIFY2(zone.isValid(), qPrintable(name + ": zone"));
+            const QDateTime now = parseIsoDate(c.value("now").toString());
+            QVERIFY2(now.isValid(), qPrintable(name + ": now"));
+            std::optional<int> windowDays;
+            if (c.value("windowDays").isDouble())
+                windowDays = c.value("windowDays").toInt();
+            const QJsonObject exp = c.value("expect").toObject();
+
+            if (op == QLatin1String("cards")) {
+                QList<Task> tasks;
+                for (const QJsonValue &tv : c.value("tasks").toArray()) {
+                    const QJsonObject t = tv.toObject();
+                    const QString loc = t.value("location").isString() ? t.value("location").toString()
+                                                                       : QStringLiteral("active");
+                    if (loc != QLatin1String("active"))
+                        continue;
+                    Task task;
+                    task.id = t.value("id").toString();
+                    task.title = task.id;
+                    task.urgent = t.value("urgent").toBool(false);
+                    task.important = t.value("important").toBool(false);
+                    task.completed = t.value("completed").toBool(false);
+                    task.createdAt = t.value("createdAt").isString() ? parseIsoDate(t.value("createdAt").toString())
+                                                                     : defaultStamp;
+                    task.updatedAt = t.value("updatedAt").isString() ? parseIsoDate(t.value("updatedAt").toString())
+                                                                     : defaultStamp;
+                    if (t.value("dueDate").isString())
+                        task.dueDate = parseIsoDate(t.value("dueDate").toString());
+                    if (t.value("savedAt").isString())
+                        task.savedAt = parseIsoDate(t.value("savedAt").toString());
+                    tasks << task;
+                }
+                const QList<WeeklySweep::Card> cards = WeeklySweep::cards(tasks, now, windowDays, zone);
+                const QJsonArray expCards = exp.value("cards").toArray();
+                QVERIFY2(cards.size() == expCards.size(), qPrintable(name + ": cards size"));
+                for (int i = 0; i < cards.size(); ++i) {
+                    const QJsonObject ec = expCards[i].toObject();
+                    QVERIFY2(cards[i].id == ec.value("id").toString(), qPrintable(name + ": card id"));
+                    QVERIFY2(WeeklySweep::reasonId(cards[i].reason) == ec.value("reason").toString(),
+                             qPrintable(name + ": card reason"));
+                }
+            } else if (op == QLatin1String("entryShown")) {
+                const QDateTime swept = c.value("lastSweptAt").isString()
+                                            ? parseIsoDate(c.value("lastSweptAt").toString())
+                                            : QDateTime();
+                const bool shown = WeeklySweep::entryShown(swept, c.value("cardCount").toInt(0), now, zone);
+                QVERIFY2(shown == exp.value("shown").toBool(), qPrintable(name + ": shown"));
+            } else if (op == QLatin1String("nextReminder")) {
+                const QJsonObject r = c.value("reminder").toObject();
+                const QStringList parts = r.value("time").toString().split(QLatin1Char(':'));
+                QCOMPARE(parts.size(), 2);
+                const WeeklySweep::Reminder rem{r.value("enabled").toBool(), r.value("weekday").toInt(),
+                                                parts[0].toInt(), parts[1].toInt()};
+                const QDateTime fire = WeeklySweep::nextReminder(rem, now, zone);
+                if (exp.value("fire").isNull()) {
+                    QVERIFY2(!fire.isValid(), qPrintable(name + ": fire null"));
+                } else {
+                    const QDateTime expFire = parseIsoDate(exp.value("fire").toString());
+                    QVERIFY2(fire.isValid() && fire.toMSecsSinceEpoch() == expFire.toMSecsSinceEpoch(),
+                             qPrintable(name + ": fire " + isoDate(fire) + " vs " + isoDate(expFire)));
+                }
+            } else {
+                QFAIL(qPrintable(name + ": unknown op " + op));
+            }
+        }
+
+        // SweepSession skips cards that stopped qualifying and stamps end only once reached.
+        SweepSession emptySession;
+        QVERIFY(emptySession.isFinished());
+        QVERIFY(!emptySession.reachedEnd());
+
+        SweepSession session({{QStringLiteral("a"), WeeklySweep::Reason::Overdue},
+                              {QStringLiteral("b"), WeeklySweep::Reason::Stale},
+                              {QStringLiteral("c"), WeeklySweep::Reason::Saved}});
+        QCOMPARE(session.index(), 0);
+        QCOMPARE(session.total(), 3);
+        session.settle({QStringLiteral("b"), QStringLiteral("c")});
+        QCOMPARE(session.current()->id, QStringLiteral("b"));
+        QCOMPARE(session.index(), 1);
+        session.advance();
+        QCOMPARE(session.current()->id, QStringLiteral("c"));
+        QVERIFY(!session.reachedEnd());
+        session.advance();
+        QVERIFY(session.isFinished());
+        QVERIFY(session.reachedEnd());
+    }
+
+    void analyticsSummarizesActiveTasksWithoutSavedOrStreaks() {
+        const QTimeZone zone("America/Chicago");
+        const QDateTime now = parseIsoDate(QStringLiteral("2026-11-08T16:00:00.000Z")); // 2026-11-08 10:00 CST
+
+        Task activeQ1 = taskOf("q1", "Ship release");
+        activeQ1.urgent = true;
+        activeQ1.important = true;
+        activeQ1.createdAt = parseIsoDate(QStringLiteral("2026-11-07T15:00:00.000Z"));
+        activeQ1.dueDate = parseIsoDate(QStringLiteral("2026-11-06T15:00:00.000Z")); // overdue
+        activeQ1.tags = {QStringLiteral("ops"), QStringLiteral("ship")};
+        activeQ1.estimatedMinutes = 60;
+        activeQ1.timeEntries = {{QStringLiteral("e1"),
+                                 parseIsoDate(QStringLiteral("2026-11-07T15:00:00.000Z")),
+                                 parseIsoDate(QStringLiteral("2026-11-07T15:45:00.000Z")),
+                                 std::nullopt}};
+
+        Task doneQ1 = taskOf("q1-done", "Write changelog");
+        doneQ1.urgent = true;
+        doneQ1.important = true;
+        doneQ1.completed = true;
+        doneQ1.createdAt = parseIsoDate(QStringLiteral("2026-11-08T14:00:00.000Z"));
+        doneQ1.completedAt = parseIsoDate(QStringLiteral("2026-11-08T15:00:00.000Z"));
+        doneQ1.tags = {QStringLiteral("ship")};
+
+        Task dueTodayQ2 = taskOf("q2", "Plan sprint");
+        dueTodayQ2.urgent = false;
+        dueTodayQ2.important = true;
+        dueTodayQ2.createdAt = parseIsoDate(QStringLiteral("2026-11-08T13:00:00.000Z"));
+        dueTodayQ2.dueDate = parseIsoDate(QStringLiteral("2026-11-08T20:00:00.000Z")); // today
+
+        Task savedItem = taskOf("saved", "Read RFC");
+        savedItem.urgent = true;
+        savedItem.important = true;
+        savedItem.savedAt = now;
+        savedItem.tags = {QStringLiteral("reading")};
+
+        const Analytics::DashboardStats stats = Analytics::compute({activeQ1, doneQ1, dueTodayQ2, savedItem}, 7, now,
+                                                                   zone);
+        QCOMPARE(stats.active, 2);
+        QCOMPARE(stats.completed, 1);
+        QCOMPARE(Analytics::percentInt(stats.completionRate), 33);
+        QCOMPARE(stats.completedToday, 1);
+        QCOMPARE(stats.completedThisWeek, 1);
+        QCOMPARE(stats.currentStreak, 1);
+        QCOMPARE(stats.longestStreak, 1);
+        QCOMPARE(stats.last7Days.size(), 7);
+        QVERIFY(stats.last7Days.last());
+        QVERIFY(!stats.last7Days.first());
+        QCOMPARE(stats.trackedTotalMinutes, 45);
+        QCOMPARE(stats.estimatedTotalMinutes, 60);
+        QCOMPARE(stats.overdueCount, 1);
+        QCOMPARE(stats.dueTodayCount, 1);
+        QCOMPARE(stats.dueThisWeekCount, 1);
+        QCOMPARE(stats.trend.size(), 7);
+        QCOMPARE(stats.trend.last().created, 2);
+        QCOMPARE(stats.trend.last().completed, 1);
+        QCOMPARE(stats.quadrantStats[0].total, 2);
+        QCOMPARE(stats.quadrantStats[0].completed, 1);
+        QCOMPARE(stats.minutesByQuadrant[0], 45);
+        QCOMPARE(stats.topTags.size(), 2); // "reading" excluded because savedItem is Saved
+        QCOMPARE(stats.topTags[0].tag, QStringLiteral("ship"));
+        QCOMPARE(stats.topTags[0].count, 2);
+        QCOMPARE(stats.topTags[0].completed, 1);
+        QCOMPARE(stats.upcoming.size(), 1);
+        QCOMPARE(stats.upcoming[0].id, QStringLiteral("q2"));
+    }
+
+    void savedTopThreeEscalationSweepAndDuplicateWorkTogether() {
+        QDateTime clock = parseIsoDate(QStringLiteral("2026-11-08T15:00:00.000Z"));
+        TaskStore store(":memory:", [&] {
+            clock = clock.addSecs(1);
+            return clock;
+        });
+        store.setTimeZone(QTimeZone("America/Chicago"));
+        Backend backend(&store);
+
+        // Capture two tasks: one Schedule task due tomorrow (escalating), one Eliminate reading task.
+        QCOMPARE(backend.capture(QStringLiteral("Prepare roadmap * #plan")), QString());
+        const QString roadmapId = backend.selectedId();
+        QCOMPARE(saveWith(backend, roadmapId, {{"dueDate", QStringLiteral("2026-11-09")}}), QString());
+
+        QCOMPARE(backend.capture(QStringLiteral("Read paper #reading https://example.com/paper")), QString());
+        const QString paperId = backend.selectedId();
+
+        // Running timer blocks Move to Saved; stopping it allows saving, and Undo restores it.
+        backend.toggleTimer(paperId);
+        backend.moveToSaved(paperId);
+        QVERIFY(!store.task(paperId)->savedAt.isValid());
+        backend.toggleTimer(paperId);
+        backend.moveToSaved(paperId);
+        QVERIFY(store.task(paperId)->savedAt.isValid());
+        auto *savedModel = qobject_cast<ShelfModel *>(backend.saved());
+        QVERIFY(savedModel);
+        QCOMPARE(savedModel->totalCount(), 1);
+        // Saved items cannot be completed directly, and appear in search marked saved.
+        QVERIFY(!store.setCompleted(paperId, true).has_value());
+        const QVariantList found = backend.find(QStringLiteral("paper"));
+        QCOMPARE(found.size(), 1);
+        QVERIFY(found.first().toMap().value("saved").toBool());
+
+        backend.undo();
+        QVERIFY(!store.task(paperId)->savedAt.isValid());
+        backend.redo();
+        QVERIFY(store.task(paperId)->savedAt.isValid());
+
+        // Edit saved notes and return to matrix into Do First with a due date.
+        QCOMPARE(backend.saveSavedNotes(paperId, QStringLiteral("Key takeaway\nhttps://example.com/paper")), QString());
+        QCOMPARE(store.task(paperId)->description, QStringLiteral("Key takeaway\nhttps://example.com/paper"));
+        QCOMPARE(backend.returnSavedToMatrix(paperId, 0, QStringLiteral("2026-11-10"), QString()), QString());
+        QVERIFY(!store.task(paperId)->savedAt.isValid());
+        QCOMPARE(store.task(paperId)->quadrant(), Quadrant::DoFirst);
+
+        // Escalation: roadmapId is Schedule due tomorrow -> escalates toward Do First (0).
+        QCOMPARE(backend.editorEscalationTarget(1, QStringLiteral("2026-11-09"), false, false), 0);
+        backend.setEscalationWindow(0);
+        QCOMPARE(backend.editorEscalationTarget(1, QStringLiteral("2026-11-09"), false, false), -1);
+        backend.setEscalationWindow(2);
+        backend.markUrgent(roadmapId);
+        QCOMPARE(store.task(roadmapId)->quadrant(), Quadrant::DoFirst);
+
+        // Top Three: add both tasks, reorder them, and verify tidy conflict resolution.
+        backend.addToToday(roadmapId);
+        backend.addToToday(paperId);
+        QCOMPARE(backend.todayPicks().size(), 2);
+        QCOMPARE(backend.todayPicks().at(0).toMap().value("id").toString(), roadmapId);
+        backend.moveTodayPick(paperId, -1);
+        QCOMPARE(backend.todayPicks().at(0).toMap().value("id").toString(), paperId);
+
+        // Duplicate creates an independent active copy with no today pick or tracked time.
+        backend.duplicateTask(paperId);
+        const QString copyId = backend.selectedId();
+        QVERIFY(copyId != paperId);
+        QVERIFY(store.task(copyId)->title.startsWith(QLatin1String("Copy of ")));
+        QVERIFY(!store.task(copyId)->focusDate.has_value());
+        QVERIFY(store.task(copyId)->timeEntries.isEmpty());
+
+        // Weekly sweep session & dashboard stats.
+        QCOMPARE(saveWith(backend, copyId, {{"dueDate", QStringLiteral("2026-11-01")}}), QString());
+        QVERIFY(backend.sweepCandidateCount() >= 1);
+        QVERIFY(backend.sweepEntryShown());
+        backend.startSweep();
+        QVERIFY(backend.sweepCard().value("open").toBool());
+        QVERIFY(!backend.sweepCard().value("finished").toBool());
+        backend.sweepComplete();
+        backend.finishSweep();
+        QVERIFY(store.lastSweptAt().isValid());
+        QVERIFY(!backend.sweepEntryShown());
+
+        const QVariantMap dash = backend.dashboardStats();
+        QCOMPARE(dash.value("active").toInt(), 2);
+        QCOMPARE(dash.value("completed").toInt(), 1);
+
+        // Explicit quadrant override on capture, full new-task composer draft,
+        // subtask toggling, detail inspector, and share/clipboard formatting.
+        QCOMPARE(backend.capture(QStringLiteral("Follow up with vendor #vendor"), 2), QString());
+        const QString vendorId = backend.selectedId();
+        QCOMPARE(store.task(vendorId)->quadrant(), Quadrant::Delegate);
+
+        const QVariantMap blank = backend.blankTask(QStringLiteral("Draft release notes * #docs https://example.com/notes"), 0);
+        QCOMPARE(blank.value("title").toString(), QStringLiteral("Draft release notes"));
+        QCOMPARE(blank.value("note").toString(), QStringLiteral("https://example.com/notes"));
+        QCOMPARE(blank.value("tags").toString(), QStringLiteral("docs"));
+        QVERIFY(blank.value("urgent").toBool());
+        QVERIFY(blank.value("important").toBool());
+
+        QVariantMap createDraft = blank;
+        createDraft["dueDate"] = QStringLiteral("2026-11-12");
+        createDraft["dueTime"] = QStringLiteral("14:30");
+        createDraft["typedSubtask"] = QStringLiteral("Proofread summary");
+        createDraft["estimate"] = QStringLiteral("45");
+        QCOMPARE(backend.createTask(createDraft), QString());
+        const QString notesId = backend.selectedId();
+        QVERIFY(store.task(notesId).has_value());
+        QCOMPARE(store.task(notesId)->subtasks.size(), 1);
+        const QString subId = store.task(notesId)->subtasks.first().id;
+        QVERIFY(!store.task(notesId)->subtasks.first().completed);
+
+        backend.setInspectedId(notesId);
+        QCOMPARE(backend.inspectedTask().value("subtasksDone").toInt(), 0);
+        backend.toggleSubtask(notesId, subId);
+        QVERIFY(store.task(notesId)->subtasks.first().completed);
+        QCOMPARE(backend.inspectedTask().value("subtasksDone").toInt(), 1);
+        backend.undo();
+        QVERIFY(!store.task(notesId)->subtasks.first().completed);
+        QCOMPARE(backend.inspectedTask().value("subtasksDone").toInt(), 0);
+        backend.redo();
+        QVERIFY(store.task(notesId)->subtasks.first().completed);
+
+        // Editor snoozeMinutes in save() sets or clears snoozedUntil.
+        QCOMPARE(saveWith(backend, notesId, {{"snoozeMinutes", 60}}), QString());
+        QVERIFY(store.task(notesId)->snoozedUntil.isValid());
+        QCOMPARE(saveWith(backend, notesId, {{"snoozeMinutes", 0}}), QString());
+        QVERIFY(!store.task(notesId)->snoozedUntil.isValid());
+
+        const QString formatted = backend.formatTaskDetails(notesId);
+        QVERIFY(formatted.contains(QStringLiteral("Task: Draft release notes")));
+        QVERIFY(formatted.contains(QStringLiteral("Tags: docs")));
+        QVERIFY(formatted.contains(QStringLiteral("☑ Proofread summary")));
+        backend.copyTaskDetails(notesId);
+        if (QGuiApplication::clipboard())
+            QCOMPARE(QGuiApplication::clipboard()->text(), formatted);
+        QVERIFY(backend.isValidShareEmail(QString()));
+        QVERIFY(backend.isValidShareEmail(QStringLiteral("team@example.com")));
+        QVERIFY(!backend.isValidShareEmail(QStringLiteral("invalid-email")));
+
+        // Live matrix search & caption, multi-line paste capture, weekly sweep
+        // reminder firing, and local storage summary.
+        QCOMPARE(backend.captureLines(QStringLiteral("First pasted !! #batch\nSecond pasted * #batch\nThird pasted")), QString());
+        QCOMPARE(backend.matrixCaption().value("isFiltered").toBool(), false);
+        const int beforeFilterTotal = backend.matrixCaption().value("total").toInt();
+        QVERIFY(beforeFilterTotal >= 5);
+        backend.setMatrixSearch(QStringLiteral("batch"));
+        QVERIFY(backend.matrixCaption().value("isFiltered").toBool());
+        QCOMPARE(backend.matrixCaption().value("matchCount").toInt(), 2);
+        backend.setMatrixSearch(QString());
+        // Undo removes all three pasted lines in one step.
+        const int countAfterPaste = backend.taskCount();
+        backend.undo();
+        QCOMPARE(backend.taskCount(), countAfterPaste - 3);
+        // Over-80-char line or >20 lines is rejected up front without partial writes.
+        const QString over80 = QStringLiteral("Good line\n") + QString(85, QLatin1Char('x'));
+        QVERIFY(backend.captureLines(over80).contains(QStringLiteral("Line 2")));
+        QCOMPARE(backend.taskCount(), countAfterPaste - 3);
+        QStringList twentyOne;
+        for (int i = 0; i < 21; ++i)
+            twentyOne << QStringLiteral("Item %1").arg(i);
+        QVERIFY(backend.captureLines(twentyOne.join(QLatin1Char('\n'))).contains(QStringLiteral("20")));
+
+        // Storage summary accounts for live, archived, and trashed tasks.
+        const QVariantMap storage = backend.storageSummary();
+        QCOMPARE(storage.value("totalTasks").toInt(),
+                 static_cast<int>(store.tasks().size() + store.archived().size() + store.trashed().size()));
+        QVERIFY(storage.value("estimatedBytes").toLongLong() > 0);
+
+        // Weekly sweep reminder fires once within the 1-hour window when candidates exist.
+        // clock is 2026-11-08 ~15:00 UTC = Sunday 09:00 CST (weekday 7, 09:00).
+        RecordingNotifier sweepNotifier;
+        Backend notifiedBackend(&store, nullptr, &sweepNotifier);
+        QCOMPARE(saveWith(notifiedBackend, vendorId, {{"dueDate", QStringLiteral("2026-11-01")}}), QString());
+        notifiedBackend.setSweepReminderWeekday(7);
+        QCOMPARE(notifiedBackend.setSweepReminderTime(QStringLiteral("09:00")), QString());
+        notifiedBackend.setSweepReminderEnabled(true);
+        QCOMPARE(sweepNotifier.shown.size(), 1);
+        QCOMPARE(sweepNotifier.shown.first().taskId, QStringLiteral("__weekly_sweep__"));
+        // Re-checking in the same slot does not duplicate the notification.
+        notifiedBackend.checkSweepReminder();
+        QCOMPARE(sweepNotifier.shown.size(), 1);
+
+        // Standalone local erase wipes everything cleanly, including sweep reminder.
+        backend.eraseLocalData();
+        QVERIFY(store.tasks().isEmpty());
+        QVERIFY(!store.sweepReminder().enabled);
+        QVERIFY(backend.inspectedTask().isEmpty());
     }
 
     void themeFallsBack() {
@@ -6293,7 +7306,7 @@ private slots:
         // Every command, the one about reminding with the app closed among
         // them, since this window has a wake timer, and of the sync's the
         // one that fits: signing in.
-        QCOMPARE(paletteList->property("count").toInt(), 18);
+        QCOMPARE(paletteList->property("count").toInt(), 29);
         QTRY_VERIFY(paletteField->property("activeFocus").toBool());
         type(window, "DECK");
         QCOMPARE(paletteList->property("count").toInt(), 1);
@@ -6802,6 +7815,17 @@ private slots:
         QVERIFY(item(viewContent, "viewQuadrant-0")->property("on").toBool());
         QVERIFY(!item(viewContent, "viewQuadrant-3")->property("on").toBool());
         QVERIFY(QMetaObject::invokeMethod(item(viewContent, "viewFlag-noDueDate"), "clicked"));
+        auto *viewDueFrom = viewEditor->findChild<QObject *>("viewDueFrom");
+        auto *viewDueUntil = viewEditor->findChild<QObject *>("viewDueUntil");
+        auto *viewDueHint = viewEditor->findChild<QObject *>("viewDueHint");
+        QVERIFY(viewDueFrom && viewDueUntil && viewDueHint);
+        viewDueFrom->setProperty("text", "2026-12-30");
+        viewDueUntil->setProperty("text", "2026-12-01");
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(viewProblem->property("text").toString(), QString("The start date must not be after the end date"));
+        QVERIFY(viewEditor->property("opened").toBool());
+        viewDueFrom->setProperty("text", "");
+        viewDueUntil->setProperty("text", "");
         snap(window, "view-editor");
         QTest::keyClick(window, Qt::Key_Return);
         QTRY_VERIFY(!viewEditor->property("visible").toBool());
@@ -6961,19 +7985,30 @@ private slots:
                      QString("1 change could not be sent. Sync now tries it again."));
         sync.setActive(false);
         QCOMPARE(syncWord->property("text").toString(), QString("Sync needs a look"));
+        // Per-item failed sync operations row appears in Settings with Retry and Dismiss.
+        QVERIFY(item(panel, "failedSyncSection") && item(panel, "failedSyncSection")->property("visible").toBool());
+        QVERIFY(item(panel, "failedSyncRetry-0") && item(panel, "failedSyncDismiss-0"));
+        // Auto-sync toggle, interval chips, Copy auth token, and Sign out everywhere exist when signed in.
+        QVERIFY(item(panel, "settingsAutoSync") && item(panel, "syncInterval-5"));
+        QVERIFY(item(panel, "copyAuthTokenButton") && item(panel, "signOutEverywhereButton"));
+        QVERIFY(sync.copyAuthToken());
         snap(window, "sync-failed");
         {
             QMutexLocker lock(&pocketbase.mutex);
             pocketbase.server.failTaskIds.clear();
         }
         QTRY_VERIFY(!sync.busy());
-        QVERIFY(QMetaObject::invokeMethod(item(panel, "syncNow"), "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "failedSyncRetry-0"), "clicked"));
         QTRY_VERIFY(item(panel, "syncStatus")->property("text").toString().startsWith("Synced "));
         QTRY_VERIFY(!sync.busy());
-        // Signing out keeps the tasks and brings the ways to sign in back.
+        QVERIFY(!item(panel, "failedSyncSection")->property("visible").toBool());
+        // Sign out everywhere revokes sessions on the server and signs out locally.
         const qsizetype kept = store.tasks().size();
-        QVERIFY(QMetaObject::invokeMethod(item(panel, "signOut"), "clicked"));
-        QVERIFY(!sync.signedIn());
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signOutEverywhereButton"), "clicked"));
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(confirmDialog->findChild<QObject *>("confirmGo"), "clicked"));
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QTRY_VERIFY(!sync.signedIn());
         QTRY_VERIFY(item(panel, "signIn-google")->property("visible").toBool());
         QVERIFY(!syncWord->property("visible").toBool());
         QCOMPARE(store.tasks().size(), kept);
@@ -7015,9 +8050,383 @@ private slots:
         QTRY_VERIFY(!settingsPanel->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(palette->property("opened").toBool());
-        QCOMPARE(paletteList->property("count").toInt(), 19);
+        QCOMPARE(paletteList->property("count").toInt(), 31);
+        // Sync history opens from the palette, shows totals and entries,
+        // and can be cleared after confirmation.
+        type(window, "sync history");
+        QCOMPARE(paletteList->property("count").toInt(), 1);
+        QTest::keyClick(window, Qt::Key_Return);
+        auto *syncHistory = window->findChild<QObject *>("syncHistory");
+        QVERIFY(syncHistory);
+        QTRY_VERIFY(syncHistory->property("opened").toBool());
+        auto *historyContent = syncHistory->property("contentItem").value<QQuickItem *>();
+        QVERIFY(historyContent);
+        QVERIFY(item(historyContent, "historyTotal"));
+        QVERIFY(item(historyContent, "historyTotal")->property("text").toString().toInt() >= 1);
+        QVERIFY(item(historyContent, "syncHistoryList")->property("visible").toBool());
+        snap(window, "sync-history");
+        QVERIFY(QMetaObject::invokeMethod(item(historyContent, "syncHistoryClear"), "clicked"));
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(confirmDialog->findChild<QObject *>("confirmGo"), "clicked"));
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QTRY_VERIFY(item(historyContent, "syncHistoryEmpty")->property("visible").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
-        QTRY_VERIFY(!palette->property("visible").toBool());
+        QTRY_VERIFY(!syncHistory->property("visible").toBool());
+
+        // Account deletion from Settings: Cancel leaves everything alone; a
+        // failure surfaces in Settings; confirming deletes the remote account
+        // and keeps or erases local data as asked.
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsPanel->property("opened").toBool());
+        QVERIFY(item(panel, "deleteAccountButton") && item(panel, "syncHistoryButton"));
+        QVERIFY(item(panel, "deleteAccountButton")->property("visible").toBool());
+        auto *deleteAccount = window->findChild<QObject *>("deleteAccount");
+        QVERIFY(deleteAccount);
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "deleteAccountButton"), "clicked"));
+        QTRY_VERIFY(deleteAccount->property("opened").toBool());
+        auto *deleteContent = deleteAccount->property("contentItem").value<QQuickItem *>();
+        QVERIFY(deleteContent);
+        QTRY_VERIFY(item(deleteContent, "deleteAccountCancel")->property("activeFocus").toBool());
+        snap(window, "sync-delete-account");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!deleteAccount->property("visible").toBool());
+        QVERIFY(sync.signedIn());
+
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.accountRouteDeployed = true;
+            pocketbase.server.routeFailureStatus = 500;
+        }
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "deleteAccountButton"), "clicked"));
+        QTRY_VERIFY(deleteAccount->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(deleteContent, "deleteAccountGo"), "clicked"));
+        QTRY_VERIFY(!deleteAccount->property("visible").toBool());
+        QVERIFY(sync.signedIn());
+        QCOMPARE(item(panel, "syncDeletionProblem")->property("text").toString(),
+                 QString("Your account could not be deleted right now. Check your connection and try again."));
+
+        // Keep local tasks on deletion.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.accountRouteDeployed = false;
+            pocketbase.server.routeFailureStatus = 0;
+        }
+        const qsizetype beforeDeleteCount = store.tasks().size();
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "deleteAccountButton"), "clicked"));
+        QTRY_VERIFY(deleteAccount->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(item(deleteContent, "deleteAccountGo"), "clicked"));
+        QTRY_VERIFY(!deleteAccount->property("visible").toBool());
+        QVERIFY(!sync.signedIn());
+        QCOMPARE(store.tasks().size(), beforeDeleteCount);
+        QCOMPARE(notice->property("text").toString(), QString("Account deleted. Your tasks stay on this device."));
+
+        // Re-sign in and erase local data too.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.accountDeletedOnServer = false;
+        }
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "signIn-google"), "clicked"));
+        QTRY_COMPARE(browsed.size(), 5);
+        sync.openUrl(QUrl("gsd://oauth-callback?code=good-code&state=state-1"));
+        if (account->property("opened").toBool())
+            QVERIFY(QMetaObject::invokeMethod(item(question, "accountKeep"), "clicked"));
+        QTRY_VERIFY(sync.signedIn());
+        QTRY_VERIFY(!sync.busy());
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "deleteAccountButton"), "clicked"));
+        QTRY_VERIFY(deleteAccount->property("opened").toBool());
+        auto *eraseBox = item(deleteContent, "deleteAccountEraseLocal");
+        QVERIFY(eraseBox);
+        QVERIFY(QMetaObject::invokeMethod(eraseBox, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(item(deleteContent, "deleteAccountGo"), "clicked"));
+        QTRY_VERIFY(!deleteAccount->property("visible").toBool());
+        QVERIFY(!sync.signedIn());
+        QVERIFY(store.tasks().isEmpty());
+        QCOMPARE(notice->property("text").toString(), QString("Account and local data deleted."));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settingsPanel->property("visible").toBool());
+
+        // Saved items, Escalation, Today's top three, Duplicate, Weekly sweep,
+        // Dashboard, and standalone Erase local data driven through the window.
+        const QString todayIso = backend.duePresets().value(0);
+        QCOMPARE(backend.capture("Read architecture RFC * #reading https://example.com/rfc"), QString());
+        const QString rfcId = backend.selectedId();
+        QTest::keyClick(window, Qt::Key_B);
+        QVERIFY(store.task(rfcId)->savedAt.isValid());
+        QCOMPARE(item(window->contentItem(), "view4")->property("text").toString(), QString("Saved 1"));
+        QTest::keyClick(window, Qt::Key_S, Qt::ShiftModifier);
+        QCOMPARE(window->property("mode").toInt(), 4);
+        auto *savedPane = item(window->contentItem(), "saved");
+        QVERIFY(savedPane);
+        QTRY_COMPARE(item(savedPane, "list")->property("count").toInt(), 1);
+        snap(window, "saved");
+        // Return edits notes; R opens Return to matrix.
+        auto *savedNotesDialog = window->findChild<QObject *>("savedNotesDialog");
+        auto *savedReturnDialog = window->findChild<QObject *>("savedReturnDialog");
+        QVERIFY(savedNotesDialog && savedReturnDialog);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(savedNotesDialog->property("opened").toBool());
+        auto *savedNotesField = savedNotesDialog->findChild<QObject *>("savedNotesField");
+        QVERIFY(savedNotesField);
+        savedNotesField->setProperty("text", "Read before Q4 planning\nhttps://example.com/rfc");
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!savedNotesDialog->property("visible").toBool());
+        QVERIFY(store.task(rfcId)->description.contains("Q4 planning"));
+        QTest::keyClick(window, Qt::Key_R);
+        QTRY_VERIFY(savedReturnDialog->property("opened").toBool());
+        auto *returnContent = savedReturnDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(returnContent);
+        returnContent->findChild<QObject *>("savedReturnDate")->setProperty("text", todayIso);
+        QVERIFY(QMetaObject::invokeMethod(item(returnContent, "savedReturnSave"), "clicked"));
+        QTRY_VERIFY(!savedReturnDialog->property("visible").toBool());
+        QVERIFY(!store.task(rfcId)->savedAt.isValid());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QCOMPARE(window->property("mode").toInt(), 0);
+
+        // Escalation & Mark urgent (U), Today's top three (F), and Duplicate (Ctrl+D).
+        backend.select(rfcId);
+        QVERIFY(!store.task(rfcId)->urgent);
+        QTest::keyClick(window, Qt::Key_U);
+        QVERIFY(store.task(rfcId)->urgent);
+        QCOMPARE(store.task(rfcId)->quadrant(), Quadrant::DoFirst);
+        QTest::keyClick(window, Qt::Key_F);
+        QCOMPARE(backend.todayPicks().size(), 1);
+        auto *todayStrip = item(window->contentItem(), "todayStrip");
+        QVERIFY(todayStrip && todayStrip->property("visible").toBool());
+        QTest::keyClick(window, Qt::Key_D, Qt::ControlModifier);
+        QCOMPARE(store.tasks().size(), 2);
+        const QString dupId = backend.selectedId();
+        QVERIFY(dupId != rfcId);
+        QCOMPARE(saveWith(backend, dupId, {{"dueDate", "2020-01-01"}}), QString());
+        QVERIFY(QMetaObject::invokeMethod(item(todayStrip, "todayPickToggle"), "clicked"));
+        snap(window, "today-strip");
+
+        // Weekly sweep (W) and Review dashboard (G).
+        auto *sweepDialog = window->findChild<QObject *>("sweepDialog");
+        auto *dashboardDialog = window->findChild<QObject *>("dashboardDialog");
+        QVERIFY(sweepDialog && dashboardDialog);
+        QTest::keyClick(window, Qt::Key_W);
+        QTRY_VERIFY(sweepDialog->property("opened").toBool());
+        auto *sweepContent = sweepDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(sweepContent && item(sweepContent, "sweepTitle"));
+        snap(window, "weekly-sweep");
+        QVERIFY(QMetaObject::invokeMethod(item(sweepContent, "sweepCompleteBtn"), "clicked"));
+        if (!backend.sweepCard().value("finished").toBool())
+            QVERIFY(QMetaObject::invokeMethod(item(sweepContent, "sweepDoneBtn"), "clicked"));
+        else
+            QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!sweepDialog->property("visible").toBool());
+
+        QTest::keyClick(window, Qt::Key_G);
+        QTRY_VERIFY(dashboardDialog->property("opened").toBool());
+        auto *dashContent = dashboardDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(dashContent);
+        QTRY_COMPARE(item(dashContent, "dashActive")->property("text").toString(), QString("1"));
+        QCOMPARE(item(dashContent, "dashCompleted")->property("text").toString(), QString("1"));
+        QVERIFY(item(dashContent, "dashboardVerdictLead"));
+        QCOMPARE(item(dashContent, "dashboardVerdictLead")->property("text").toString(),
+                 QString("You completed 1 task this week."));
+        QVERIFY(item(dashContent, "dashStreak") && item(dashContent, "dashboardPrompts"));
+        QCOMPARE(item(dashContent, "dashStreak")->property("text").toString(), QString("1 day"));
+        QVERIFY(dashboardDialog->findChild<QObject *>("dashboardSweepBtn"));
+        snap(window, "dashboard");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!dashboardDialog->property("visible").toBool());
+
+        // Erase local data from Settings while signed out (verifying storage breakdown & export gate).
+        QTest::keyClick(window, Qt::Key_Comma, Qt::ControlModifier);
+        QTRY_VERIFY(settingsPanel->property("opened").toBool());
+        QVERIFY(item(panel, "storageSummaryTotal") && item(panel, "storageSummaryBreakdown"));
+        QVERIFY(item(panel, "settingsSweepReminder"));
+        QVERIFY(item(panel, "eraseLocalDataButton"));
+        QVERIFY(QMetaObject::invokeMethod(item(panel, "eraseLocalDataButton"), "clicked"));
+        QTRY_VERIFY(confirmDialog->property("opened").toBool());
+        auto *confirmExportFirst = confirmDialog->findChild<QObject *>("confirmExportFirst");
+        auto *confirmGoBtn = confirmDialog->findChild<QObject *>("confirmGo");
+        QVERIFY(confirmExportFirst && confirmGoBtn);
+        QVERIFY(confirmGoBtn->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(confirmExportFirst, "toggle"));
+        QVERIFY(QMetaObject::invokeMethod(confirmExportFirst, "toggled"));
+        QVERIFY(!confirmGoBtn->property("enabled").toBool());
+        QTemporaryDir exportDir;
+        picker.answer = QUrl::fromLocalFile(exportDir.filePath("pre-erase.json"));
+        QVERIFY(QMetaObject::invokeMethod(confirmDialog->findChild<QObject *>("confirmExportNow"), "clicked"));
+        QTRY_VERIFY(confirmGoBtn->property("enabled").toBool());
+        QVERIFY(QFileInfo::exists(exportDir.filePath("pre-erase.json")));
+        QVERIFY(QMetaObject::invokeMethod(confirmGoBtn, "clicked"));
+        QTRY_VERIFY(!confirmDialog->property("visible").toBool());
+        QVERIFY(store.tasks().isEmpty());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settingsPanel->property("visible").toBool());
+
+        // Web task-level parity: capture override pill + Add button, quadrant "+"
+        // full new-task composer, inline row actions & overflow menu, task detail
+        // sheet with subtask checkboxes, share dialog, smart view strip, cross-quadrant
+        // drag-and-drop, editor delete, and footer Undo chip.
+        auto *capturePill = item(window->contentItem(), "captureQuadrantPill");
+        auto *captureAddBtn = item(window->contentItem(), "captureAddBtn");
+        QVERIFY(capturePill && captureAddBtn);
+        QCOMPARE(landing->property("text").toString(), QString("Auto"));
+        const QPointF pillCenter = capturePill->mapToScene(QPointF(capturePill->width() / 2, capturePill->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pillCenter.toPoint());
+        QCOMPARE(landing->property("text").toString(), QString("Do First"));
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(capture->property("activeFocus").toBool());
+        type(window, "Pinned override task");
+        QVERIFY(QMetaObject::invokeMethod(captureAddBtn, "clicked"));
+        QCOMPARE(store.tasks().size(), 1);
+        QCOMPARE(store.tasks().first().quadrant(), Quadrant::DoFirst);
+        QCOMPARE(landing->property("text").toString(), QString("Auto"));
+
+        // Quadrant "+" opens the full composer pre-set to Schedule (pane1).
+        auto *pane1Add = item(schedule, "addInQuadrant");
+        QVERIFY(pane1Add);
+        const QPointF addCenter = pane1Add->mapToScene(QPointF(pane1Add->width() / 2, pane1Add->height() / 2));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, addCenter.toPoint());
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QVERIFY(editor->property("creating").toBool());
+        QCOMPARE(editor->property("title").toString(), QString("New task"));
+        QCOMPARE(button->property("text").toString(), QString("Add task"));
+        QVERIFY(editor->findChild<QObject *>("editorDelete"));
+        QVERIFY(!editor->findChild<QObject *>("editorDelete")->property("visible").toBool());
+        QTRY_VERIFY(title->property("activeFocus").toBool());
+        type(window, "Launch desktop parity");
+        note->setProperty("text", "Verify every task-level control\nhttps://example.com/spec");
+        editor->findChild<QObject *>("editorTags")->setProperty("text", "desktop, parity");
+        QVERIFY(QMetaObject::invokeMethod(today, "clicked"));
+        subtask->setProperty("text", "Check details sheet");
+        snap(window, "new-task-composer");
+        QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        const QString parityId = backend.selectedId();
+        QVERIFY(store.task(parityId).has_value());
+        QCOMPARE(store.task(parityId)->quadrant(), Quadrant::Schedule);
+        QCOMPARE(store.task(parityId)->subtasks.size(), 1);
+
+        // Selected task reveals inline row actions and opens the overflow menu.
+        QTRY_VERIFY(item(schedule, "rowActions") && item(schedule, "rowActions")->property("visible").toBool());
+        for (const char *btnName : {"rowInspectBtn", "rowSaveBtn", "rowEditBtn", "rowDeleteBtn", "rowMoreBtn"})
+            QVERIFY2(item(schedule, btnName), btnName);
+        auto *taskActionMenu = window->findChild<QObject *>("taskActionMenu");
+        QVERIFY(taskActionMenu);
+        QVERIFY(QMetaObject::invokeMethod(item(schedule, "rowMoreBtn"), "triggered"));
+        QTRY_VERIFY(taskActionMenu->property("opened").toBool());
+        snap(window, "task-menu");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!taskActionMenu->property("visible").toBool());
+
+        // I opens the task detail inspector and ticks subtasks in place.
+        auto *taskDetailDialog = window->findChild<QObject *>("taskDetailDialog");
+        QVERIFY(taskDetailDialog);
+        QTest::keyClick(window, Qt::Key_I);
+        QTRY_VERIFY(taskDetailDialog->property("opened").toBool());
+        auto *detailContent = taskDetailDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(detailContent);
+        QCOMPARE(item(detailContent, "detailTitle")->property("text").toString(), QString("Launch desktop parity"));
+        QCOMPARE(item(detailContent, "detailSubtaskSummary")->property("text").toString(), QString("0 of 1 complete"));
+        snap(window, "task-details");
+        auto *detailSub0 = item(detailContent, "detailSubtask-0");
+        QVERIFY(detailSub0);
+        QVERIFY(QMetaObject::invokeMethod(detailSub0, "clicked"));
+        QVERIFY(store.task(parityId)->subtasks.first().completed);
+        QTRY_COMPARE(item(detailContent, "detailSubtaskSummary")->property("text").toString(), QString("1 of 1 complete"));
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!taskDetailDialog->property("visible").toBool());
+        QVERIFY(backend.inspectedId().isEmpty());
+
+        // Ctrl+Shift+C opens the Share dialog, validates recipient email, and copies details.
+        auto *shareTaskDialog = window->findChild<QObject *>("shareTaskDialog");
+        QVERIFY(shareTaskDialog);
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(shareTaskDialog->property("opened").toBool());
+        auto *shareContent = shareTaskDialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(shareContent);
+        QVERIFY(item(shareContent, "sharePreview")->property("text").toString().contains("Launch desktop parity"));
+        item(shareContent, "shareEmailField")->setProperty("text", "not-an-email");
+        QVERIFY(QMetaObject::invokeMethod(item(shareContent, "shareSendEmailBtn"), "clicked"));
+        QVERIFY(item(shareContent, "shareEmailProblem")->property("visible").toBool());
+        item(shareContent, "shareEmailField")->setProperty("text", "");
+        snap(window, "share-task");
+        QVERIFY(QMetaObject::invokeMethod(item(shareContent, "shareCopyBtn"), "clicked"));
+        QTRY_VERIFY(!shareTaskDialog->property("visible").toBool());
+        if (QGuiApplication::clipboard())
+            QVERIFY(QGuiApplication::clipboard()->text().contains("Launch desktop parity"));
+
+        // Pinned smart views strip switches between All tasks and pinned views.
+        auto *smartViewStrip = item(window->contentItem(), "smartViewStrip");
+        QVERIFY(smartViewStrip && !smartViewStrip->property("visible").toBool());
+        backend.togglePin("today-focus");
+        QTRY_VERIFY(smartViewStrip->property("visible").toBool());
+        QVERIFY(item(smartViewStrip, "stripView-today-focus"));
+        QVERIFY(QMetaObject::invokeMethod(item(smartViewStrip, "stripView-today-focus"), "clicked"));
+        QCOMPARE(window->property("mode").toInt(), 3);
+        QVERIFY(QMetaObject::invokeMethod(item(smartViewStrip, "stripAllTasks"), "clicked"));
+        QCOMPARE(window->property("mode").toInt(), 0);
+        backend.togglePin("today-focus");
+        QTRY_VERIFY(!smartViewStrip->property("visible").toBool());
+
+        // Cross-quadrant pointer drag moves parityId from Schedule (pane1) to Delegate (pane2).
+        auto *delegatePane = item(window->contentItem(), "pane2");
+        auto *dragPreview = item(window->contentItem(), "dragPreview");
+        auto *grip = item(schedule, "dragGrip");
+        QVERIFY(delegatePane && dragPreview && grip);
+        const QPoint gripPt = grip->mapToScene(QPointF(grip->width() / 2, grip->height() / 2)).toPoint();
+        const QPoint dropPt = delegatePane->mapToScene(QPointF(delegatePane->width() / 2, 48)).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, gripPt);
+        QTest::mouseMove(window, gripPt + QPoint(12, 12));
+        QTest::mouseMove(window, dropPt);
+        QTRY_VERIFY(dragPreview->property("visible").toBool());
+        QVERIFY(delegatePane->property("dropTarget").toBool());
+        snap(window, "matrix-drag");
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, dropPt);
+        QTRY_VERIFY(!dragPreview->property("visible").toBool());
+        QCOMPARE(store.task(parityId)->quadrant(), Quadrant::Delegate);
+
+        // Editor Delete button deletes the task and footer Undo chip restores it.
+        backend.select(parityId);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *editorDelete = editor->findChild<QObject *>("editorDelete");
+        QVERIFY(editorDelete && editorDelete->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(editorDelete, "clicked"));
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        QVERIFY(!store.task(parityId).has_value());
+        auto *noticeUndoBtn = item(window->contentItem(), "noticeUndoBtn");
+        QVERIFY(noticeUndoBtn && noticeUndoBtn->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(noticeUndoBtn, "clicked"));
+        QVERIFY(store.task(parityId).has_value());
+
+        // Live matrix filter (Ctrl+F), summary caption pills, filtered-empty state,
+        // and multi-line paste batch capture in the capture bar.
+        auto *matrixSearch = item(window->contentItem(), "matrixSearch");
+        auto *matrixCaptionActive = item(window->contentItem(), "matrixCaptionActive");
+        auto *matrixFilteredEmpty = item(window->contentItem(), "matrixFilteredEmpty");
+        QVERIFY(matrixSearch && matrixCaptionActive && matrixFilteredEmpty);
+        QCOMPARE(matrixCaptionActive->property("text").toString(), QString("2 active"));
+        QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(matrixSearch->property("activeFocus").toBool());
+        type(window, "parity");
+        QCOMPARE(matrixCaptionActive->property("text").toString(), QString("1 active"));
+        QCOMPARE(item(doFirst, "list")->property("count").toInt(), 0);
+        QCOMPARE(item(delegatePane, "list")->property("count").toInt(), 1);
+        snap(window, "matrix-filtered");
+        type(window, "-nomatch");
+        QTRY_VERIFY(matrixFilteredEmpty->property("visible").toBool());
+        snap(window, "matrix-filtered-empty");
+        QVERIFY(QMetaObject::invokeMethod(item(matrixFilteredEmpty, "clearMatrixSearchBtn"), "clicked"));
+        QTRY_VERIFY(!matrixFilteredEmpty->property("visible").toBool());
+        QCOMPARE(matrixCaptionActive->property("text").toString(), QString("2 active"));
+
+        if (QClipboard *cb = QGuiApplication::clipboard()) {
+            cb->setText("Batch line one !!\nBatch line two *");
+            QTest::keyClick(window, Qt::Key_N);
+            QTRY_VERIFY(capture->property("activeFocus").toBool());
+            QTest::keyClick(window, Qt::Key_V, Qt::ControlModifier);
+            QCOMPARE(store.tasks().size(), 4);
+            QTest::keyClick(window, Qt::Key_Escape);
+        }
+
+        backend.eraseLocalData();
+        QVERIFY(store.tasks().isEmpty());
 
         // The header says whose window this is: the GSD mark and its name,
         // in the brand's pigments for a dark ground while the theme is

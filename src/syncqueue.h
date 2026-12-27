@@ -44,3 +44,11 @@ struct SyncHistoryEntry {
     QJsonObject toJson() const;
     static SyncHistoryEntry fromJson(const QJsonObject &json);
 };
+
+// Totals across all retained sync history runs.
+struct SyncHistoryStats {
+    int totalSyncs = 0;
+    int successful = 0;
+    int pushed = 0;
+    int pulled = 0;
+};

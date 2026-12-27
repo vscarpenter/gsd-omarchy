@@ -153,12 +153,13 @@ void SyncEngine::fence(const QString &owner) {
 }
 
 // Every page of a listing, or a throw: never part of one.
-QList<QJsonObject> SyncEngine::listAll(const QString &cursor, const std::function<void(const TaskListPage &)> &onPage) {
+QList<QJsonObject> SyncEngine::listAll(SyncRemote &remote, const QString &cursor,
+                                         const std::function<void(const TaskListPage &)> &onPage) {
     QList<QJsonObject> all;
     QSet<QString> seen;
     int expectedTotal = -1;
     for (int page = 1;; ++page) {
-        const TaskListPage result = m_remote.listTasks(page, cursor);
+        const TaskListPage result = remote.listTasks(page, cursor);
         if (result.totalItems > maxRemoteTasks)
             throw RemoteListingIncomplete(QStringLiteral("totalItems %1 exceeds cap %2").arg(result.totalItems).arg(maxRemoteTasks));
         if (result.page != page)
@@ -186,6 +187,10 @@ QList<QJsonObject> SyncEngine::listAll(const QString &cursor, const std::functio
     if (all.size() != expectedTotal)
         throw RemoteListingIncomplete(QStringLiteral("listed %1 of %2").arg(all.size()).arg(expectedTotal));
     return all;
+}
+
+QList<QJsonObject> SyncEngine::listAll(const QString &cursor, const std::function<void(const TaskListPage &)> &onPage) {
+    return listAll(m_remote, cursor, onPage);
 }
 
 QHash<QString, SyncEngine::RemoteEntry> SyncEngine::fetchRemoteIndex() {
