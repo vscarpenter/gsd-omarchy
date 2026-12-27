@@ -4,7 +4,7 @@
 
 GSD is an Eisenhower matrix for your tasks on Linux. Every task is urgent or not, and important or not, and that places it in one of four quadrants: Do First, Schedule, Delegate, Eliminate. The window answers one question: what do I work on next?
 
-This is the Linux desktop client for [GSD Task Manager](https://gsdtaskmanager.com/), alongside the web, iOS, Mac and Android apps. It is built the way Omarchy's own apps are: Qt Quick and C++, one window, driven from the keyboard, following the desktop's theme and language.
+This is the Linux desktop client for [GSD Task Manager](https://gsdtaskmanager.com/), alongside the web, iOS, Mac and Android apps. It is built the way Omarchy's own apps are: Qt Quick and C++, one window, driven from the keyboard, following the desktop's theme and language live (English, Arabic with right-to-left layout, Danish, French, German, Japanese, Mexican Spanish and Brazilian Portuguese).
 
 Your tasks stay on this machine, in `~/.local/share/gsd/gsd.sqlite`. There is no account and nothing is sent anywhere.
 
@@ -155,9 +155,30 @@ Sign in with Google, Apple or GitHub, the way you do in the other apps. GSD open
 
 Sync is for the tasks in the usual place. A run with `--data` never signs in and never syncs.
 
+## Command line
+
+Scripts, bar widgets and coding agents can drive GSD without opening a window. Every command takes `--json` and `--data <file>`, writes errors to `stderr`, and exits `0` or `1`; `gsd open [backup.json]` opens the window explicitly:
+
+```bash
+gsd status --json                                  # counts, running timer and Today's top three
+gsd list --quadrant do-first --json                # filter by --quadrant, --tag, --view, --search, --saved
+gsd add "Ship release notes !! #work" --today      # parses capture shorthand, or takes --due / --subtask
+gsd show <id>                                      # full task details, subtasks and blockers
+gsd complete <id>                                  # complete (--undo reopens; spawns next repeat if recurring)
+gsd subtask <id> 1                                 # toggle subtask 1, or --add "Write changelog"
+gsd move <id> schedule                             # move to 1..4 (do-first/schedule/delegate/eliminate) or saved
+gsd timer <id>                                     # toggle, start or stop a task timer
+gsd today add <id>                                 # manage Today's top three (add, remove, clear)
+gsd stats --days 30 --json                         # streaks, completion rate, tracked time and quadrant breakdown
+gsd export backup.json                             # atomic JSON backup (or - for stdout)
+gsd skill install                                  # install the bundled agent skill to ~/.agents/skills/gsd
+```
+
+Task IDs accept unique prefixes as well as full IDs.
+
 ## Status
 
-Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), duplicate, complete, move, delete, undo and redo, Saved items, Today's top three, due-soon escalation, weekly sweep, the review dashboard, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, smart views (including due date ranges), the command palette, import and export, local data erase, sync with the other GSD apps, sync history, and account deletion.
+Working: the matrix, capture with the shared shorthand, the editor (title, note, quadrant, tags, due date and time, repeat, subtasks, blockers, estimate), duplicate, complete, move, delete, undo and redo, Saved items, Today's top three, due-soon escalation, weekly sweep, the review dashboard, the archive, by hand or by itself, and the trash, reminders, their settings and snooze, time tracking, smart views (including due date ranges), the command palette, import and export, local data erase, sync with the other GSD apps, sync history, account deletion, headless CLI and bundled agent skill, and translations in eight languages.
 
 ## Staying in step with the other apps
 

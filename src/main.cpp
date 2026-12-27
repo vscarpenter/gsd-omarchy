@@ -23,6 +23,7 @@
 #include "applink.h"
 #include "backend.h"
 #include "background.h"
+#include "cli.h"
 #include "desktopnotifier.h"
 #include "portalfilepicker.h"
 #include "synccoordinator.h"
@@ -33,10 +34,11 @@
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
-    // `gsd remind` is what the timer runs with the app closed. It shows no
-    // window and may be started before there is a display to show one on,
-    // so it is given none, before Qt goes looking.
+    // `gsd remind` is what the timer runs with the app closed. Headless CLI
+    // commands (`gsd list`, `gsd add`, `gsd status`, `gsd skill`, ...) also
+    // run in the terminal with no window and need no display.
     const bool reminding = argc > 1 && qstrcmp(argv[1], "remind") == 0;
+    const bool headlessCli = !reminding && Cli::isHeadlessCommand(argc, argv);
     // Asking for the version or the help is answered in the terminal, so
     // it needs no display either: a build machine has none.
     bool telling = false;
@@ -44,11 +46,14 @@ int main(int argc, char *argv[]) {
         for (const char *word : {"--version", "-v", "--help", "-h", "--help-all"})
             telling = telling || qstrcmp(argv[i], word) == 0;
     }
-    if (reminding || telling)
+    if (reminding || headlessCli || telling)
         qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
     app.setApplicationName("gsd");
     app.setApplicationVersion(QStringLiteral(GSD_VERSION));
+
+    if (headlessCli)
+        return Cli::run(QCoreApplication::arguments().mid(1));
 
     // Matches the window to gsd.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
@@ -73,6 +78,8 @@ int main(int argc, char *argv[]) {
     arguments.addPositionalArgument("backup", "A GSD backup to import; GSD asks before it changes anything.", "[backup]");
     arguments.addPositionalArgument("remind", "Show the reminders that are due and arm the next, with no window. The timer runs this.",
                                     "[remind]");
+    arguments.addPositionalArgument("command", "Headless commands (need no display): status, list, show, add, complete, subtask, move, save, timer, today, delete, stats, export, skill, help.",
+                                    "[command]");
     arguments.process(app);
 
     // The browser returning from a sign-in opens a gsd:// address, which
@@ -81,6 +88,8 @@ int main(int argc, char *argv[]) {
     // window up there is no sign-in under way to finish, and the app opens
     // as usual.
     QStringList files = arguments.positionalArguments();
+    if (!files.isEmpty() && files.constFirst() == QLatin1String("open"))
+        files.removeFirst();
     if (!files.isEmpty() && files.constFirst().startsWith(QLatin1String("gsd://"))) {
         if (handUrlToRunningApp(files.constFirst()))
             return 0;

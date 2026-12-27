@@ -2,7 +2,13 @@
 Type=Application
 Name=GSD
 Comment=Decide what matters with an Eisenhower matrix
+Comment[ar]=حدّد ما يهمّك باستخدام مصفوفة أيزنهاور
 Comment[da]=Find ud af hvad der betyder noget med en Eisenhower-matrix
+Comment[de]=Mit einer Eisenhower-Matrix entscheiden, was wirklich zählt
+Comment[es_MX]=Decide lo que importa con una matriz de Eisenhower
+Comment[fr]=Décidez de ce qui compte avec une matrice d’Eisenhower
+Comment[ja]=アイゼンハワー・マトリクスで本当に大切なことを見極める
+Comment[pt_BR]=Decida o que importa com uma matriz de Eisenhower
 Exec=gsd %u
 Icon=gsd
 Terminal=false

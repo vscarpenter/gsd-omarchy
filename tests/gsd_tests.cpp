@@ -34,6 +34,7 @@
 #include "background.h"
 #include "backup.h"
 #include "captureparser.h"
+#include "cli.h"
 #include "duedate.h"
 #include "desktopnotifier.h"
 #include "escalation.h"
@@ -6880,6 +6881,107 @@ private slots:
         QVERIFY(store.tasks().isEmpty());
         QVERIFY(!store.sweepReminder().enabled);
         QVERIFY(backend.inspectedTask().isEmpty());
+    }
+
+    void headlessCliDrivesTheStoreAndInstallsTheSkill() {
+        QTemporaryDir dir;
+        const QString dbPath = dir.filePath("cli.sqlite");
+        auto runJson = [&](const QStringList &args, QJsonDocument *docOut = nullptr, QString *errOut = nullptr) -> int {
+            QString outText, errText;
+            QTextStream out(&outText), err(&errText);
+            QStringList full{QStringLiteral("--data"), dbPath, QStringLiteral("--json")};
+            full << args;
+            const int code = Cli::run(full, &out, &err);
+            out.flush();
+            err.flush();
+            if (docOut && code == 0)
+                *docOut = QJsonDocument::fromJson(outText.toUtf8());
+            if (errOut)
+                *errOut = errText;
+            return code;
+        };
+
+        // Add a Q1 task picked for today, with a subtask and due date.
+        QJsonDocument addedDoc;
+        QCOMPARE(runJson({"add", "Prepare release !! #ship https://example.com/rel", "--due", "2020-01-01",
+                          "--subtask", "Tag repo", "--today"},
+                         &addedDoc),
+                 0);
+        const QString taskId = addedDoc.object().value("id").toString();
+        QVERIFY(!taskId.isEmpty());
+        QCOMPARE(addedDoc.object().value("quadrantKey").toString(), QStringLiteral("do-first"));
+        QCOMPARE(addedDoc.object().value("todayRank").toInt(), 1);
+        QVERIFY(addedDoc.object().value("overdue").toBool());
+
+        // Toggle subtask 1 and start timer via prefix ID.
+        const QString prefix = taskId.left(5);
+        QCOMPARE(runJson({"subtask", prefix, "1"}, &addedDoc), 0);
+        QVERIFY(addedDoc.object().value("subtasks").toArray().first().toObject().value("completed").toBool());
+        QCOMPARE(runJson({"timer", prefix}, &addedDoc), 0);
+        QVERIFY(addedDoc.object().value("running").toBool());
+
+        // Status reports active/overdue counts, runningTimer, and todayPicks.
+        QJsonDocument statusDoc;
+        QCOMPARE(runJson({"status"}, &statusDoc), 0);
+        QCOMPARE(statusDoc.object().value("active").toInt(), 1);
+        QCOMPARE(statusDoc.object().value("overdue").toInt(), 1);
+        QCOMPARE(statusDoc.object().value("runningTimer").toObject().value("id").toString(), taskId);
+        QCOMPARE(statusDoc.object().value("todayPicks").toArray().size(), 1);
+
+        // Stop timer (by explicit id and globally), list, show, complete, stats, export, and delete.
+        QCOMPARE(runJson({"timer", "stop", prefix}, &addedDoc), 0);
+        QVERIFY(!addedDoc.object().value("running").toBool());
+        QCOMPARE(runJson({"timer", "start", prefix}, &addedDoc), 0);
+        QVERIFY(addedDoc.object().value("running").toBool());
+        QCOMPARE(runJson({"timer", "stop"}, &addedDoc), 0);
+        QCOMPARE(addedDoc.object().value("stoppedCount").toInt(), 1);
+
+        // Base64Url task IDs starting with '-' are never misparsed as CLI flags.
+        {
+            TaskStore directStore(dbPath);
+            Task hyphen;
+            hyphen.id = QStringLiteral("-hyphen_base64_id");
+            hyphen.title = QStringLiteral("Hyphen ID task");
+            QVERIFY(directStore.add(hyphen).has_value());
+        }
+        QCOMPARE(runJson({"complete", "-hyphen_base64_id"}, &addedDoc), 0);
+        QVERIFY(addedDoc.object().value("task").toObject().value("completed").toBool());
+        QCOMPARE(runJson({"delete", "-hyphen_base64_id"}, &addedDoc), 0);
+
+        QJsonDocument listDoc;
+        QCOMPARE(runJson({"list", "--view", "overdue"}, &listDoc), 0);
+        QCOMPARE(listDoc.array().size(), 1);
+
+        QJsonDocument showDoc;
+        QCOMPARE(runJson({"show", taskId}, &showDoc), 0);
+        QCOMPARE(showDoc.object().value("title").toString(), QStringLiteral("Prepare release"));
+
+        QCOMPARE(runJson({"complete", taskId}, &addedDoc), 0);
+        QVERIFY(addedDoc.object().value("task").toObject().value("completed").toBool());
+
+        QJsonDocument statsDoc;
+        QCOMPARE(runJson({"stats", "--days", "7"}, &statsDoc), 0);
+        QCOMPARE(statsDoc.object().value("completed").toInt(), 1);
+
+        const QString backupFile = dir.filePath("export.json");
+        QCOMPARE(runJson({"export", backupFile}, &addedDoc), 0);
+        QVERIFY(QFileInfo::exists(backupFile));
+
+        QCOMPARE(runJson({"delete", taskId}, &addedDoc), 0);
+        QVERIFY(addedDoc.object().value("deleted").toBool());
+
+        // Errors exit 1 and write to stderr.
+        QString errText;
+        QCOMPARE(runJson({"show", "nonexistent"}, nullptr, &errText), 1);
+        QVERIFY(errText.contains(QStringLiteral("No task found")));
+
+        // `gsd skill install` writes SKILL.md and links it for Claude.
+        const QString agentsRoot = dir.filePath("agents-skills");
+        const QString claudeRoot = dir.filePath("claude-skills");
+        QJsonDocument skillDoc;
+        QCOMPARE(runJson({"skill", "install", "--dir", agentsRoot, "--claude-dir", claudeRoot}, &skillDoc), 0);
+        QVERIFY(QFileInfo::exists(agentsRoot + "/gsd/SKILL.md"));
+        QVERIFY(QFileInfo(claudeRoot + "/gsd").isSymLink());
     }
 
     void themeFallsBack() {
