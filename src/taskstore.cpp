@@ -148,10 +148,61 @@ bool TaskStore::reload() {
     return true;
 }
 
+bool TaskStore::catchUp() {
+    const auto version = dataVersion();
+    if (!m_open || !version)
+        return false;
+    if (*version == m_dataVersion)
+        return true;
+    QHash<QString, QByteArray> before;
+    for (const Task &task : m_tasks)
+        before.insert(task.id, encode(task));
+    if (!load())
+        return false;
+    loadReminderSettings();
+    loadArchiveSettings();
+    loadViews();
+    QStringList touched;
+    for (const Task &task : m_tasks)
+        if (before.take(task.id) != encode(task))
+            touched << task.id;
+    // What is left in there is no longer among the tasks.
+    announceRemote(touched + before.keys());
+    return true;
+}
+
+void TaskStore::watchFile() {
+    const QString path = QSqlDatabase::database(m_connection).databaseName();
+    if (!m_open || path == QLatin1String(":memory:"))
+        return;
+    // One write touches the file several times.
+    m_settle.setSingleShot(true);
+    m_settle.setInterval(80);
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_settle.start(); });
+    connect(&m_settle, &QTimer::timeout, this, &TaskStore::catchUp);
+    m_watcher.addPath(path);
+}
+
+std::optional<qint64> TaskStore::dataVersion() const {
+    QSqlQuery query(QSqlDatabase::database(m_connection));
+    if (!query.exec(QStringLiteral("PRAGMA data_version")) || !query.next())
+        return std::nullopt;
+    return query.value(0).toLongLong();
+}
+
 bool TaskStore::load() {
-    m_tasks.clear();
-    m_trash.clear();
-    m_archive.clear();
+    // Taken first: a write that lands while the tables are read is then
+    // caught up with next time.
+    const auto version = dataVersion();
+    if (!version) {
+        fail(QStringLiteral("Could not read the data file"));
+        return false;
+    }
+    // Kept aside until all of it is read, so a read that fails does not
+    // leave the store looking empty.
+    QList<Task> tasks;
+    QList<DeletedTask> trash;
+    QList<ArchivedTask> archive;
     QSqlQuery query(QSqlDatabase::database(m_connection));
     if (!query.exec(QStringLiteral("SELECT body FROM tasks"))) {
         fail(query.lastError().text());
@@ -161,7 +212,7 @@ bool TaskStore::load() {
         // A row that no longer reads stays in the file, untouched, rather
         // than being dropped: a later version may read it.
         if (const auto task = decode(query.value(0).toByteArray()))
-            m_tasks << *task;
+            tasks << *task;
         else
             qWarning("gsd: skipped a task that could not be read");
     }
@@ -171,15 +222,18 @@ bool TaskStore::load() {
     }
     while (query.next())
         if (const auto task = decode(query.value(0).toByteArray()))
-            m_trash << DeletedTask{*task, QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
+            trash << DeletedTask{*task, QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
     if (!query.exec(QStringLiteral("SELECT body, archived_at FROM archived_tasks"))) {
         fail(query.lastError().text());
         return false;
     }
     while (query.next())
         if (const auto task = decode(query.value(0).toByteArray()))
-            m_archive << ArchivedTask{*task,
-                                      QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
+            archive << ArchivedTask{*task, QDateTime::fromMSecsSinceEpoch(query.value(1).toLongLong(), QTimeZone::UTC)};
+    m_tasks = tasks;
+    m_trash = trash;
+    m_archive = archive;
+    m_dataVersion = *version;
     return true;
 }
 

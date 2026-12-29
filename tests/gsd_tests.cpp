@@ -713,7 +713,7 @@ struct PocketBaseStub {
 // sign-in kept in memory, and a browser that only notes where it was sent.
 struct SyncDesk {
     QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
-    TaskStore store{":memory:", [this] { return clock = clock.addMSecs(1); }};
+    TaskStore store;
     MemoryTokenStore tokens;
     QList<QUrl> opened;
     int cleanRuns = 0;
@@ -722,7 +722,9 @@ struct SyncDesk {
 
     // With `realtime` the coordinator listens to the server's stream too,
     // and asks by itself only rarely, so a test can tell the two apart.
-    explicit SyncDesk(const QString &url, bool realtime = false, int cadenceMs = 60) {
+    // A `file` is one that another run of the app can write to as well.
+    explicit SyncDesk(const QString &url, bool realtime = false, int cadenceMs = 60, const QString &file = ":memory:")
+        : store(file, [this] { return clock = clock.addMSecs(1); }) {
         SyncCoordinator::Options options;
         options.baseUrl = url;
         options.tokens = &tokens;
@@ -5080,6 +5082,149 @@ private slots:
         QVERIFY(timer.elapsed() < 1500);
         QMutexLocker lock(&pocketbase.mutex);
         QVERIFY(pocketbase.server.records.size() < 40);
+    }
+
+    void theSyncSendsWhatAnotherRunWrote() {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("gsd.sqlite");
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        SyncDesk desk(stub.url(), false, 600000, file);
+        desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
+        desk.store.setSyncOwner("user1");
+        Task draft;
+        draft.title = "Made in the window";
+        const QString picked = desk.store.add(draft)->id;
+        draft.title = "Read this later";
+        const QString saved = desk.store.add(draft)->id;
+        desk.sync->start();
+        QTRY_COMPARE(desk.cleanRuns, 1);
+
+        // `gsd add`, `gsd today add` and `gsd move ... saved` with the window
+        // up: each is a store of its own on the same file.
+        QString added;
+        {
+            TaskStore terminal(file, [&] { return desk.clock = desk.clock.addMSecs(1); });
+            draft.title = "Added in the terminal";
+            added = terminal.add(draft)->id;
+            QVERIFY(terminal.setFocus(picked, QStringLiteral("2026-12-24"), 1));
+            QVERIFY(terminal.moveToSaved(saved));
+        }
+        desk.sync->syncNow();
+        QTRY_COMPARE(desk.cleanRuns, 2);
+
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            QVERIFY(pocketbase.server.find(added));
+            QCOMPARE(pocketbase.server.find(picked)->value("focus_rank").toInt(), 1);
+            QVERIFY(!pocketbase.server.find(saved)->value("saved_at").toString().isEmpty());
+        }
+        // And the next start, which takes the file's word, still has them.
+        TaskStore next(file, [&] { return desk.clock; });
+        QCOMPARE(next.tasks().size(), 3);
+        QCOMPARE(next.task(picked)->focusRank, std::optional<int>(1));
+        QVERIFY(next.task(saved)->savedAt.isValid());
+    }
+
+    void aTaskAddedElsewhereDuringASyncIsSent() {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("gsd.sqlite");
+        QString added;
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        SyncDesk desk(stub.url(), false, 600000, file);
+        desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
+        desk.store.setSyncOwner("user1");
+        desk.sync->start();
+        QTRY_COMPARE(desk.cleanRuns, 1);
+
+        // It lands while the run waits for the server's first listing.
+        {
+            QMutexLocker lock(&pocketbase.mutex);
+            pocketbase.server.onList = [&] {
+                if (!added.isEmpty())
+                    return;
+                TaskStore terminal(file, [] { return QDateTime::fromString("2026-12-24T12:30:00.000Z", Qt::ISODateWithMs); });
+                Task draft;
+                draft.title = "Added in the terminal";
+                added = terminal.add(draft)->id;
+            };
+        }
+        desk.sync->syncNow();
+        QTRY_COMPARE(desk.cleanRuns, 2);
+        QMutexLocker lock(&pocketbase.mutex);
+        QVERIFY(!added.isEmpty());
+        QVERIFY(pocketbase.server.find(added));
+    }
+
+    void aFileThatWillNotReadAgainStopsTheSync() {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("gsd.sqlite");
+        PocketBaseStub pocketbase;
+        StubServer stub(pocketbase.handler());
+        SyncDesk desk(stub.url(), false, 600000, file);
+        desk.tokens.save(pocketbase.issue());
+        desk.store.setSetting("sync.session", "1");
+        desk.store.setSyncOwner("user1");
+        desk.sync->start();
+        QTRY_COMPARE(desk.cleanRuns, 1);
+        Task draft;
+        draft.title = "Waits to be sent";
+        const QString waiting = desk.store.add(draft)->id;
+        {
+            QSqlDatabase other = QSqlDatabase::addDatabase("QSQLITE", "breaks-the-file");
+            other.setDatabaseName(file);
+            QVERIFY(other.open());
+            QVERIFY(QSqlQuery(other).exec("ALTER TABLE archived_tasks RENAME TO elsewhere"));
+            other.close();
+        }
+        QSqlDatabase::removeDatabase("breaks-the-file");
+
+        // Tasks it cannot vouch for are not synced, and none of them is lost.
+        desk.sync->syncNow();
+        QTRY_VERIFY(!desk.sync->busy());
+        QCOMPARE(desk.cleanRuns, 1);
+        QCOMPARE(desk.sync->health(), QString("error"));
+        QCOMPARE(desk.store.pendingQueue().size(), 1);
+        QVERIFY(desk.store.task(waiting));
+        QMutexLocker lock(&pocketbase.mutex);
+        QVERIFY(!pocketbase.server.find(waiting));
+    }
+
+    void theWindowShowsWhatAnotherRunWrote() {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("gsd.sqlite");
+        QDateTime clock = QDateTime::fromString("2026-12-24T12:00:00.000Z", Qt::ISODateWithMs);
+        auto tick = [&] { return clock = clock.addMSecs(1); };
+        TaskStore store(file, tick);
+        Backend backend(&store);
+        QCOMPARE(backend.capture("Write the report"), QString());
+        QCOMPARE(backend.capture("Water the plants"), QString());
+        const QString report = store.tasks().at(0).id;
+        const QString plants = store.tasks().at(1).id;
+        backend.toggleCompleted(plants);
+        backend.moveToQuadrant(report, 1);
+
+        QString added;
+        {
+            TaskStore terminal(file, tick);
+            Task draft;
+            draft.title = "Added in the terminal";
+            added = terminal.add(draft)->id;
+            QVERIFY(terminal.setCompleted(report, true));
+        }
+        QTRY_VERIFY(store.task(added));
+        QVERIFY(store.task(report)->completed);
+
+        // An undo step that remembers the report as it was would open it
+        // again, so it is gone. The one for the plants still works.
+        while (backend.canUndo())
+            backend.undo();
+        QVERIFY(store.task(report)->completed);
+        QVERIFY(store.task(added));
+        QVERIFY(!store.task(plants));
     }
 
     void aStreamIsReadAnEventAtATime() {

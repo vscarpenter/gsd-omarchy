@@ -160,11 +160,23 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
         return;
 
     // The sync's thread reaches the store here, on the store's own thread,
-    // and waits for the answer.
+    // and waits for the answer. A `gsd` command may write to the file at any
+    // point in a run, so the store catches up before each step. The queue is
+    // read from the file, and a queued task missing here reads as deleted.
     StoreGate gate = [this](const std::function<void(TaskStore &)> &work) {
         if (m_closing)
             throw StaleSyncSession();
-        QMetaObject::invokeMethod(this, [&] { work(*m_store); }, Qt::BlockingQueuedConnection);
+        bool current = false;
+        QMetaObject::invokeMethod(
+            this,
+            [&] {
+                current = m_store->catchUp();
+                if (current)
+                    work(*m_store);
+            },
+            Qt::BlockingQueuedConnection);
+        if (!current)
+            throw SyncError(QStringLiteral("The data file could not be read"));
     };
     m_worker = new SyncWorker(m_options.baseUrl, m_options.tokens, &m_session, std::move(gate), m_options.clock,
                               m_options.throttleMs);

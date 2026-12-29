@@ -91,6 +91,7 @@ Backend::Backend(TaskStore *store, FilePicker *picker, Notifier *notifier, WakeT
         emit dashboardChanged();
         emit inspectedTaskChanged();
     });
+    m_store->watchFile();
     m_today = m_store->today();
     refresh();
 
