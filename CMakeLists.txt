@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # The one place the version is written: the binary says it for `gsd
 # --version`, and a release is tagged v<this>.
-project(gsd VERSION 0.2.0 LANGUAGES CXX)
+project(gsd VERSION 0.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
