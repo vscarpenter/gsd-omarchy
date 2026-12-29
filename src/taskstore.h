@@ -1,10 +1,12 @@
 #pragma once
 
 #include <QDateTime>
+#include <QFileSystemWatcher>
 #include <QList>
 #include <QObject>
 #include <QString>
 #include <QTimeZone>
+#include <QTimer>
 #include <functional>
 #include <optional>
 
@@ -130,6 +132,13 @@ public:
     // Reads everything from the file again, for what another run of the
     // app wrote there meanwhile.
     bool reload();
+    // Reads it again only when another run, such as a `gsd` command, wrote
+    // to it since the last read, and says which tasks that changed. False
+    // when it could not be read: what is held here is then out of date.
+    bool catchUp();
+    // Catches up by itself whenever the file changes, for as long as the
+    // window is open.
+    void watchFile();
 
     // How this device reminds. A task added or changed with no offset of
     // its own is written with the default from here.
@@ -241,6 +250,7 @@ private:
     bool run(const QString &sql, const QVariantList &values = {});
     bool migrate();
     bool load();
+    std::optional<qint64> dataVersion() const;
     bool write(const Task &task);
     // Runs the body in one transaction, or inside the one already open.
     bool atomically(const std::function<bool()> &body);
@@ -265,6 +275,10 @@ private:
     void storeViews();
     QTimeZone m_zone{QTimeZone::LocalTime};
     bool m_open = false;
+    // SQLite's count of what other connections wrote, as of the last read.
+    qint64 m_dataVersion = 0;
+    QFileSystemWatcher m_watcher;
+    QTimer m_settle;
     QString m_error;
     QList<Task> m_tasks;
     QList<ArchivedTask> m_archive;
