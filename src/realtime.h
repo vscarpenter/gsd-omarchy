@@ -3,6 +3,7 @@
 #include <QDateTime>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -10,7 +11,6 @@
 #include <functional>
 #include <optional>
 
-class QNetworkReply;
 class TaskStore;
 
 // One event of a server-sent stream.
@@ -70,6 +70,8 @@ public:
 
     void start();
     void stop();
+    void setCollection(const QString &collection) { m_collection = collection; }
+    QString collection() const { return m_collection; }
     // A stream is open or being opened.
     bool running() const { return m_stream != nullptr; }
     bool isSubscribed() const { return m_subscribed; }
@@ -88,6 +90,7 @@ private:
     void fail();
 
     QString m_baseUrl;
+    QString m_collection = QStringLiteral("tasks");
     std::function<QString()> m_token;
     QNetworkAccessManager m_network;
     QPointer<QNetworkReply> m_stream;

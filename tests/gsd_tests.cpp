@@ -59,6 +59,9 @@
 #include "taskstore.h"
 #include "theme.h"
 #include "tokenstore.h"
+#include "e2eecrypto.h"
+#include "e2eekeystore.h"
+#include "e2eevault.h"
 #include "translator.h"
 #include "waketimer.h"
 #include "wire.h"
@@ -5407,7 +5410,8 @@ private slots:
         QCOMPARE(first[1].authorization, token.toUtf8());
         QCOMPARE(first[1].json().value("clientId").toString(), QString("stream-1"));
         QCOMPARE(first[1].json().value("subscriptions").toArray(), QJsonArray{"tasks"});
-        QCOMPARE(first[2].path, QString("/api/collections/tasks/records"));
+        QCOMPARE(first[2].path, QString("/api/gsd/e2ee/vault"));
+        QCOMPARE(first[3].path, QString("/api/collections/tasks/records"));
 
         // A task made on the phone is here the moment the server says so,
         // with no listing asked for, and the window is told.
@@ -8711,6 +8715,427 @@ private slots:
 
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
+    }
+
+    void e2eeCryptoCorpus() {
+        const QJsonObject corpus = readCatalog(QFINDTESTDATA("fixtures/cross-platform/e2ee-crypto-corpus.json"));
+        QVERIFY(!corpus.isEmpty());
+
+        // 1. encodeLP vector
+        const QJsonObject lpVec = corpus.value("encodeLPVector").toObject();
+        QStringList fields;
+        for (const QJsonValue &v : lpVec.value("fields").toArray())
+            fields << v.toString();
+        QCOMPARE(E2eeCrypto::encodeBase64Url(E2eeCrypto::encodeLP(fields)), lpVec.value("expectedBase64Url").toString());
+
+        // 2. padding vectors + strict zero trailing byte check
+        for (const QJsonValue &val : corpus.value("paddingVectors").toArray()) {
+            const QJsonObject pv = val.toObject();
+            const int expectedBucket = pv.value("expectedBucketBytes").toInt();
+            const QByteArray plain = pv.contains("plaintextUtf8")
+                                         ? pv.value("plaintextUtf8").toString().toUtf8()
+                                         : QByteArray(pv.value("plaintextBytesLength").toInt(), 'a');
+            const QByteArray padded = E2eeCrypto::padPlaintext(plain);
+            QCOMPARE(static_cast<int>(padded.size()), expectedBucket);
+            if (pv.contains("expectedPaddedBase64Url"))
+                QCOMPARE(E2eeCrypto::encodeBase64Url(padded), pv.value("expectedPaddedBase64Url").toString());
+            QCOMPARE(E2eeCrypto::unpadPlaintext(padded), plain);
+            if (padded.size() > 4 + plain.size()) {
+                QByteArray mutated = padded;
+                mutated[mutated.size() - 1] = 1;
+                QVERIFY_THROWS_EXCEPTION(E2eeDecryptError, E2eeCrypto::unpadPlaintext(mutated));
+            }
+        }
+
+        // 3. recovery key vector + aliases + invalid cases
+        const QJsonObject rkVec = corpus.value("recoveryKeyVector").toObject();
+        const QByteArray rawRec = E2eeCrypto::decodeBase64Url(rkVec.value("rawKeyBase64Url").toString());
+        const QString formattedRec = rkVec.value("formatted").toString();
+        QCOMPARE(E2eeCrypto::formatRecoveryKey(rawRec), formattedRec);
+        QCOMPARE(E2eeCrypto::parseRecoveryKey(formattedRec), rawRec);
+        for (const QJsonValue &alias : rkVec.value("normalizedAliases").toArray())
+            QCOMPARE(E2eeCrypto::parseRecoveryKey(alias.toString()), rawRec);
+        for (const QJsonValue &bad : rkVec.value("invalidCases").toArray())
+            QVERIFY_THROWS_EXCEPTION(E2eeInvalidRecoveryKeyError, E2eeCrypto::parseRecoveryKey(bad.toString()));
+
+        // 4. vault vector: NFC/NFD PBKDF2, recovery KEK, wrap/unwrap, AAD tamper, all 4 vaultAuthProofs
+        const QJsonObject vv = corpus.value("vaultVector").toObject();
+        const QString userId = vv.value("userId").toString();
+        const QString vaultUuid = vv.value("vaultUuid").toString();
+        const QByteArray dek1 = E2eeCrypto::decodeBase64Url(vv.value("dek1Base64Url").toString());
+        const QByteArray dek2 = E2eeCrypto::decodeBase64Url(vv.value("dek2Base64Url").toString());
+        const QString kdf = vv.value("kdf").toString();
+        const int iterations = vv.value("iterations").toInt();
+        const QString kdfSaltB64 = vv.value("kdfSaltBase64Url").toString();
+        const QString recSaltB64 = vv.value("recoverySaltBase64Url").toString();
+        const QByteArray kdfSalt = E2eeCrypto::decodeBase64Url(kdfSaltB64);
+        const QByteArray recSalt = E2eeCrypto::decodeBase64Url(recSaltB64);
+        const QByteArray authSalt1 = E2eeCrypto::decodeBase64Url(vv.value("vaultAuthSalt1Base64Url").toString());
+        const QByteArray authSalt2 = E2eeCrypto::decodeBase64Url(vv.value("vaultAuthSalt2Base64Url").toString());
+
+        const QByteArray kekNfc = E2eeCrypto::derivePassphraseKek(vv.value("passphraseNfc").toString(), kdfSalt, iterations);
+        const QByteArray kekNfd = E2eeCrypto::derivePassphraseKek(vv.value("passphraseNfd").toString(), kdfSalt, iterations);
+        QCOMPARE(E2eeCrypto::encodeBase64Url(kekNfc), vv.value("expectedPassphraseKekBase64Url").toString());
+        QCOMPARE(kekNfd, kekNfc);
+
+        const QByteArray recKek = E2eeCrypto::deriveRecoveryKek(rawRec, recSalt, userId, vaultUuid);
+        QCOMPARE(E2eeCrypto::encodeBase64Url(recKek), vv.value("expectedRecoveryKekBase64Url").toString());
+
+        const QByteArray passAad = E2eeCrypto::buildPassphraseWrapAad(userId, vaultUuid, 1, 1, kdf, iterations, kdfSaltB64);
+        const QByteArray recAad = E2eeCrypto::buildRecoveryWrapAad(userId, vaultUuid, 1, 1, recSaltB64);
+        QCOMPARE(E2eeCrypto::encodeBase64Url(passAad), vv.value("expectedPassphraseWrapAadBase64Url").toString());
+        QCOMPARE(E2eeCrypto::encodeBase64Url(recAad), vv.value("expectedRecoveryWrapAadBase64Url").toString());
+
+        const QByteArray ivPass = E2eeCrypto::decodeBase64Url(vv.value("wrapIvPassphraseBase64Url").toString());
+        const QByteArray ivRec = E2eeCrypto::decodeBase64Url(vv.value("wrapIvRecoveryBase64Url").toString());
+        const QString wrappedPass = E2eeCrypto::wrapDek(dek1, kekNfc, passAad, ivPass);
+        const QString wrappedRec = E2eeCrypto::wrapDek(dek1, recKek, recAad, ivRec);
+        QCOMPARE(wrappedPass, vv.value("expectedWrappedDekPassphrase").toString());
+        QCOMPARE(wrappedRec, vv.value("expectedWrappedDekRecovery").toString());
+        QCOMPARE(E2eeCrypto::unwrapDek(wrappedPass, kekNfc, passAad), dek1);
+        QCOMPARE(E2eeCrypto::unwrapDek(wrappedRec, recKek, recAad), dek1);
+
+        const QByteArray badAad = E2eeCrypto::buildPassphraseWrapAad(userId, vaultUuid, 2, 1, kdf, iterations, kdfSaltB64);
+        QVERIFY_THROWS_EXCEPTION(E2eeDecryptError, E2eeCrypto::unwrapDek(wrappedPass, kekNfc, badAad));
+
+        const QJsonObject proofs = vv.value("vaultAuthProofs").toObject();
+        const auto p11 = E2eeCrypto::deriveVaultAuthProof(dek1, authSalt1, userId, vaultUuid, 1, 1);
+        QCOMPARE(p11.proofBase64Url, proofs.value("kv1_vv1").toObject().value("proofBase64Url").toString());
+        QCOMPARE(p11.hashHex, proofs.value("kv1_vv1").toObject().value("hashHex").toString());
+
+        const auto p12 = E2eeCrypto::deriveVaultAuthProof(dek1, authSalt1, userId, vaultUuid, 1, 2);
+        QCOMPARE(p12.proofBase64Url, proofs.value("kv1_vv2").toObject().value("proofBase64Url").toString());
+        QCOMPARE(p12.hashHex, proofs.value("kv1_vv2").toObject().value("hashHex").toString());
+
+        const auto p22 = E2eeCrypto::deriveVaultAuthProof(dek2, authSalt2, userId, vaultUuid, 2, 2);
+        QCOMPARE(p22.proofBase64Url, proofs.value("kv2_vv2_pending_or_fastpath").toObject().value("proofBase64Url").toString());
+        QCOMPARE(p22.hashHex, proofs.value("kv2_vv2_pending_or_fastpath").toObject().value("hashHex").toString());
+
+        const auto p23 = E2eeCrypto::deriveVaultAuthProof(dek2, authSalt2, userId, vaultUuid, 2, 3);
+        QCOMPARE(p23.proofBase64Url, proofs.value("kv2_vv3_post_finalize").toObject().value("proofBase64Url").toString());
+        QCOMPARE(p23.hashHex, proofs.value("kv2_vv3_post_finalize").toObject().value("hashHex").toString());
+
+        // 5. all task vectors decrypt + deterministic re-encrypt + AAD transplant attacks
+        for (const QJsonValue &tvVal : corpus.value("taskVectors").toArray()) {
+            const QJsonObject tv = tvVal.toObject();
+            const QByteArray dek = tv.value("dekRef").toString() == QLatin1String("dek2") ? dek2 : dek1;
+            const QJsonObject m = tv.value("meta").toObject();
+            const TaskAadMeta meta{m.value("owner").toString(), m.value("taskId").toString(),
+                                   m.value("clientUpdatedAt").toString(), m.value("encVersion").toInt(),
+                                   m.value("keyVersion").toInt()};
+            QCOMPARE(E2eeCrypto::encodeBase64Url(E2eeCrypto::buildTaskAad(meta)),
+                     tv.value("expectedAadBase64Url").toString());
+            const QString expectedCt = tv.value("expectedCiphertext").toString();
+
+            const QByteArray plainBytes = E2eeCrypto::decryptTaskPayload(dek, meta, expectedCt);
+            QCOMPARE(QJsonDocument::fromJson(plainBytes).object(), tv.value("payload").toObject());
+
+            const QByteArray rSalt = E2eeCrypto::decodeBase64Url(tv.value("recordSaltBase64Url").toString());
+            const QByteArray iv = E2eeCrypto::decodeBase64Url(tv.value("ivBase64Url").toString());
+            QCOMPARE(E2eeCrypto::encryptTaskPayload(dek, meta, plainBytes, rSalt, iv), expectedCt);
+
+            TaskAadMeta swapped = meta;
+            swapped.taskId += QStringLiteral("_tampered");
+            QVERIFY_THROWS_EXCEPTION(E2eeDecryptError, E2eeCrypto::decryptTaskPayload(dek, swapped, expectedCt));
+        }
+
+        // 6. KDF bounds fail closed
+        QVERIFY_THROWS_EXCEPTION(E2eeUnsupportedKdfError, E2eeCrypto::validateKdfParams(QStringLiteral("argon2id"), 600000));
+        QVERIFY_THROWS_EXCEPTION(E2eeUnsupportedKdfError, E2eeCrypto::validateKdfParams(QStringLiteral("pbkdf2-sha256"), 599999));
+        QVERIFY_THROWS_EXCEPTION(E2eeUnsupportedKdfError, E2eeCrypto::validateKdfParams(QStringLiteral("pbkdf2-sha256"), 5000001));
+    }
+
+    void e2eeSyncAndVaultLifecycle() {
+        struct FakeE2eeRemote : SyncRemote {
+            QJsonObject status{{QStringLiteral("hasVault"), false},
+                               {QStringLiteral("enrollEnabled"), true},
+                               {QStringLiteral("accountMode"), QStringLiteral("legacy_opt_in")}};
+            QHash<QString, QJsonObject> plaintext;
+            QHash<QString, QJsonObject> encrypted;
+            QHash<QString, QJsonObject> staging;
+            int nextId = 1;
+            bool force401 = false;
+
+            TaskListPage listTasks(int, const QString &) override {
+                return {1, 1, static_cast<int>(plaintext.size()), plaintext.values()};
+            }
+            QJsonObject createTask(const QJsonObject &wire) override {
+                QJsonObject r = wire;
+                r["id"] = QStringLiteral("pt_%1").arg(nextId++);
+                plaintext.insert(r["id"].toString(), r);
+                return r;
+            }
+            void updateTaskGuarded(const QString &, const QString &, const QJsonObject &) override {}
+            void deleteTaskGuarded(const QString &, const QString &) override {}
+            void confirmIdentity(const QString &) override {}
+            void deleteAccountViaRoute() override {}
+            void deleteTaskDirect(const QString &) override {}
+            void deleteUserRecord(const QString &) override {}
+
+            QJsonObject fetchVaultStatus() override {
+                if (force401)
+                    throw Unauthorized(401);
+                return status;
+            }
+            QJsonObject createVault(const QJsonObject &req) override {
+                QJsonObject v = req;
+                v["id"] = QStringLiteral("v1");
+                v["user"] = QStringLiteral("u1");
+                v["state"] = plaintext.isEmpty() ? QStringLiteral("active") : QStringLiteral("migrating");
+                v["vault_version"] = 1;
+                v["key_version"] = 1;
+                v["passphrase_version"] = 1;
+                v["recovery_version"] = 1;
+                status["hasVault"] = true;
+                status["vault"] = v;
+                return v;
+            }
+            QJsonObject patchVault(const QJsonObject &req) override {
+                QJsonObject cur = status.value("vault").toObject();
+                if (req.value("expected_vault_version").toInt() != cur.value("vault_version").toInt())
+                    throw VaultConflict(QStringLiteral("vault_version_mismatch"));
+                if (E2eeCrypto::sha256Hex(req.value("auth_proof").toString().toUtf8())
+                    != cur.value("vault_auth_hash").toString()) {
+                    throw SyncError(QStringLiteral("auth_proof_mismatch"));
+                }
+                cur["vault_version"] = cur.value("vault_version").toInt() + 1;
+                if (req.contains("wrapped_dek_passphrase")) {
+                    cur["passphrase_version"] = cur.value("passphrase_version").toInt() + 1;
+                    cur["kdf_salt"] = req.value("kdf_salt");
+                    cur["wrapped_dek_passphrase"] = req.value("wrapped_dek_passphrase");
+                }
+                if (req.contains("wrapped_dek_recovery")) {
+                    cur["recovery_version"] = cur.value("recovery_version").toInt() + 1;
+                    cur["recovery_salt"] = req.value("recovery_salt");
+                    cur["wrapped_dek_recovery"] = req.value("wrapped_dek_recovery");
+                }
+                cur["vault_auth_hash"] = req.value("next_auth_hash");
+                status["vault"] = cur;
+                return cur;
+            }
+            QJsonObject resetVault(const QJsonObject &req) override {
+                if (req.value("confirm").toString() != QLatin1String("RESET_VAULT"))
+                    throw SyncError(QStringLiteral("bad_reset_confirm"));
+                encrypted.clear();
+                staging.clear();
+                QJsonObject v = req.value("vault").toObject();
+                v["id"] = QStringLiteral("v_reset");
+                v["user"] = QStringLiteral("u1");
+                v["state"] = QStringLiteral("active");
+                v["vault_version"] = 1;
+                v["key_version"] = 1;
+                v["passphrase_version"] = 1;
+                v["recovery_version"] = 1;
+                status["hasVault"] = true;
+                status["vault"] = v;
+                return v;
+            }
+            TaskListPage fetchMigrationSource(int, int) override {
+                return {1, 1, static_cast<int>(plaintext.size()), plaintext.values()};
+            }
+            void uploadMigrationBatch(const QJsonObject &req) override {
+                for (const QJsonValue &val : req.value("items").toArray()) {
+                    QJsonObject row = val.toObject();
+                    const QString id = QStringLiteral("enc_%1").arg(nextId++);
+                    row["id"] = id;
+                    row["owner"] = QStringLiteral("u1");
+                    row["created"] = QStringLiteral("2026-12-31 12:00:00.000Z");
+                    row["updated"] = QStringLiteral("2026-12-31 12:00:00.000Z");
+                    encrypted.insert(id, row);
+                }
+            }
+            QJsonObject finalizeMigration() override {
+                const int count = static_cast<int>(plaintext.size());
+                plaintext.clear();
+                QJsonObject v = status.value("vault").toObject();
+                v["state"] = QStringLiteral("active");
+                status["vault"] = v;
+                return {{QStringLiteral("migratedCount"), count}, {QStringLiteral("vault"), v}};
+            }
+            void abortMigration() override {
+                encrypted.clear();
+                status["hasVault"] = false;
+                status.remove("vault");
+            }
+            QJsonObject startRotation(const QJsonObject &req) override {
+                QJsonObject cur = status.value("vault").toObject();
+                if (E2eeCrypto::sha256Hex(req.value("auth_proof").toString().toUtf8())
+                    != cur.value("vault_auth_hash").toString()) {
+                    throw SyncError(QStringLiteral("rotation_start_proof_mismatch"));
+                }
+                staging.clear();
+                cur["state"] = QStringLiteral("rotating");
+                cur["vault_version"] = cur.value("vault_version").toInt() + 1;
+                cur["vault_auth_hash"] = req.value("next_auth_hash");
+                for (const char *k : {"pending_key_version", "pending_passphrase_version", "pending_recovery_version",
+                                      "pending_kdf", "pending_kdf_params", "pending_kdf_salt", "pending_recovery_salt",
+                                      "pending_vault_auth_salt", "pending_wrapped_dek_passphrase",
+                                      "pending_wrapped_dek_recovery", "pending_vault_auth_hash"}) {
+                    cur[QLatin1String(k)] = req.value(QLatin1String(k));
+                }
+                status["vault"] = cur;
+                return {{QStringLiteral("state"), QStringLiteral("rotating")},
+                        {QStringLiteral("remaining"), static_cast<int>(encrypted.size())},
+                        {QStringLiteral("vault"), cur}};
+            }
+            QJsonObject fetchRotationSource(int perPage) override {
+                QJsonArray out;
+                for (const QJsonObject &row : encrypted) {
+                    if (!staging.contains(row.value("task_id").toString()) && out.size() < perPage)
+                        out << row;
+                }
+                return {{QStringLiteral("remaining"), static_cast<int>(out.size())}, {QStringLiteral("items"), out}};
+            }
+            void uploadRotationBatch(const QJsonObject &req) override {
+                for (const QJsonValue &val : req.value("items").toArray()) {
+                    const QJsonObject item = val.toObject();
+                    staging.insert(item.value("task_id").toString(), item);
+                }
+            }
+            QJsonObject finalizeRotation(const QJsonObject &req) override {
+                QJsonObject cur = status.value("vault").toObject();
+                if (E2eeCrypto::sha256Hex(req.value("pending_auth_proof").toString().toUtf8())
+                    != cur.value("pending_vault_auth_hash").toString()) {
+                    throw SyncError(QStringLiteral("rotation_finalize_proof_mismatch"));
+                }
+                for (auto it = encrypted.begin(); it != encrypted.end(); ++it) {
+                    const QJsonObject st = staging.value(it->value("task_id").toString());
+                    (*it)["key_version"] = st.value("key_version");
+                    (*it)["ciphertext"] = st.value("ciphertext");
+                }
+                staging.clear();
+                cur["state"] = QStringLiteral("active");
+                cur["vault_version"] = cur.value("vault_version").toInt() + 1;
+                cur["key_version"] = cur.value("pending_key_version");
+                cur["passphrase_version"] = cur.value("pending_passphrase_version");
+                cur["recovery_version"] = cur.value("pending_recovery_version");
+                cur["kdf"] = cur.value("pending_kdf");
+                cur["kdf_params"] = cur.value("pending_kdf_params");
+                cur["kdf_salt"] = cur.value("pending_kdf_salt");
+                cur["recovery_salt"] = cur.value("pending_recovery_salt");
+                cur["vault_auth_salt"] = cur.value("pending_vault_auth_salt");
+                cur["wrapped_dek_passphrase"] = cur.value("pending_wrapped_dek_passphrase");
+                cur["wrapped_dek_recovery"] = cur.value("pending_wrapped_dek_recovery");
+                cur["vault_auth_hash"] = req.value("next_new_auth_hash");
+                status["vault"] = cur;
+                return cur;
+            }
+            QJsonObject abortRotation(const QJsonObject &req) override {
+                QJsonObject cur = status.value("vault").toObject();
+                staging.clear();
+                cur["state"] = QStringLiteral("active");
+                cur["vault_version"] = cur.value("vault_version").toInt() + 1;
+                cur["vault_auth_hash"] = req.value("next_auth_hash");
+                status["vault"] = cur;
+                return cur;
+            }
+            QString revokeOtherSessions() override { return QStringLiteral("refreshed-jwt"); }
+            TaskListPage listEncryptedTasks(int, const QString &) override {
+                return {1, 1, static_cast<int>(encrypted.size()), encrypted.values()};
+            }
+            QJsonObject createEncryptedTask(const QJsonObject &wire) override {
+                QJsonObject r = wire;
+                r["id"] = QStringLiteral("enc_%1").arg(nextId++);
+                r["created"] = QStringLiteral("2026-12-31 12:00:00.000Z");
+                r["updated"] = QStringLiteral("2026-12-31 12:00:00.000Z");
+                encrypted.insert(r["id"].toString(), r);
+                return r;
+            }
+            void updateEncryptedTaskGuarded(const QString &recordId, const QString &expectedVersion,
+                                            const QJsonObject &wire) override {
+                QJsonObject existing = encrypted.value(recordId);
+                if (existing.value("client_updated_at").toString() != expectedVersion)
+                    throw VersionConflict();
+                if (wire.value("client_updated_at").toString() == expectedVersion)
+                    throw SyncError(QStringLiteral("equal_version_not_bumped"));
+                existing["client_updated_at"] = wire.value("client_updated_at");
+                existing["ciphertext"] = wire.value("ciphertext");
+                existing["key_version"] = wire.value("key_version");
+                existing["updated"] = QStringLiteral("2026-12-31 12:05:00.000Z");
+                encrypted.insert(recordId, existing);
+            }
+            void deleteEncryptedTaskGuarded(const QString &recordId, const QString &expectedVersion) override {
+                if (encrypted.value(recordId).value("client_updated_at").toString() != expectedVersion)
+                    throw VersionConflict();
+                encrypted.remove(recordId);
+            }
+            void eraseAllEncryptedTasks() override { encrypted.clear(); }
+        };
+
+        const QDateTime now = QDateTime::fromString(QStringLiteral("2026-12-31T12:00:00.000Z"), Qt::ISODateWithMs);
+        TaskStore store(QStringLiteral(":memory:"), [&] { return now; });
+        FakeE2eeRemote remote;
+        MemoryE2eeKeyStore keyStore;
+        StoreGate gate = [&](const std::function<void(TaskStore &)> &work) { work(store); };
+
+        // Seed 1 plaintext server task before migration
+        Task seed;
+        seed.id = QStringLiteral("task_e2ee_mig_1");
+        seed.title = QStringLiteral("Encrypted Linux task");
+        seed.urgent = true;
+        seed.important = true;
+        seed.createdAt = now.addSecs(-60);
+        seed.updatedAt = now;
+        remote.createTask(WireMapper::push(seed, QStringLiteral("other-dev"), QStringLiteral("u1"), 15));
+
+        QString renewedToken;
+        E2eeVaultManager mgr(remote, keyStore, gate, [&] { return now; },
+                             [] { return QStringLiteral("u1"); },
+                             [&](const QString &tok) { renewedToken = tok; });
+
+        // 1. Enable & Migrate
+        const auto enabled = mgr.enableAndMigrate(QStringLiteral("correct-horse-battery-staple"));
+        QCOMPARE(enabled.vault.value("state").toString(), QStringLiteral("active"));
+        QVERIFY(enabled.recoveryKey.startsWith(QLatin1String("GSD1-")));
+        QVERIFY(remote.plaintext.isEmpty());
+        QCOMPARE(remote.encrypted.size(), 1);
+
+        // 2. Pull encrypted task, then push equal-timestamp edit -> must bump +1ms before encrypting
+        E2eeSyncContext ctx{&keyStore, {}};
+        SyncEngine engine(remote, gate, [&] { return now; }, [] { return QStringLiteral("u1"); }, 0, &ctx);
+        const SyncResult pullRes = engine.run(true);
+        QVERIFY(pullRes.clean());
+        QCOMPARE(pullRes.pulled, 1);
+        QCOMPARE(store.task(seed.id)->title, QStringLiteral("Encrypted Linux task"));
+        QVERIFY(!store.encryptedSyncCursor().isEmpty());
+        QVERIFY(store.syncCursor().isEmpty());
+
+        Task edited = *store.task(seed.id);
+        edited.title = QStringLiteral("Updated Encrypted Task");
+        store.update(edited);
+        const SyncResult pushRes = engine.run(true);
+        QVERIFY(pushRes.clean());
+        QCOMPARE(pushRes.pushed, 1);
+        const QJsonObject updatedRec = remote.encrypted.values().first();
+        QCOMPARE(updatedRec.value("client_updated_at").toString(), QStringLiteral("2026-12-31T12:00:00.001Z"));
+        const QJsonObject dec = E2eeWireMapper::decrypt(updatedRec, keyStore.load(QStringLiteral("u1"))->dekBytes());
+        QCOMPARE(dec.value("title").toString(), QStringLiteral("Updated Encrypted Task"));
+
+        // 3. Locked vault pauses sync with clean() == false
+        keyStore.clear();
+        const SyncResult lockedRes = engine.run(true);
+        QVERIFY(lockedRes.paused);
+        QVERIFY(!lockedRes.clean());
+        QCOMPARE(lockedRes.e2eeState, QStringLiteral("locked"));
+
+        // 4. Unlock via recovery key, then rotate DEK (1 -> 2) with revokeOtherSessions
+        mgr.unlock({}, enabled.recoveryKey);
+        const auto rotated = mgr.rotateDek(QStringLiteral("rotated-passphrase-1234"), true);
+        QCOMPARE(rotated.vault.value("key_version").toInt(), 2);
+        QCOMPARE(renewedToken, QStringLiteral("refreshed-jwt"));
+        QCOMPARE(remote.encrypted.values().first().value("key_version").toInt(), 2);
+
+        // 5. 401 wipes DEK while preserving TOFU pin
+        remote.force401 = true;
+        const SyncResult authRes = engine.run(true);
+        QVERIFY(authRes.sessionRefused);
+        QVERIFY(!keyStore.load(QStringLiteral("u1")).has_value());
+        QVERIFY(!store.e2eePinJson().isEmpty());
+
+        // 6. eraseAllData clears both e2ee.pin and e2ee.cursor
+        QVERIFY(store.eraseAllData());
+        QVERIFY(store.e2eePinJson().isEmpty());
+        QVERIFY(store.encryptedSyncCursor().isEmpty());
     }
 };
 

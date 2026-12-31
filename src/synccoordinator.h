@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accountdeleter.h"
+#include "e2eevault.h"
 #include "realtime.h"
 #include "syncauth.h"
 #include "syncengine.h"
@@ -20,6 +21,8 @@ enum class SignOutEverywhereOutcome { AllEnded, LocalOnly, Failed };
 
 Q_DECLARE_METATYPE(SyncResult)
 Q_DECLARE_METATYPE(SignOutEverywhereOutcome)
+Q_DECLARE_METATYPE(E2eeStatus)
+Q_DECLARE_METATYPE(E2eeProgress)
 
 // What the sync does on a thread of its own, since each of its steps waits
 // on the network or the keyring. One thing at a time: what is asked for
@@ -28,8 +31,8 @@ class SyncWorker : public QObject {
     Q_OBJECT
 
 public:
-    SyncWorker(const QString &baseUrl, TokenStore *tokens, SyncSession *session, StoreGate gate,
-               std::function<QDateTime()> clock, int throttleMs);
+    SyncWorker(const QString &baseUrl, TokenStore *tokens, E2eeKeyStore *e2eeKeys, DeviceOwnerAuth *deviceAuth,
+               SyncSession *session, StoreGate gate, std::function<QDateTime()> clock, int throttleMs);
 
 public slots:
     void load();
@@ -40,6 +43,19 @@ public slots:
     void deleteAccount(bool eraseLocal);
     void revokeSessions();
     void forget();
+    void e2eeRefresh();
+    void e2eeEnable(const QString &passphrase);
+    void e2eeResumeMigration(const QString &passphrase, const QString &recoveryKey);
+    void e2eeAbortMigration();
+    void e2eeUnlock(const QString &passphrase, const QString &recoveryKey);
+    void e2eeChangePassphrase(const QString &currentPassphrase, const QString &newPassphrase);
+    void e2eeResetPassphraseOnDevice(const QString &newPassphrase);
+    void e2eeRegenerateRecoveryKey();
+    void e2eeExportMcpKey();
+    void e2eeRotateDek(const QString &newPassphrase, bool revokeOtherSessions);
+    void e2eeAbortRotation();
+    void e2eeResetVault(const QString &newPassphrase);
+    void e2eeAcknowledgeVaultChanged(const QString &passphrase, const QString &recoveryKey);
     // Ends the request that is waited on, if any.
     void abort() { m_api.abort(); }
 
@@ -51,11 +67,18 @@ signals:
     void ran(const SyncResult &result);
     void accountDeleted(DeleteAccountOutcome outcome, bool eraseLocal);
     void sessionsRevoked(SignOutEverywhereOutcome outcome);
+    void e2eeStatusChanged(const E2eeStatus &status);
+    void e2eeProgressChanged(const E2eeProgress &progress);
+    void e2eeActionFinished(bool ok, const QString &error, const QString &recoveryKey,
+                            const QString &exportedMcpJson, bool triggerSync);
 
 private:
     void post(std::function<void()> job);
+    E2eeVaultManager makeVaultManager();
 
     TokenStore *m_tokens;
+    E2eeKeyStore *m_e2eeKeys;
+    DeviceOwnerAuth *m_deviceAuth;
     SyncSession *m_session;
     StoreGate m_gate;
     std::function<QDateTime()> m_clock;
@@ -108,12 +131,29 @@ class SyncCoordinator : public QObject {
     Q_PROPERTY(int syncIntervalMinutes READ syncIntervalMinutes WRITE setSyncIntervalMinutes NOTIFY changed)
     Q_PROPERTY(QVariantList failedItems READ failedItems NOTIFY changed)
     Q_PROPERTY(bool signingOutEverywhere READ signingOutEverywhere NOTIFY changed)
+    // End-to-end encryption (`GSD-E2EE-v1`) live state and actions.
+    Q_PROPERTY(QString e2eeState READ e2eeState NOTIFY changed)
+    Q_PROPERTY(bool e2eePaused READ e2eePaused NOTIFY changed)
+    Q_PROPERTY(bool e2eeAlarm READ e2eeAlarm NOTIFY changed)
+    Q_PROPERTY(bool e2eeEnrollEnabled READ e2eeEnrollEnabled NOTIFY changed)
+    Q_PROPERTY(QString e2eeAccountMode READ e2eeAccountMode NOTIFY changed)
+    Q_PROPERTY(int e2eeKeyVersion READ e2eeKeyVersion NOTIFY changed)
+    Q_PROPERTY(bool e2eeBusy READ e2eeBusy NOTIFY changed)
+    Q_PROPERTY(QString e2eeError READ e2eeError NOTIFY changed)
+    Q_PROPERTY(int e2eeProgressCompleted READ e2eeProgressCompleted NOTIFY changed)
+    Q_PROPERTY(int e2eeProgressTotal READ e2eeProgressTotal NOTIFY changed)
+    Q_PROPERTY(QString e2eeRecoveryKey READ e2eeRecoveryKey NOTIFY changed)
+    Q_PROPERTY(bool e2eeCanResetOnDevice READ e2eeCanResetOnDevice CONSTANT)
 
 public:
     struct Options {
         QString baseUrl = QStringLiteral("https://api.vinny.io");
         // Where the sign-in is kept. With none, there is no sync.
         TokenStore *tokens = nullptr;
+        // Where the unlocked E2EE DEK is kept (optional; defaults to in-memory store).
+        E2eeKeyStore *e2eeKeys = nullptr;
+        // Optional OS device-owner verification (Polkit `auth_self` on Linux).
+        DeviceOwnerAuth *deviceAuth = nullptr;
         std::function<QDateTime()> clock;
         std::function<bool(const QUrl &)> openBrowser;
         int debounceMs = 1500;
@@ -158,6 +198,18 @@ public:
     void setSyncIntervalMinutes(int minutes);
     QVariantList failedItems() const;
     bool signingOutEverywhere() const { return m_signingOutEverywhere; }
+    QString e2eeState() const { return m_e2eeKnown ? m_e2eeStatus.stateName() : QString(); }
+    bool e2eePaused() const { return m_e2eeKnown && m_e2eeStatus.pausesSync(); }
+    bool e2eeAlarm() const { return m_e2eeKnown && m_e2eeStatus.isSecurityAlarm(); }
+    bool e2eeEnrollEnabled() const { return m_e2eeKnown && m_e2eeStatus.enrollEnabled; }
+    QString e2eeAccountMode() const { return m_e2eeStatus.accountMode; }
+    int e2eeKeyVersion() const { return m_e2eeStatus.keyVersion; }
+    bool e2eeBusy() const { return m_e2eeBusy; }
+    QString e2eeError() const { return m_e2eeError; }
+    int e2eeProgressCompleted() const { return m_e2eeProgress.completed; }
+    int e2eeProgressTotal() const { return m_e2eeProgress.total; }
+    QString e2eeRecoveryKey() const { return m_e2eeRecoveryKey; }
+    bool e2eeCanResetOnDevice() const { return m_deviceAuthAvailable; }
 
     Q_INVOKABLE void signIn(const QString &provider);
     Q_INVOKABLE void cancelSignIn();
@@ -169,6 +221,20 @@ public:
     Q_INVOKABLE void syncNow();
     Q_INVOKABLE void clearHistory();
     Q_INVOKABLE void deleteAccount(bool eraseLocal);
+    Q_INVOKABLE void e2eeEnable(const QString &passphrase);
+    Q_INVOKABLE void e2eeUnlock(const QString &passphrase, const QString &recoveryKey);
+    Q_INVOKABLE void e2eeResumeMigration(const QString &passphrase, const QString &recoveryKey);
+    Q_INVOKABLE void e2eeAbortMigration();
+    Q_INVOKABLE void e2eeChangePassphrase(const QString &currentPassphrase, const QString &newPassphrase);
+    Q_INVOKABLE void e2eeResetPassphraseOnDevice(const QString &newPassphrase);
+    Q_INVOKABLE void e2eeRegenerateRecoveryKey();
+    Q_INVOKABLE void e2eeCopyMcpKey();
+    Q_INVOKABLE void e2eeRotateDek(const QString &newPassphrase, bool revokeOtherSessions);
+    Q_INVOKABLE void e2eeAbortRotation();
+    Q_INVOKABLE void e2eeResetVault(const QString &newPassphrase);
+    Q_INVOKABLE void e2eeAcknowledgeVaultChanged(const QString &passphrase, const QString &recoveryKey);
+    Q_INVOKABLE void e2eeDismissRecoveryKey();
+    Q_INVOKABLE void e2eeCopyRecoveryKey() const;
     // What becomes of the tasks here under another account: "keep" sends
     // them to it, "fresh" erases them from this device, and "cancel"
     // signs out again.
@@ -196,6 +262,7 @@ signals:
     // call failed and this device remained signed in; otherSessionsEnded is
     // false when the server lacks `/api/gsd/sessions` (404).
     void everywhereSignOutFinished(bool signedOut, bool otherSessionsEnded);
+    void e2eeNotice(const QString &message);
 
 private:
     enum class Account { None, Deciding, In };
@@ -213,9 +280,21 @@ private:
     void onRan(const SyncResult &result);
     void onAccountDeleted(DeleteAccountOutcome outcome, bool eraseLocal);
     void onSessionsRevoked(SignOutEverywhereOutcome outcome);
+    void onE2eeStatusChanged(const E2eeStatus &status);
+    void onE2eeActionFinished(bool ok, const QString &error, const QString &recoveryKey,
+                              const QString &exportedMcpJson, bool triggerSync);
 
     TaskStore *m_store;
     Options m_options;
+    MemoryE2eeKeyStore m_fallbackE2eeKeys;
+    E2eeKeyStore *m_e2eeKeys = nullptr;
+    bool m_deviceAuthAvailable = false;
+    E2eeStatus m_e2eeStatus;
+    bool m_e2eeKnown = false;
+    bool m_e2eeBusy = false;
+    QString m_e2eeError;
+    E2eeProgress m_e2eeProgress;
+    QString m_e2eeRecoveryKey;
     SyncSession m_session;
     QThread m_thread;
     SyncWorker *m_worker = nullptr;

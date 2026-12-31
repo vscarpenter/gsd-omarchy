@@ -196,7 +196,7 @@ void RealtimeClient::handle(const SseEvent &event) {
         request.setTransferTimeout(30000);
         if (const QString token = m_token(); !token.isEmpty())
             request.setRawHeader("Authorization", token.toUtf8());
-        const QJsonObject body{{"clientId", clientId}, {"subscriptions", QJsonArray{QStringLiteral("tasks")}}};
+        const QJsonObject body{{"clientId", clientId}, {"subscriptions", QJsonArray{m_collection}}};
         m_subscribe = m_network.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
         connect(m_subscribe, &QNetworkReply::finished, this, [this, reply = m_subscribe.data()] {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -211,7 +211,7 @@ void RealtimeClient::handle(const SseEvent &event) {
         });
         return;
     }
-    if (event.event != QLatin1String("tasks") || !m_subscribed)
+    if (event.event != m_collection || !m_subscribed)
         return;
     const QJsonObject change = QJsonDocument::fromJson(event.data.toUtf8()).object();
     const QString action = change.value("action").toString();

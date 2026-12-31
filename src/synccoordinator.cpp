@@ -7,10 +7,21 @@
 #include <QGuiApplication>
 #include <QSet>
 
-SyncWorker::SyncWorker(const QString &baseUrl, TokenStore *tokens, SyncSession *session, StoreGate gate,
+SyncWorker::SyncWorker(const QString &baseUrl, TokenStore *tokens, E2eeKeyStore *e2eeKeys,
+                       DeviceOwnerAuth *deviceAuth, SyncSession *session, StoreGate gate,
                        std::function<QDateTime()> clock, int throttleMs)
-    : m_tokens(tokens), m_session(session), m_gate(std::move(gate)), m_clock(std::move(clock)), m_throttleMs(throttleMs),
+    : m_tokens(tokens), m_e2eeKeys(e2eeKeys), m_deviceAuth(deviceAuth), m_session(session), m_gate(std::move(gate)),
+      m_clock(std::move(clock)), m_throttleMs(throttleMs),
       m_api(baseUrl, [session] { return session->token(); }, this), m_auth(m_api, *tokens, *session, m_clock) {}
+
+E2eeVaultManager SyncWorker::makeVaultManager() {
+    return E2eeVaultManager(
+        m_api, *m_e2eeKeys, m_gate, m_clock, [this] { return m_session->syncOwner(); },
+        [this](const QString &freshToken) {
+            m_session->set(freshToken);
+            m_tokens->save(freshToken);
+        });
+}
 
 // A request waits with this thread's events still being answered, so a
 // second call can arrive while the first is under way. It is put in line
@@ -71,8 +82,11 @@ void SyncWorker::forget() {
         m_auth.cancel();
         // The window has already let go of the token; a sign-in made since
         // is not this sign-out's to forget.
-        if (m_session->token().isEmpty())
+        if (m_session->token().isEmpty()) {
             m_tokens->clear();
+            if (m_e2eeKeys)
+                m_e2eeKeys->clear();
+        }
     });
 }
 
@@ -80,13 +94,213 @@ void SyncWorker::run(bool byUser) {
     post([this, byUser] {
         m_auth.ensureFreshToken();
         const QString token = m_session->token();
-        SyncEngine engine(m_api, m_gate, m_clock, [this] { return m_session->syncOwner(); }, m_throttleMs);
+        E2eeSyncContext e2eeCtx;
+        e2eeCtx.keyStore = m_e2eeKeys;
+        e2eeCtx.onStatusEvaluated = [this](const E2eeStatus &st) { emit e2eeStatusChanged(st); };
+        SyncEngine engine(m_api, m_gate, m_clock, [this] { return m_session->syncOwner(); }, m_throttleMs,
+                          m_e2eeKeys ? &e2eeCtx : nullptr);
         const SyncResult result = engine.run(byUser);
         // Only the server refusing the token ends the session, and only
         // if that token is still the one held.
-        if (result.sessionRefused && m_session->replaceIf(token, QString()))
+        if (result.sessionRefused && m_session->replaceIf(token, QString())) {
             m_tokens->clear();
+            if (m_e2eeKeys)
+                m_e2eeKeys->clear();
+        }
         emit ran(result);
+    });
+}
+
+void SyncWorker::e2eeRefresh() {
+    post([this] {
+        if (!m_e2eeKeys)
+            return;
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            emit e2eeStatusChanged(mgr.refreshStatus());
+        } catch (...) {
+        }
+    });
+}
+
+void SyncWorker::e2eeEnable(const QString &passphrase) {
+    post([this, passphrase] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            const auto res = mgr.enableAndMigrate(
+                passphrase, [this](const E2eeProgress &p) { emit e2eeProgressChanged(p); });
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, res.recoveryKey, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeResumeMigration(const QString &passphrase, const QString &recoveryKey) {
+    post([this, passphrase, recoveryKey] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.resumeMigration(passphrase, recoveryKey,
+                                [this](const E2eeProgress &p) { emit e2eeProgressChanged(p); });
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeAbortMigration() {
+    post([this] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.abortMigration();
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeUnlock(const QString &passphrase, const QString &recoveryKey) {
+    post([this, passphrase, recoveryKey] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.unlock(passphrase, recoveryKey);
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeChangePassphrase(const QString &currentPassphrase, const QString &newPassphrase) {
+    post([this, currentPassphrase, newPassphrase] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.changePassphrase(currentPassphrase, newPassphrase);
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, false);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeResetPassphraseOnDevice(const QString &newPassphrase) {
+    post([this, newPassphrase] {
+        try {
+            if (!m_deviceAuth || !m_deviceAuth->isAvailable()) {
+                emit e2eeActionFinished(false, QStringLiteral("Device authentication is not available on this installation."),
+                                        {}, {}, false);
+                return;
+            }
+            if (!m_deviceAuth->authorize()) {
+                emit e2eeActionFinished(false, QStringLiteral("Authentication cancelled."), {}, {}, false);
+                return;
+            }
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.resetPassphraseFromUnlockedDevice(newPassphrase);
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, false);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeRegenerateRecoveryKey() {
+    post([this] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            const auto res = mgr.regenerateRecoveryKey();
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, res.recoveryKey, {}, false);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeExportMcpKey() {
+    post([this] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            const QString exported = mgr.exportMcpKeyJson();
+            emit e2eeActionFinished(true, {}, {}, exported, false);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeRotateDek(const QString &newPassphrase, bool revokeOtherSessions) {
+    post([this, newPassphrase, revokeOtherSessions] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            const auto res = mgr.rotateDek(
+                newPassphrase, revokeOtherSessions,
+                [this](const E2eeProgress &p) { emit e2eeProgressChanged(p); });
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, res.recoveryKey, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeAbortRotation() {
+    post([this] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.abortRotation();
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeResetVault(const QString &newPassphrase) {
+    post([this, newPassphrase] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            const auto res = mgr.resetVault(newPassphrase);
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, res.recoveryKey, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
+    });
+}
+
+void SyncWorker::e2eeAcknowledgeVaultChanged(const QString &passphrase, const QString &recoveryKey) {
+    post([this, passphrase, recoveryKey] {
+        try {
+            m_auth.ensureFreshToken();
+            auto mgr = makeVaultManager();
+            mgr.acknowledgeVaultChanged(passphrase, recoveryKey);
+            emit e2eeStatusChanged(mgr.refreshStatus());
+            emit e2eeActionFinished(true, {}, {}, {}, true);
+        } catch (const std::exception &err) {
+            emit e2eeActionFinished(false, QString::fromStdString(err.what()), {}, {}, false);
+        }
     });
 }
 
@@ -100,8 +314,11 @@ void SyncWorker::deleteAccount(bool eraseLocal) {
             return;
         }
         const DeleteAccountOutcome outcome = AccountDeleter::run(m_api, payload->userId, m_throttleMs);
-        if (outcome != DeleteAccountOutcome::Failed && m_session->replaceIf(token, QString()))
+        if (outcome != DeleteAccountOutcome::Failed && m_session->replaceIf(token, QString())) {
             m_tokens->clear();
+            if (m_e2eeKeys)
+                m_e2eeKeys->clear();
+        }
         emit accountDeleted(outcome, eraseLocal);
     });
 }
@@ -123,21 +340,30 @@ void SyncWorker::revokeSessions() {
         const bool unexpired = payload.has_value() && payload->expiresAt > m_clock();
         try {
             m_api.revokeAllSessions();
-            if (m_session->replaceIf(token, QString()))
+            if (m_session->replaceIf(token, QString())) {
                 m_tokens->clear();
+                if (m_e2eeKeys)
+                    m_e2eeKeys->clear();
+            }
             emit sessionsRevoked(SignOutEverywhereOutcome::AllEnded);
         } catch (const HttpError &err) {
             if (err.code == 404) {
-                if (m_session->replaceIf(token, QString()))
+                if (m_session->replaceIf(token, QString())) {
                     m_tokens->clear();
+                    if (m_e2eeKeys)
+                        m_e2eeKeys->clear();
+                }
                 emit sessionsRevoked(SignOutEverywhereOutcome::LocalOnly);
                 return;
             }
             emit sessionsRevoked(SignOutEverywhereOutcome::Failed);
         } catch (const Unauthorized &err) {
             if (err.code == 401 && unexpired) {
-                if (m_session->replaceIf(token, QString()))
+                if (m_session->replaceIf(token, QString())) {
                     m_tokens->clear();
+                    if (m_e2eeKeys)
+                        m_e2eeKeys->clear();
+                }
                 emit sessionsRevoked(SignOutEverywhereOutcome::AllEnded);
                 return;
             }
@@ -153,6 +379,10 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
     qRegisterMetaType<SyncResult>();
     qRegisterMetaType<DeleteAccountOutcome>();
     qRegisterMetaType<SignOutEverywhereOutcome>();
+    qRegisterMetaType<E2eeStatus>();
+    qRegisterMetaType<E2eeProgress>();
+    m_e2eeKeys = m_options.e2eeKeys ? m_options.e2eeKeys : &m_fallbackE2eeKeys;
+    m_deviceAuthAvailable = m_options.deviceAuth && m_options.deviceAuth->isAvailable();
     if (!m_options.clock)
         m_options.clock = [] { return QDateTime::currentDateTimeUtc(); };
     refreshHistory();
@@ -178,8 +408,8 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
         if (!current)
             throw SyncError(QStringLiteral("The data file could not be read"));
     };
-    m_worker = new SyncWorker(m_options.baseUrl, m_options.tokens, &m_session, std::move(gate), m_options.clock,
-                              m_options.throttleMs);
+    m_worker = new SyncWorker(m_options.baseUrl, m_options.tokens, m_e2eeKeys, m_options.deviceAuth, &m_session,
+                              std::move(gate), m_options.clock, m_options.throttleMs);
     m_worker->moveToThread(&m_thread);
     connect(&m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(m_worker, &SyncWorker::loaded, this, [this] {
@@ -225,6 +455,12 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
     connect(m_worker, &SyncWorker::ran, this, &SyncCoordinator::onRan);
     connect(m_worker, &SyncWorker::accountDeleted, this, &SyncCoordinator::onAccountDeleted);
     connect(m_worker, &SyncWorker::sessionsRevoked, this, &SyncCoordinator::onSessionsRevoked);
+    connect(m_worker, &SyncWorker::e2eeStatusChanged, this, &SyncCoordinator::onE2eeStatusChanged);
+    connect(m_worker, &SyncWorker::e2eeProgressChanged, this, [this](const E2eeProgress &p) {
+        m_e2eeProgress = p;
+        emit changed();
+    });
+    connect(m_worker, &SyncWorker::e2eeActionFinished, this, &SyncCoordinator::onE2eeActionFinished);
     m_thread.start();
 
     // A change here is sent shortly after, once the typing has stopped.
@@ -283,7 +519,7 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
     });
     connect(m_realtime, &RealtimeClient::taskEvent, this, [this](const QString &action, const QJsonObject &record) {
         const QString owner = m_session.syncOwner();
-        if (owner.isEmpty() || !signedIn() || m_deletingAccount)
+        if (owner.isEmpty() || !signedIn() || m_deletingAccount || e2eePaused())
             return;
         // A run reads and writes in steps, and this could land between
         // two of them. The run after it brings what this says, unless it
@@ -299,7 +535,21 @@ SyncCoordinator::SyncCoordinator(TaskStore *store, Options options, QObject *par
                 m_again = true;
             return;
         }
-        const QString changed = applyRealtimeEvent(*m_store, action, record, owner, m_options.clock());
+        QJsonObject effectiveRecord = record;
+        if (m_realtime->collection() == QLatin1String("encrypted_tasks") && action != QLatin1String("delete")) {
+            const auto storedKey = m_e2eeKeys ? m_e2eeKeys->load(owner) : std::nullopt;
+            if (!storedKey) {
+                request(false);
+                return;
+            }
+            try {
+                effectiveRecord = E2eeWireMapper::decrypt(record, storedKey->dekBytes());
+            } catch (...) {
+                request(false);
+                return;
+            }
+        }
+        const QString changed = applyRealtimeEvent(*m_store, action, effectiveRecord, owner, m_options.clock());
         if (!changed.isEmpty())
             m_store->announceRemote({changed});
     });
@@ -344,6 +594,10 @@ QString SyncCoordinator::health() const {
         return QStringLiteral("expired");
     if (!signedIn())
         return {};
+    if (e2eeAlarm())
+        return QStringLiteral("e2ee-alarm");
+    if (e2eePaused())
+        return QStringLiteral("locked");
     if (m_last.offline)
         return QStringLiteral("offline");
     if (m_failed > 0)
@@ -484,12 +738,17 @@ void SyncCoordinator::confirm() {
 // Whether the server's stream is wanted now: signed in, auto-sync on, with
 // the window in front or only just left.
 bool SyncCoordinator::listens() const {
-    return m_options.realtime && m_realtime && signedIn() && autoSync() && (m_active || m_linger.isActive());
+    return m_options.realtime && m_realtime && signedIn() && autoSync() && !e2eePaused()
+           && (m_active || m_linger.isActive());
 }
 
 void SyncCoordinator::listen() {
     m_reconnect.stop();
     m_syncAwaitsStream = true;
+    const QString wanted = (m_e2eeKnown && m_e2eeStatus.kind == E2eeStateKind::Active)
+                               ? QStringLiteral("encrypted_tasks")
+                               : QStringLiteral("tasks");
+    m_realtime->setCollection(wanted);
     m_realtime->start();
 }
 
@@ -540,6 +799,10 @@ void SyncCoordinator::signOut() {
     m_problem.clear();
     m_deletionProblem.clear();
     m_last = {};
+    m_e2eeKnown = false;
+    m_e2eeStatus = {};
+    m_e2eeError.clear();
+    m_e2eeRecoveryKey.clear();
     m_debounce.stop();
     m_cadence.stop();
     stopListening();
@@ -634,6 +897,8 @@ void SyncCoordinator::onRan(const SyncResult &result) {
         // changes that wait, for the next sign-in.
         m_account = Account::None;
         m_expired = true;
+        m_e2eeKnown = false;
+        m_e2eeStatus = {};
         m_cadence.stop();
         stopListening();
         m_again = false;
@@ -867,9 +1132,191 @@ void SyncCoordinator::onSessionsRevoked(SignOutEverywhereOutcome outcome) {
     m_problem.clear();
     m_deletionProblem.clear();
     m_last = {};
+    m_e2eeKnown = false;
+    m_e2eeStatus = {};
+    m_e2eeError.clear();
+    m_e2eeRecoveryKey.clear();
     m_session.set(QString());
     m_store->setSetting(QStringLiteral("sync.email"), QString());
     m_store->setSetting(QStringLiteral("sync.session"), QString());
     emit changed();
     emit everywhereSignOutFinished(true, outcome == SignOutEverywhereOutcome::AllEnded);
+}
+
+void SyncCoordinator::onE2eeStatusChanged(const E2eeStatus &status) {
+    const bool wasPaused = e2eePaused();
+    const bool wasActive = m_e2eeKnown && m_e2eeStatus.kind == E2eeStateKind::Active;
+    m_e2eeStatus = status;
+    m_e2eeKnown = true;
+    const bool nowPaused = e2eePaused();
+    const bool nowActive = status.kind == E2eeStateKind::Active;
+
+    if (nowPaused) {
+        stopListening();
+    } else if (wasPaused || wasActive != nowActive) {
+        if (m_realtime && m_realtime->running())
+            stopListening();
+        if (listens())
+            listen();
+    }
+    emit changed();
+}
+
+void SyncCoordinator::onE2eeActionFinished(bool ok, const QString &error, const QString &recoveryKey,
+                                           const QString &exportedMcpJson, bool triggerSync) {
+    m_e2eeBusy = false;
+    m_e2eeProgress = {};
+    m_e2eeError = ok ? QString() : error;
+    if (!recoveryKey.isEmpty())
+        m_e2eeRecoveryKey = recoveryKey;
+    if (!exportedMcpJson.isEmpty()) {
+        if (QClipboard *cb = QGuiApplication::clipboard())
+            cb->setText(exportedMcpJson);
+        emit e2eeNotice(tr("MCP encryption key copied to the clipboard."));
+    }
+    emit changed();
+    if (ok && triggerSync && signedIn()) {
+        m_store->requeueFailed();
+        count();
+        request(true);
+    }
+}
+
+void SyncCoordinator::e2eeEnable(const QString &passphrase) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    m_e2eeProgress = {};
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, passphrase] { w->e2eeEnable(passphrase); });
+}
+
+void SyncCoordinator::e2eeUnlock(const QString &passphrase, const QString &recoveryKey) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, passphrase, recoveryKey] {
+        w->e2eeUnlock(passphrase, recoveryKey);
+    });
+}
+
+void SyncCoordinator::e2eeResumeMigration(const QString &passphrase, const QString &recoveryKey) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    m_e2eeProgress = {};
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, passphrase, recoveryKey] {
+        w->e2eeResumeMigration(passphrase, recoveryKey);
+    });
+}
+
+void SyncCoordinator::e2eeAbortMigration() {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, &SyncWorker::e2eeAbortMigration);
+}
+
+void SyncCoordinator::e2eeChangePassphrase(const QString &currentPassphrase, const QString &newPassphrase) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, currentPassphrase, newPassphrase] {
+        w->e2eeChangePassphrase(currentPassphrase, newPassphrase);
+    });
+}
+
+void SyncCoordinator::e2eeResetPassphraseOnDevice(const QString &newPassphrase) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, newPassphrase] {
+        w->e2eeResetPassphraseOnDevice(newPassphrase);
+    });
+}
+
+void SyncCoordinator::e2eeRegenerateRecoveryKey() {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, &SyncWorker::e2eeRegenerateRecoveryKey);
+}
+
+void SyncCoordinator::e2eeCopyMcpKey() {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, &SyncWorker::e2eeExportMcpKey);
+}
+
+void SyncCoordinator::e2eeRotateDek(const QString &newPassphrase, bool revokeOtherSessions) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    m_e2eeProgress = {};
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, newPassphrase, revokeOtherSessions] {
+        w->e2eeRotateDek(newPassphrase, revokeOtherSessions);
+    });
+}
+
+void SyncCoordinator::e2eeAbortRotation() {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, &SyncWorker::e2eeAbortRotation);
+}
+
+void SyncCoordinator::e2eeResetVault(const QString &newPassphrase) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, newPassphrase] {
+        w->e2eeResetVault(newPassphrase);
+    });
+}
+
+void SyncCoordinator::e2eeAcknowledgeVaultChanged(const QString &passphrase, const QString &recoveryKey) {
+    if (!m_worker || !signedIn() || m_e2eeBusy)
+        return;
+    m_e2eeBusy = true;
+    m_e2eeError.clear();
+    emit changed();
+    QMetaObject::invokeMethod(m_worker, [w = m_worker, passphrase, recoveryKey] {
+        w->e2eeAcknowledgeVaultChanged(passphrase, recoveryKey);
+    });
+}
+
+void SyncCoordinator::e2eeDismissRecoveryKey() {
+    if (m_e2eeRecoveryKey.isEmpty())
+        return;
+    m_e2eeRecoveryKey.clear();
+    emit changed();
+}
+
+void SyncCoordinator::e2eeCopyRecoveryKey() const {
+    if (m_e2eeRecoveryKey.isEmpty())
+        return;
+    if (QClipboard *cb = QGuiApplication::clipboard())
+        cb->setText(m_e2eeRecoveryKey);
 }
