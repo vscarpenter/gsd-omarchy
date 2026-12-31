@@ -35,7 +35,7 @@ const QSet<QString> &headlessCommands() {
         QStringLiteral("subtask"),    QStringLiteral("move"),     QStringLiteral("save"),
         QStringLiteral("delete"),     QStringLiteral("timer"),    QStringLiteral("today"),
         QStringLiteral("status"),     QStringLiteral("stats"),    QStringLiteral("export"),
-        QStringLiteral("skill"),      QStringLiteral("help"),
+        QStringLiteral("e2ee"),       QStringLiteral("skill"),    QStringLiteral("help"),
     };
     return cmds;
 }
@@ -207,6 +207,7 @@ QString helpText() {
         "  delete <id>                     Move a task to Trash\n"
         "  stats [--days 7|30|90]          Review metrics, streaks, quadrant breakdown, and upcoming deadlines\n"
         "  export [output.json]            Write a cross-platform JSON backup (stdout if omitted)\n"
+        "  e2ee [status]                   Inspect local end-to-end encryption vault pin status\n"
         "  skill [install]                 Print the coding-agent skill, or install it to ~/.agents/skills/gsd\n\n"
         "Global options:\n"
         "  --data <file>                   Use <file> instead of ~/.local/share/gsd/gsd.sqlite\n"
@@ -442,6 +443,11 @@ int run(const QStringList &rawArgs, QTextStream *outPtr, QTextStream *errPtr) {
                                    {QStringLiteral("startedAtMs"), static_cast<double>(latestStart.toMSecsSinceEpoch())},
                                    {QStringLiteral("trackedMinutes"), TimeTracking::spent(*latestRunning)}};
         }
+        const QJsonObject pinObj = QJsonDocument::fromJson(store.e2eePinJson().toUtf8()).object();
+        const QJsonObject e2eeInfo{{QStringLiteral("pinned"), !pinObj.isEmpty()},
+                                   {QStringLiteral("vaultUuid"), pinObj.value(QStringLiteral("vaultUuid")).toString()},
+                                   {QStringLiteral("vaultVersion"), pinObj.value(QStringLiteral("vaultVersion")).toInt(0)},
+                                   {QStringLiteral("keyVersion"), pinObj.value(QStringLiteral("keyVersion")).toInt(0)}};
         const QJsonObject summary{{QStringLiteral("active"), active},
                                   {QStringLiteral("completed"), completed},
                                   {QStringLiteral("overdue"), overdue},
@@ -452,7 +458,8 @@ int run(const QStringList &rawArgs, QTextStream *outPtr, QTextStream *errPtr) {
                                   {QStringLiteral("sweepCandidates"), sweepCount},
                                   {QStringLiteral("runningTimerCount"), runningCount},
                                   {QStringLiteral("runningTimer"), timerVal},
-                                  {QStringLiteral("todayPicks"), picksArr}};
+                                  {QStringLiteral("todayPicks"), picksArr},
+                                  {QStringLiteral("e2ee"), e2eeInfo}};
         if (json) {
             writeJson(out, summary);
         } else {
@@ -1124,6 +1131,29 @@ int run(const QStringList &rawArgs, QTextStream *outPtr, QTextStream *errPtr) {
                                        {QStringLiteral("bytes"), static_cast<qint64>(bytes.size())}});
         } else {
             out << "Exported " << b.tasks.size() << " task(s) to " << QFileInfo(target).absoluteFilePath() << '\n';
+        }
+        return 0;
+    }
+
+    if (cmd == QLatin1String("e2ee")) {
+        const QString sub = cmdArgs.isEmpty() ? QStringLiteral("status") : cmdArgs.first();
+        if (sub != QLatin1String("status"))
+            return fail(err, QStringLiteral("Usage: gsd e2ee status [--json]"));
+        const QJsonObject pinObj = QJsonDocument::fromJson(store.e2eePinJson().toUtf8()).object();
+        const bool pinned = !pinObj.isEmpty();
+        const QJsonObject info{{QStringLiteral("pinned"), pinned},
+                               {QStringLiteral("vaultUuid"), pinObj.value(QStringLiteral("vaultUuid")).toString()},
+                               {QStringLiteral("vaultVersion"), pinObj.value(QStringLiteral("vaultVersion")).toInt(0)},
+                               {QStringLiteral("keyVersion"), pinObj.value(QStringLiteral("keyVersion")).toInt(0)},
+                               {QStringLiteral("hasEncryptedCursor"), !store.encryptedSyncCursor().isEmpty()}};
+        if (json) {
+            writeJson(out, info);
+        } else if (pinned) {
+            out << "E2EE pinned: vault " << info.value(QStringLiteral("vaultUuid")).toString()
+                << " (v" << info.value(QStringLiteral("vaultVersion")).toInt()
+                << ", key v" << info.value(QStringLiteral("keyVersion")).toInt() << ")\n";
+        } else {
+            out << "E2EE: not pinned on this device\n";
         }
         return 0;
     }

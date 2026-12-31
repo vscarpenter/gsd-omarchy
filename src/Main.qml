@@ -38,12 +38,14 @@ ApplicationWindow {
                                    || importDialog.opened || confirmDialog.opened || snoozeMenu.opened
                                    || settingsDialog.opened || viewMenu.opened || viewEditor.opened
                                    || accountDialog.opened || syncHistoryDialog.opened || deleteAccountDialog.opened
+                                   || e2eeDialog.opened || e2eeRecoveryDialog.opened
                                    || savedPane.searching || savedNotesDialog.opened || savedReturnDialog.opened
                                    || sweepDialog.opened || dashboardDialog.opened
                                    || taskActionMenu.opened || taskDetailDialog.opened || shareTaskDialog.opened
     // Nothing else opens over a dialog that is waiting for an answer.
     readonly property bool asking: editor.opened || importDialog.opened || confirmDialog.opened
                                    || accountDialog.opened || deleteAccountDialog.opened
+                                   || e2eeDialog.opened || e2eeRecoveryDialog.opened
                                    || savedNotesDialog.opened || savedReturnDialog.opened || shareTaskDialog.opened
 
     // What the window shows: matrix (0), archive (1), trash (2), smart view (3), or Saved (4).
@@ -99,6 +101,10 @@ ApplicationWindow {
     // How the sync is doing, in a sentence. Takes the language so the
     // sentence follows a switch of it.
     function syncStatus(language) {
+        if (sync.health === "e2ee-alarm")
+            return qsTr("Encryption security warning. Open Settings to review.")
+        if (sync.health === "locked")
+            return qsTr("Encrypted sync is locked. Open Settings to unlock.")
         if (sync.health === "offline")
             return qsTr("The server cannot be reached. Your changes are kept, and sent once it can be.")
         if (sync.health === "failed")
@@ -120,6 +126,10 @@ ApplicationWindow {
     function syncWord(language) {
         if (sync.asking || sync.health === "expired")
             return qsTr("Signed out")
+        if (sync.health === "e2ee-alarm")
+            return qsTr("Security warning")
+        if (sync.health === "locked")
+            return qsTr("Locked")
         if (sync.health === "offline")
             return qsTr("Offline")
         if (sync.health === "failed" || sync.health === "stale" || sync.health === "error")
@@ -1735,11 +1745,13 @@ ApplicationWindow {
             Label {
                 objectName: "importReplaceNote"
                 Layout.fillWidth: true
-                text: importDialog.pending.replaceRefused === true
-                      ? qsTr("Replace is not offered: nothing in this file can be restored.")
-                      : qsTr("Replace makes this app match the file. %Ln tasks that are here and not in it will be removed.",
-                             "", importDialog.pending.removes || 0)
-                color: (importDialog.pending.removes || 0) > 0 ? (theme.colors.red || theme.accent) : theme.foreground
+                text: sync.e2eePaused
+                      ? qsTr("Unlock your encryption vault before using Replace, or use Merge instead.")
+                      : importDialog.pending.replaceRefused === true
+                        ? qsTr("Replace is not offered: nothing in this file can be restored.")
+                        : qsTr("Replace makes this app match the file. %Ln tasks that are here and not in it will be removed.",
+                               "", importDialog.pending.removes || 0)
+                color: (sync.e2eePaused || (importDialog.pending.removes || 0) > 0) ? (theme.colors.red || theme.accent) : theme.foreground
                 wrapMode: Text.Wrap
             }
             RowLayout {
@@ -1758,7 +1770,7 @@ ApplicationWindow {
                     objectName: "importReplace"
                     text: qsTr("Replace")
                     flat: true
-                    enabled: importDialog.pending.replaceRefused !== true
+                    enabled: importDialog.pending.replaceRefused !== true && !sync.e2eePaused
                     Material.roundedScale: theme.radius
                     onClicked: backend.applyImport(true)
                 }
@@ -2133,6 +2145,216 @@ ApplicationWindow {
                     text: qsTr("Cancel")
                     enabled: !sync.deletingAccount
                     onClicked: deleteAccountDialog.close()
+                }
+            }
+        }
+    }
+
+    Connections {
+        target: sync
+        function onE2eeNotice(message) {
+            win.noticeCanUndo = false
+            notice.text = message
+            noticeTimer.restart()
+        }
+        function onChanged() {
+            if (sync.e2eeRecoveryKey !== "" && !e2eeRecoveryDialog.opened)
+                e2eeRecoveryDialog.open()
+        }
+    }
+
+    Dialog {
+        id: e2eeDialog
+        objectName: "e2eeDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(480, win.width - 48)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        property string action: ""
+        property bool useRecovery: false
+        title: action === "enable" ? qsTr("Enable encryption…")
+             : action === "unlock" ? qsTr("Unlock vault…")
+             : action === "resume" ? qsTr("Resume migration…")
+             : action === "change" ? qsTr("Change passphrase…")
+             : action === "forgot" ? qsTr("Forgot passphrase? Reset on this device…")
+             : action === "rotate" ? qsTr("Rotate encryption key…")
+             : action === "reset" ? qsTr("Reset vault…")
+             : qsTr("Confirm reset & unlock…")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        function openAction(kind) {
+            action = kind
+            useRecovery = false
+            e2eeCurrentField.text = ""
+            e2eePrimaryField.text = ""
+            e2eeConfirmField.text = ""
+            e2eeRevokeOthersBox.checked = true
+            open()
+        }
+        readonly property bool isCredentialMode: action === "unlock" || action === "resume" || action === "ack"
+        readonly property bool isNewPassMode: action === "enable" || action === "change" || action === "forgot"
+                                              || action === "rotate" || action === "reset"
+        readonly property bool canSubmit: {
+            if (isCredentialMode)
+                return action === "resume" || e2eePrimaryField.text.trim().length > 0
+            if (action === "change")
+                return e2eeCurrentField.text.length > 0 && e2eePrimaryField.text.length >= 12
+                       && e2eePrimaryField.text === e2eeConfirmField.text
+            return e2eePrimaryField.text.length >= 12 && e2eePrimaryField.text === e2eeConfirmField.text
+        }
+        onOpened: (action === "change" ? e2eeCurrentField : e2eePrimaryField).forceActiveFocus()
+        onClosed: settingsDialog.opened ? settingsDialog.focusSync() : matrix.forceActiveFocus()
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                visible: e2eeDialog.action === "reset"
+                text: qsTr("This permanently deletes all encrypted tasks on the server and creates a brand-new vault.")
+                color: theme.colors.red || theme.accent
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Chip {
+                visible: e2eeDialog.isCredentialMode
+                text: e2eeDialog.useRecovery ? qsTr("Use passphrase instead") : qsTr("Use Recovery Key instead")
+                on: false
+                onClicked: {
+                    e2eeDialog.useRecovery = !e2eeDialog.useRecovery
+                    e2eePrimaryField.text = ""
+                }
+            }
+            TextField {
+                id: e2eeCurrentField
+                Layout.fillWidth: true
+                visible: e2eeDialog.action === "change"
+                placeholderText: qsTr("Current passphrase")
+                echoMode: TextInput.Password
+            }
+            TextField {
+                id: e2eePrimaryField
+                Layout.fillWidth: true
+                placeholderText: e2eeDialog.isCredentialMode
+                                 ? (e2eeDialog.useRecovery ? qsTr("Recovery Key (GSD1-…)") : qsTr("Passphrase (12+ characters)"))
+                                 : (e2eeDialog.action === "change" || e2eeDialog.action === "forgot" || e2eeDialog.action === "rotate"
+                                    ? qsTr("New passphrase (12+ characters)")
+                                    : qsTr("Passphrase (12+ characters)"))
+                echoMode: e2eeDialog.isCredentialMode && e2eeDialog.useRecovery ? TextInput.Normal : TextInput.Password
+            }
+            TextField {
+                id: e2eeConfirmField
+                Layout.fillWidth: true
+                visible: e2eeDialog.isNewPassMode
+                placeholderText: qsTr("Confirm passphrase")
+                echoMode: TextInput.Password
+            }
+            CheckBox {
+                id: e2eeRevokeOthersBox
+                visible: e2eeDialog.action === "rotate"
+                checked: true
+                text: qsTr("Sign out other devices after rotation")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: qsTr("Cancel")
+                    flat: true
+                    Material.roundedScale: theme.radius
+                    onClicked: e2eeDialog.close()
+                }
+                AccentButton {
+                    text: qsTr("Continue")
+                    enabled: e2eeDialog.canSubmit && !sync.e2eeBusy
+                    onClicked: {
+                        const a = e2eeDialog.action
+                        const cur = e2eeCurrentField.text
+                        const pri = e2eePrimaryField.text
+                        const rec = e2eeDialog.useRecovery
+                        const rev = e2eeRevokeOthersBox.checked
+                        e2eeDialog.close()
+                        if (a === "enable") sync.e2eeEnable(pri)
+                        else if (a === "unlock") sync.e2eeUnlock(rec ? "" : pri, rec ? pri.trim() : "")
+                        else if (a === "resume") sync.e2eeResumeMigration(rec ? "" : pri, rec ? pri.trim() : "")
+                        else if (a === "change") sync.e2eeChangePassphrase(cur, pri)
+                        else if (a === "forgot") sync.e2eeResetPassphraseOnDevice(pri)
+                        else if (a === "rotate") sync.e2eeRotateDek(pri, rev)
+                        else if (a === "reset") sync.e2eeResetVault(pri)
+                        else if (a === "ack") sync.e2eeAcknowledgeVaultChanged(rec ? "" : pri, rec ? pri.trim() : "")
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: e2eeRecoveryDialog
+        objectName: "e2eeRecoveryDialog"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, win.width - 48)
+        modal: true
+        focus: true
+        closePolicy: Popup.NoAutoClose
+        title: qsTr("Save your Recovery Key")
+        Material.roundedScale: theme.radius
+        background: Rectangle {
+            color: theme.background
+            border.color: theme.colors.selection
+            radius: theme.radius
+        }
+        onClosed: settingsDialog.opened ? settingsDialog.focusSync() : matrix.forceActiveFocus()
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 10
+            LayoutMirroring.enabled: win.rightToLeft
+            LayoutMirroring.childrenInherit: true
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Store this 56-character Recovery Key somewhere safe. It is the only way to unlock your vault on a new device if you forget your passphrase.")
+                wrapMode: Text.Wrap
+            }
+            TextArea {
+                Layout.fillWidth: true
+                readOnly: true
+                selectByMouse: true
+                wrapMode: TextEdit.WrapAnywhere
+                font.family: "monospace"
+                text: sync.e2eeRecoveryKey
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Chip {
+                    text: qsTr("Copy Recovery Key")
+                    on: false
+                    onClicked: {
+                        sync.e2eeCopyRecoveryKey()
+                        win.noticeCanUndo = false
+                        notice.text = qsTr("Recovery Key copied to the clipboard.")
+                        noticeTimer.restart()
+                    }
+                }
+                AccentButton {
+                    text: qsTr("I saved it")
+                    onClicked: {
+                        sync.e2eeDismissRecoveryKey()
+                        e2eeRecoveryDialog.close()
+                    }
                 }
             }
         }
@@ -2940,6 +3162,141 @@ ApplicationWindow {
                         wrapMode: Text.Wrap
                     }
 
+                    // End-to-end encryption (`GSD-E2EE-v1`) section.
+                    ColumnLayout {
+                        objectName: "e2eeSection"
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        visible: sync.signedIn && sync.e2eeState !== ""
+                        spacing: 6
+
+                        Label {
+                            text: qsTr("End-to-end encryption")
+                            font.bold: true
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            objectName: "e2eeStatusLabel"
+                            Layout.fillWidth: true
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                            color: sync.e2eeAlarm ? (theme.colors.red || theme.accent) : win.muted
+                            text: sync.e2eeState === "plaintext"
+                                      ? (sync.e2eeEnrollEnabled
+                                         ? qsTr("Optional zero-knowledge encryption keeps synced tasks unreadable to the server.")
+                                         : qsTr("Not yet enabled on this server."))
+                                  : sync.e2eeState === "active"
+                                      ? qsTr("Active · Key v%1. Synced tasks are encrypted on this device.").arg(sync.e2eeKeyVersion)
+                                  : sync.e2eeState === "locked"
+                                      ? qsTr("Sync is paused until you unlock your encryption vault.")
+                                  : sync.e2eeState === "migrating"
+                                      ? qsTr("Encryption migration in progress. Resume or abort to continue syncing.")
+                                  : sync.e2eeState === "rotating"
+                                      ? qsTr("Encryption key rotation is in progress on another device.")
+                                  : sync.e2eeState === "key_version_mismatch"
+                                      ? qsTr("Your encryption key rotated to v%1. Unlock with your new passphrase or Recovery Key.").arg(sync.e2eeKeyVersion)
+                                  : sync.e2eeState === "vault_changed"
+                                      ? qsTr("Security notice: your encryption vault was reset on another device. Verify before unlocking.")
+                                  : sync.e2eeState === "pin_downgrade"
+                                      ? qsTr("Security warning: the server reported no encryption vault for a previously encrypted account. Sync is paused.")
+                                  : sync.e2eeState === "pin_rollback"
+                                      ? qsTr("Security warning: the server returned an older vault version than previously verified. Sync is paused.")
+                                  : qsTr("Update GSD to unlock this encryption vault.")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: sync.e2eeProgressTotal > 0
+                            text: qsTr("Encrypted %1 of %2 tasks…").arg(sync.e2eeProgressCompleted).arg(sync.e2eeProgressTotal)
+                            color: win.muted
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            objectName: "e2eeErrorLabel"
+                            Layout.fillWidth: true
+                            visible: sync.e2eeError !== ""
+                            text: sync.e2eeError
+                            color: theme.colors.red || theme.accent
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Chip {
+                                visible: sync.e2eeState === "plaintext" && sync.e2eeEnrollEnabled
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Enable encryption…")
+                                onClicked: e2eeDialog.openAction("enable")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "locked" || sync.e2eeState === "key_version_mismatch"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Unlock vault…")
+                                onClicked: e2eeDialog.openAction("unlock")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "migrating"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Resume migration…")
+                                onClicked: e2eeDialog.openAction("resume")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "migrating"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Abort migration")
+                                onClicked: sync.e2eeAbortMigration()
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "active"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Change passphrase…")
+                                onClicked: e2eeDialog.openAction("change")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "active" && sync.e2eeCanResetOnDevice
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Forgot passphrase? Reset on this device…")
+                                onClicked: e2eeDialog.openAction("forgot")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "active"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Regenerate Recovery Key")
+                                onClicked: sync.e2eeRegenerateRecoveryKey()
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "active"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Copy MCP key JSON")
+                                onClicked: sync.e2eeCopyMcpKey()
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "active"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Rotate encryption key…")
+                                onClicked: e2eeDialog.openAction("rotate")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "rotating"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Abort key rotation")
+                                onClicked: sync.e2eeAbortRotation()
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "vault_changed"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Confirm reset & unlock…")
+                                onClicked: e2eeDialog.openAction("ack")
+                            }
+                            Chip {
+                                visible: sync.e2eeState === "active" || sync.e2eeState === "locked"
+                                enabled: !sync.e2eeBusy
+                                text: qsTr("Reset vault…")
+                                onClicked: e2eeDialog.openAction("reset")
+                            }
+                        }
+                    }
+
                     // Per-item recovery for failed sync operations.
                     ColumnLayout {
                         objectName: "failedSyncSection"
@@ -3475,7 +3832,7 @@ ApplicationWindow {
                 readonly property string untilDesc: backend.describeDue(viewDueUntilField.text, "", translator.language)
                 visible: viewDueFromField.activeFocus || viewDueUntilField.activeFocus
                          || viewDueFromField.text.trim() !== "" || viewDueUntilField.text.trim() !== ""
-                text: fromDesc !== "" && untilDesc !== "" ? qsTr("%1 to %2").arg(fromDesc, untilDesc)
+                text: fromDesc !== "" && untilDesc !== "" ? qsTr("%1 to %2").arg(fromDesc).arg(untilDesc)
                     : fromDesc !== "" ? qsTr("From %1").arg(fromDesc)
                     : untilDesc !== "" ? qsTr("Until %1").arg(untilDesc)
                     : qsTr("Write the date as year-month-day, like 2026-12-31")

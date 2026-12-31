@@ -21,6 +21,11 @@ struct RateLimited : SyncError {
 struct VersionConflict : SyncError {
     VersionConflict() : SyncError(QStringLiteral("HTTP 412")) {}
 };
+// HTTP 409: vault state changed (migrating/rotating/version mismatch).
+struct VaultConflict : SyncError {
+    explicit VaultConflict(const QString &body = {})
+        : SyncError(QStringLiteral("HTTP 409: %1").arg(body.left(200))) {}
+};
 // HTTP 401 or 403. Only the 401 ends the session.
 struct Unauthorized : SyncError {
     int code;
@@ -93,6 +98,35 @@ public:
     // Ends every session for the signed-in user by rotating their token key
     // (`DELETE /api/gsd/sessions`), throwing HttpError(404) when undeployed.
     virtual void revokeAllSessions() { throw HttpError(404, QStringLiteral("not found")); }
+
+    // --- Optional E2EE (`GSD-E2EE-v1`) surface. Plaintext test doubles inherit the no-vault defaults. ---
+    virtual QJsonObject fetchVaultStatus() {
+        return {{QStringLiteral("hasVault"), false},
+                {QStringLiteral("enrollEnabled"), false},
+                {QStringLiteral("accountMode"), QStringLiteral("legacy_opt_in")}};
+    }
+    virtual QJsonObject createVault(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject patchVault(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject resetVault(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual TaskListPage fetchMigrationSource(int, int = 50) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual void uploadMigrationBatch(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject finalizeMigration() { throw HttpError(404, QStringLiteral("not found")); }
+    virtual void abortMigration() { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject startRotation(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject fetchRotationSource(int = 50) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual void uploadRotationBatch(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject finalizeRotation(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject abortRotation(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QString revokeOtherSessions() { throw HttpError(404, QStringLiteral("not found")); }
+    virtual TaskListPage listEncryptedTasks(int, const QString &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual QJsonObject createEncryptedTask(const QJsonObject &) { throw HttpError(404, QStringLiteral("not found")); }
+    virtual void updateEncryptedTaskGuarded(const QString &, const QString &, const QJsonObject &) {
+        throw HttpError(404, QStringLiteral("not found"));
+    }
+    virtual void deleteEncryptedTaskGuarded(const QString &, const QString &) {
+        throw HttpError(404, QStringLiteral("not found"));
+    }
+    virtual void eraseAllEncryptedTasks() { throw HttpError(404, QStringLiteral("not found")); }
 };
 
 // The way to the store from the engine's thread: runs the work where the

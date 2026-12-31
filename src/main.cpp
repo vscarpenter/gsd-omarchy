@@ -25,6 +25,7 @@
 #include "background.h"
 #include "cli.h"
 #include "desktopnotifier.h"
+#include "e2eekeystore.h"
 #include "portalfilepicker.h"
 #include "synccoordinator.h"
 #include "systemdwaketimer.h"
@@ -142,14 +143,21 @@ int main(int argc, char *argv[]) {
     // try things out never reaches the server. The sign-in is kept in the
     // desktop's keyring, and beside the tasks where there is none.
     KeyringTokenStore tokens(QFileInfo(data).absolutePath() + "/sync-token");
+    KeyringE2eeKeyStore e2eeKeys(QFileInfo(data).absolutePath() + "/e2ee-dek");
+    PolkitDeviceOwnerAuth deviceAuth;
     SyncCoordinator::Options syncing;
     syncing.tokens = usual ? &tokens : nullptr;
+    syncing.e2eeKeys = usual ? &e2eeKeys : nullptr;
+    syncing.deviceAuth = usual ? &deviceAuth : nullptr;
     syncing.openBrowser = [](const QUrl &page) { return QDesktopServices::openUrl(page); };
     // A run that only draws itself for a look shows the sync as a new
     // user sees it, with no keyring read, no browser and no server.
     MemoryTokenStore noTokens;
+    MemoryE2eeKeyStore noE2eeKeys;
     if (qEnvironmentVariableIsSet("OMARCHY_LOOK_SCREENSHOT")) {
         syncing.tokens = &noTokens;
+        syncing.e2eeKeys = &noE2eeKeys;
+        syncing.deviceAuth = nullptr;
         syncing.baseUrl = QStringLiteral("http://127.0.0.1:1");
         syncing.openBrowser = [](const QUrl &) { return false; };
     }

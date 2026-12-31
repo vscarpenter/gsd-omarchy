@@ -151,7 +151,8 @@ Sign in with Google, Apple or GitHub, the way you do in the other apps. GSD open
 - **Signed out.** Changes wait and are sent after the next sign-in, except deletes: a task deleted while signed out comes back from the server.
 - **Another account.** Signing in to a different account than the tasks here were synced with asks first: keep them, which sends them to the new account too, start fresh, which erases them from this device, or cancel.
 - **History, recovery, sessions and account deletion.** Settings (`Ctrl+,`) includes an **Auto-sync** toggle and interval selector (`1`–`30` min), per-item **Failed sync operations** recovery (`Retry` or `Dismiss` to Trash), **Sign out everywhere** (`DELETE /api/gsd/sessions`), **Copy auth token** (for MCP / CLI clients), **Sync history**, a local **Data & storage** breakdown, and **Delete account…** / **Erase local data…** with optional export-first backup gates.
-- **When it cannot.** The foot of the window says so in a word, and Settings in a sentence: offline, a sign-in that has ended, or changes that could not be sent. Nothing is lost by any of them: the changes wait.
+- **Optional end-to-end encryption (`GSD-E2EE-v1`).** When enabled on the server, Settings offers client-side AES-256-GCM encryption (with PBKDF2-SHA256 passphrase wrapping, a 56-character Crockford Base32 Recovery Key, DEK storage via `secret-tool` or an owner-only `0600` file, full DEK rotation, MCP key JSON export, and Polkit `auth_self` unlocked-device passphrase recovery on system-packaged installs).
+- **When it cannot.** The foot of the window says so in a word, and Settings in a sentence: offline, locked encryption vault, a sign-in that has ended, or changes that could not be sent. Nothing is lost by any of them: the changes wait.
 
 Sync is for the tasks in the usual place. A run with `--data` never signs in and never syncs.
 

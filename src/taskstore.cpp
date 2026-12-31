@@ -1437,7 +1437,7 @@ bool TaskStore::eraseTasks() {
     const bool erased = atomically([&] {
         return run(QStringLiteral("DELETE FROM tasks")) && run(QStringLiteral("DELETE FROM archived_tasks"))
                && run(QStringLiteral("DELETE FROM deleted_tasks")) && run(QStringLiteral("DELETE FROM sync_queue"))
-               && run(QStringLiteral("DELETE FROM settings WHERE key IN ('sync.cursor', 'sync.resurrect')"));
+               && run(QStringLiteral("DELETE FROM settings WHERE key IN ('sync.cursor', 'sync.resurrect', 'e2ee.cursor')"));
     });
     if (!erased)
         return false;
@@ -1453,7 +1453,7 @@ bool TaskStore::clearSyncState() {
         return false;
     return atomically([&] {
         return run(QStringLiteral("DELETE FROM sync_queue"))
-               && run(QStringLiteral("DELETE FROM settings WHERE key IN ('sync.cursor', 'sync.resurrect', 'sync.contract')"));
+               && run(QStringLiteral("DELETE FROM settings WHERE key IN ('sync.cursor', 'sync.resurrect', 'sync.contract', 'e2ee.cursor')"));
     });
 }
 
@@ -1469,7 +1469,7 @@ bool TaskStore::eraseAllData() {
                                      "'escalationWindow', 'weeklySweep.lastSweptAt', "
                                      "'weeklySweep.reminder', 'weeklySweep.reminderFired', "
                                      "'sync.cursor', 'sync.resurrect', 'sync.owner', 'sync.contract', "
-                                     "'sync.auto', 'sync.intervalMinutes')"));
+                                     "'sync.auto', 'sync.intervalMinutes', 'e2ee.cursor', 'e2ee.pin')"));
     });
     if (!erased)
         return false;

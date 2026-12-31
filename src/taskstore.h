@@ -213,6 +213,10 @@ public:
     // belongs to; and the ids of deletes dropped at a sign-in.
     QString syncCursor() const { return setting(QStringLiteral("sync.cursor")); }
     void setSyncCursor(const QString &cursor) { setSetting(QStringLiteral("sync.cursor"), cursor); }
+    QString encryptedSyncCursor() const { return setting(QStringLiteral("e2ee.cursor")); }
+    void setEncryptedSyncCursor(const QString &cursor) { setSetting(QStringLiteral("e2ee.cursor"), cursor); }
+    QString e2eePinJson() const { return setting(QStringLiteral("e2ee.pin")); }
+    void setE2eePinJson(const QString &pinJson) { setSetting(QStringLiteral("e2ee.pin"), pinJson); }
     int pullContractVersion() const { return setting(QStringLiteral("sync.contract")).toInt(); }
     void setPullContractVersion(int version) { setSetting(QStringLiteral("sync.contract"), QString::number(version)); }
     QString deviceId();

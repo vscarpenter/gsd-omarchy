@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # The one place the version is written: the binary says it for `gsd
 # --version`, and a release is tagged v<this>.
-project(gsd VERSION 0.2.1 LANGUAGES CXX)
+project(gsd VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Sql Test)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 # Everything but main.cpp, shared by the app and the tests, so each source
 # compiles once and a new file in src/ needs no line here.
@@ -20,7 +21,7 @@ list(REMOVE_ITEM gsd_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
 add_library(gsd_core STATIC ${gsd_sources})
 target_include_directories(gsd_core PUBLIC src)
 target_link_libraries(gsd_core PUBLIC
-  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Sql)
+  Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Sql OpenSSL::Crypto)
 target_compile_options(gsd_core PUBLIC -Wall -Wextra)
 
 add_executable(gsd src/main.cpp src/resources.qrc)
@@ -47,4 +48,5 @@ include(GNUInstallDirs)
 install(TARGETS gsd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/gsd.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES share/gsd.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES share/com.gsdtaskmanager.gsd.policy DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
 install(FILES LICENSE THIRD_PARTY_NOTICES.md DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/gsd)

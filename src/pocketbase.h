@@ -60,6 +60,27 @@ public:
     void deleteUserRecord(const QString &userId) override;
     void revokeAllSessions() override;
 
+    QJsonObject fetchVaultStatus() override;
+    QJsonObject createVault(const QJsonObject &req) override;
+    QJsonObject patchVault(const QJsonObject &req) override;
+    QJsonObject resetVault(const QJsonObject &req) override;
+    TaskListPage fetchMigrationSource(int page, int perPage = 50) override;
+    void uploadMigrationBatch(const QJsonObject &req) override;
+    QJsonObject finalizeMigration() override;
+    void abortMigration() override;
+    QJsonObject startRotation(const QJsonObject &req) override;
+    QJsonObject fetchRotationSource(int perPage = 50) override;
+    void uploadRotationBatch(const QJsonObject &req) override;
+    QJsonObject finalizeRotation(const QJsonObject &req) override;
+    QJsonObject abortRotation(const QJsonObject &req) override;
+    QString revokeOtherSessions() override;
+    TaskListPage listEncryptedTasks(int page, const QString &updatedCursor) override;
+    QJsonObject createEncryptedTask(const QJsonObject &wire) override;
+    void updateEncryptedTaskGuarded(const QString &recordId, const QString &expectedVersion,
+                                    const QJsonObject &wire) override;
+    void deleteEncryptedTaskGuarded(const QString &recordId, const QString &expectedVersion) override;
+    void eraseAllEncryptedTasks() override;
+
     QList<OAuthProvider> authMethods();
     AuthResult authWithOAuth2(const QString &provider, const QString &code, const QString &codeVerifier,
                               const QString &redirectUrl);
@@ -72,7 +93,7 @@ public slots:
 
 private:
     QByteArray execute(const QByteArray &verb, const QString &path, const QByteArray &body = {},
-                       bool authenticated = true);
+                       bool authenticated = true, int timeoutMs = 30000);
 
     QString m_baseUrl;
     std::function<QString()> m_token;

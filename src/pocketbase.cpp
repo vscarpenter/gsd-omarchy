@@ -41,6 +41,12 @@ QString guardedPath(const QString &recordId) {
     return QStringLiteral("/api/gsd/tasks/") + QString::fromLatin1(QUrl::toPercentEncoding(recordId));
 }
 
+QString guardedEncryptedPath(const QString &recordId) {
+    return QStringLiteral("/api/gsd/encrypted-tasks/") + QString::fromLatin1(QUrl::toPercentEncoding(recordId));
+}
+
+constexpr int kBatchTimeoutMs = 90000;
+
 } // namespace
 
 PocketBaseApi::PocketBaseApi(const QString &baseUrl, std::function<QString()> token, QObject *parent)
@@ -51,13 +57,14 @@ void PocketBaseApi::abort() {
         m_reply->abort();
 }
 
-QByteArray PocketBaseApi::execute(const QByteArray &verb, const QString &path, const QByteArray &body, bool authenticated) {
+QByteArray PocketBaseApi::execute(const QByteArray &verb, const QString &path, const QByteArray &body,
+                                  bool authenticated, int timeoutMs) {
     if (!m_network)
         m_network = new QNetworkAccessManager(this);
     QNetworkRequest request{QUrl(m_baseUrl + path)};
     // A server that stops answering fails the request; it does not hold
     // the sync for ever.
-    request.setTransferTimeout(30000);
+    request.setTransferTimeout(timeoutMs);
     if (authenticated) {
         if (const QString token = m_token(); !token.isEmpty())
             request.setRawHeader("Authorization", token.toUtf8());
@@ -81,6 +88,8 @@ QByteArray PocketBaseApi::execute(const QByteArray &verb, const QString &path, c
         throw RateLimited();
     if (status == 412)
         throw VersionConflict();
+    if (status == 409)
+        throw VaultConflict(QString::fromUtf8(answer));
     if (status == 401 || status == 403)
         throw Unauthorized(status);
     throw HttpError(status, QString::fromUtf8(answer));
@@ -148,6 +157,148 @@ void PocketBaseApi::deleteUserRecord(const QString &userId) {
 
 void PocketBaseApi::revokeAllSessions() {
     execute("DELETE", QStringLiteral("/api/gsd/sessions"));
+}
+
+QJsonObject PocketBaseApi::fetchVaultStatus() {
+    try {
+        return QJsonDocument::fromJson(execute("GET", QStringLiteral("/api/gsd/e2ee/vault"))).object();
+    } catch (const HttpError &err) {
+        if (err.code == 404) {
+            return {{QStringLiteral("hasVault"), false},
+                    {QStringLiteral("enrollEnabled"), false},
+                    {QStringLiteral("accountMode"), QStringLiteral("legacy_opt_in")}};
+        }
+        throw;
+    }
+}
+
+QJsonObject PocketBaseApi::createVault(const QJsonObject &req) {
+    const QJsonObject resp =
+        QJsonDocument::fromJson(execute("POST", QStringLiteral("/api/gsd/e2ee/vault"), json(req))).object();
+    return resp.value(QStringLiteral("vault")).toObject();
+}
+
+QJsonObject PocketBaseApi::patchVault(const QJsonObject &req) {
+    const QJsonObject resp =
+        QJsonDocument::fromJson(execute("PATCH", QStringLiteral("/api/gsd/e2ee/vault"), json(req))).object();
+    return resp.value(QStringLiteral("vault")).toObject();
+}
+
+QJsonObject PocketBaseApi::resetVault(const QJsonObject &req) {
+    const QJsonObject resp =
+        QJsonDocument::fromJson(
+            execute("POST", QStringLiteral("/api/gsd/e2ee/vault/reset"), json(req), true, kBatchTimeoutMs))
+            .object();
+    return resp.value(QStringLiteral("vault")).toObject();
+}
+
+TaskListPage PocketBaseApi::fetchMigrationSource(int page, int perPage) {
+    const QByteArray raw =
+        execute("GET", QStringLiteral("/api/gsd/e2ee/migration-source?page=%1&perPage=%2").arg(page).arg(perPage),
+                {}, true, kBatchTimeoutMs);
+    const QJsonObject envelope = QJsonDocument::fromJson(raw).object();
+    TaskListPage result;
+    for (const QJsonValue &item : envelope.value(QStringLiteral("items")).toArray())
+        if (item.isObject() && item.toObject().value(QStringLiteral("task_id")).isString())
+            result.items << item.toObject();
+    result.page = envelope.value(QStringLiteral("page")).toInt(page);
+    result.totalPages = envelope.value(QStringLiteral("totalPages")).toInt(1);
+    result.totalItems = envelope.value(QStringLiteral("totalItems")).toInt(static_cast<int>(result.items.size()));
+    return result;
+}
+
+void PocketBaseApi::uploadMigrationBatch(const QJsonObject &req) {
+    execute("POST", QStringLiteral("/api/gsd/e2ee/migrate-batch"), json(req), true, kBatchTimeoutMs);
+}
+
+QJsonObject PocketBaseApi::finalizeMigration() {
+    return QJsonDocument::fromJson(
+               execute("POST", QStringLiteral("/api/gsd/e2ee/finalize-migration"), {}, true, kBatchTimeoutMs))
+        .object();
+}
+
+void PocketBaseApi::abortMigration() {
+    execute("POST", QStringLiteral("/api/gsd/e2ee/abort-migration"), {}, true, kBatchTimeoutMs);
+}
+
+QJsonObject PocketBaseApi::startRotation(const QJsonObject &req) {
+    return QJsonDocument::fromJson(execute("POST", QStringLiteral("/api/gsd/e2ee/rotation/start"), json(req)))
+        .object();
+}
+
+QJsonObject PocketBaseApi::fetchRotationSource(int perPage) {
+    return QJsonDocument::fromJson(
+               execute("GET", QStringLiteral("/api/gsd/e2ee/rotation/source?perPage=%1").arg(perPage), {}, true,
+                       kBatchTimeoutMs))
+        .object();
+}
+
+void PocketBaseApi::uploadRotationBatch(const QJsonObject &req) {
+    execute("POST", QStringLiteral("/api/gsd/e2ee/rotation/batch"), json(req), true, kBatchTimeoutMs);
+}
+
+QJsonObject PocketBaseApi::finalizeRotation(const QJsonObject &req) {
+    const QJsonObject resp =
+        QJsonDocument::fromJson(
+            execute("POST", QStringLiteral("/api/gsd/e2ee/rotation/finalize"), json(req), true, kBatchTimeoutMs))
+            .object();
+    return resp.value(QStringLiteral("vault")).toObject();
+}
+
+QJsonObject PocketBaseApi::abortRotation(const QJsonObject &req) {
+    const QJsonObject resp =
+        QJsonDocument::fromJson(
+            execute("POST", QStringLiteral("/api/gsd/e2ee/rotation/abort"), json(req), true, kBatchTimeoutMs))
+            .object();
+    return resp.value(QStringLiteral("vault")).toObject();
+}
+
+QString PocketBaseApi::revokeOtherSessions() {
+    const QJsonObject resp =
+        QJsonDocument::fromJson(execute("POST", QStringLiteral("/api/gsd/sessions/revoke-others"))).object();
+    return resp.value(QStringLiteral("token")).toString();
+}
+
+TaskListPage PocketBaseApi::listEncryptedTasks(int page, const QString &updatedCursor) {
+    const QString filter =
+        QString::fromLatin1(QUrl::toPercentEncoding(QStringLiteral("updated >= \"%1\"").arg(updatedCursor)));
+    const QByteArray raw = execute(
+        "GET",
+        QStringLiteral("/api/collections/encrypted_tasks/records?page=%1&perPage=200&sort=updated,id&filter=%2")
+            .arg(page)
+            .arg(filter));
+    const QJsonObject envelope = QJsonDocument::fromJson(raw).object();
+    TaskListPage result;
+    for (const QJsonValue &item : envelope.value(QStringLiteral("items")).toArray())
+        if (item.isObject() && item.toObject().value(QStringLiteral("task_id")).isString())
+            result.items << item.toObject();
+    result.page = envelope.value(QStringLiteral("page")).toInt(page);
+    result.totalPages = envelope.value(QStringLiteral("totalPages")).toInt(1);
+    result.totalItems = envelope.value(QStringLiteral("totalItems")).toInt(static_cast<int>(result.items.size()));
+    return result;
+}
+
+QJsonObject PocketBaseApi::createEncryptedTask(const QJsonObject &wire) {
+    const QJsonObject created =
+        QJsonDocument::fromJson(
+            execute("POST", QStringLiteral("/api/collections/encrypted_tasks/records"), json(wire)))
+            .object();
+    if (!created.value(QStringLiteral("id")).isString() || !created.value(QStringLiteral("task_id")).isString())
+        throw HttpError(200, QStringLiteral("unparseable encrypted create response"));
+    return created;
+}
+
+void PocketBaseApi::updateEncryptedTaskGuarded(const QString &recordId, const QString &expectedVersion,
+                                               const QJsonObject &wire) {
+    execute("PATCH", guardedEncryptedPath(recordId), json({{"expected_version", expectedVersion}, {"data", wire}}));
+}
+
+void PocketBaseApi::deleteEncryptedTaskGuarded(const QString &recordId, const QString &expectedVersion) {
+    execute("DELETE", guardedEncryptedPath(recordId), json({{"expected_version", expectedVersion}}));
+}
+
+void PocketBaseApi::eraseAllEncryptedTasks() {
+    execute("DELETE", QStringLiteral("/api/gsd/encrypted-tasks"), {}, true, kBatchTimeoutMs);
 }
 
 QList<OAuthProvider> PocketBaseApi::authMethods() {

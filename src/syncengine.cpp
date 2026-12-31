@@ -61,9 +61,9 @@ PullMerge pullMerge(int storedContract, const std::optional<MergeRow> &local, co
 } // namespace
 
 SyncEngine::SyncEngine(SyncRemote &remote, StoreGate gate, std::function<QDateTime()> clock,
-                       std::function<QString()> ownerId, int throttleMs)
+                       std::function<QString()> ownerId, int throttleMs, E2eeSyncContext *e2ee)
     : m_remote(remote), m_gate(std::move(gate)), m_clock(std::move(clock)), m_ownerId(std::move(ownerId)),
-      m_throttleMs(throttleMs) {}
+      m_throttleMs(throttleMs), m_e2ee(e2ee) {}
 
 SyncResult SyncEngine::run(bool triggeredByUser) {
     const QDateTime startedAt = m_clock();
@@ -74,23 +74,55 @@ SyncResult SyncEngine::run(bool triggeredByUser) {
         const QString owner = m_ownerId();
         if (owner.isEmpty())
             throw NotSignedIn();
-        const PullOutcome pulled = pull(owner);
+
+        std::optional<ActiveE2ee> activeE2ee;
+        if (m_e2ee && m_e2ee->keyStore) {
+            const QJsonObject statusResp = m_remote.fetchVaultStatus();
+            const auto pin = store([&](TaskStore &s) { return E2eeStateEvaluator::loadPin(s, owner); });
+            const auto storedKey = m_e2ee->keyStore->load(owner);
+            const E2eeStatus e2eeStatus = E2eeStateEvaluator::evaluate(owner, statusResp, pin, storedKey);
+            result.e2eeState = e2eeStatus.stateName();
+            if (m_e2ee->onStatusEvaluated)
+                m_e2ee->onStatusEvaluated(e2eeStatus);
+            if (e2eeStatus.pausesSync()) {
+                result.paused = true;
+                result.status = QStringLiteral("paused");
+                result.failedItems = static_cast<int>(store([](TaskStore &s) { return s.failedQueue().size(); }));
+                return result;
+            }
+            if (e2eeStatus.kind == E2eeStateKind::Active) {
+                const QString vaultUuid = e2eeStatus.vault.value(QStringLiteral("vault_uuid")).toString();
+                const int vaultVersion = e2eeStatus.vault.value(QStringLiteral("vault_version")).toInt(1);
+                const int keyVersion = e2eeStatus.vault.value(QStringLiteral("key_version")).toInt(1);
+                if (!pin || pin->vaultVersion != vaultVersion || pin->keyVersion != keyVersion) {
+                    write([&](TaskStore &s) {
+                        E2eeStateEvaluator::savePin(s, E2eePin{owner, vaultUuid, vaultVersion, keyVersion});
+                    });
+                }
+                activeE2ee = ActiveE2ee{storedKey->dekBytes(), keyVersion};
+            }
+        }
+
+        const ActiveE2ee *e2eePtr = activeE2ee ? &*activeE2ee : nullptr;
+        const PullOutcome pulled = pull(owner, e2eePtr);
         result.pulled = pulled.pulled;
         result.conflicts = pulled.conflicts;
         // A failure in this step, but for a session that ended, is no
         // reason to hold every upload back.
         try {
-            result.pulled += resurrectOnSight(owner);
+            result.pulled += resurrectOnSight(owner, e2eePtr);
         } catch (const StaleSyncSession &) {
             throw;
         } catch (const IdentityMismatch &) {
             throw;
         } catch (const Unauthorized &) {
             throw;
+        } catch (const E2eeCryptoError &) {
+            throw;
         } catch (const SyncError &) {
         }
-        push(owner, result.pushed, pushFailures);
-        reconcileDeletions(owner);
+        push(owner, e2eePtr, result.pushed, pushFailures);
+        reconcileDeletions(owner, e2eePtr);
         // The one full pull is spent only by a run that finished: a token
         // the server refuses lists as an empty account, and that run does
         // not get this far.
@@ -104,9 +136,15 @@ SyncResult SyncEngine::run(bool triggeredByUser) {
     } catch (const Unauthorized &failure) {
         result.error = QString::fromStdString(failure.what());
         result.notSignedIn = result.sessionRefused = failure.endsSession();
+        if (failure.endsSession() && m_e2ee && m_e2ee->keyStore) {
+            // Wipe DEK on 401 while preserving TOFU pin (plan §4.2).
+            m_e2ee->keyStore->clear();
+        }
     } catch (const NetworkError &failure) {
         result.error = QString::fromStdString(failure.what());
         result.offline = true;
+    } catch (const E2eeCryptoError &failure) {
+        result.error = QString::fromStdString(failure.what());
     } catch (const SyncError &failure) {
         result.error = QString::fromStdString(failure.what());
     }
@@ -154,12 +192,14 @@ void SyncEngine::fence(const QString &owner) {
 
 // Every page of a listing, or a throw: never part of one.
 QList<QJsonObject> SyncEngine::listAll(SyncRemote &remote, const QString &cursor,
-                                         const std::function<void(const TaskListPage &)> &onPage) {
+                                         const std::function<void(const TaskListPage &)> &onPage,
+                                         bool encrypted) {
     QList<QJsonObject> all;
     QSet<QString> seen;
     int expectedTotal = -1;
     for (int page = 1;; ++page) {
-        const TaskListPage result = remote.listTasks(page, cursor);
+        const TaskListPage result =
+            encrypted ? remote.listEncryptedTasks(page, cursor) : remote.listTasks(page, cursor);
         if (result.totalItems > maxRemoteTasks)
             throw RemoteListingIncomplete(QStringLiteral("totalItems %1 exceeds cap %2").arg(result.totalItems).arg(maxRemoteTasks));
         if (result.page != page)
@@ -189,13 +229,14 @@ QList<QJsonObject> SyncEngine::listAll(SyncRemote &remote, const QString &cursor
     return all;
 }
 
-QList<QJsonObject> SyncEngine::listAll(const QString &cursor, const std::function<void(const TaskListPage &)> &onPage) {
-    return listAll(m_remote, cursor, onPage);
+QList<QJsonObject> SyncEngine::listAll(const QString &cursor, const std::function<void(const TaskListPage &)> &onPage,
+                                       bool encrypted) {
+    return listAll(m_remote, cursor, onPage, encrypted);
 }
 
-QHash<QString, SyncEngine::RemoteEntry> SyncEngine::fetchRemoteIndex() {
+QHash<QString, SyncEngine::RemoteEntry> SyncEngine::fetchRemoteIndex(const ActiveE2ee *activeE2ee) {
     QHash<QString, RemoteEntry> index;
-    for (const QJsonObject &wire : listAll(PbDates::epochCursor)) {
+    for (const QJsonObject &wire : listAll(PbDates::epochCursor, {}, activeE2ee != nullptr)) {
         const QString version = wire.value("client_updated_at").toString();
         index.insert(wire.value("task_id").toString(),
                      {wire.value("id").toString(), version, PbDates::parse(version), wire.value("device_id").toString()});
@@ -227,75 +268,95 @@ bool SyncEngine::hasQueued(const QString &taskId, bool deletes) {
     });
 }
 
-SyncEngine::PullOutcome SyncEngine::pull(const QString &owner) {
+SyncEngine::PullOutcome SyncEngine::pull(const QString &owner, const ActiveE2ee *activeE2ee) {
     PullOutcome outcome;
     QDateTime maxApplied;
     const QDateTime now = m_clock();
-    const QString stored = store([](TaskStore &s) { return s.syncCursor(); });
+    const QString stored = store([&](TaskStore &s) {
+        return activeE2ee ? s.encryptedSyncCursor() : s.syncCursor();
+    });
     const int contract = store([](TaskStore &s) { return s.pullContractVersion(); });
     // An older build stored rows without a field this one reads, behind
     // its cursor: pull everything once and merge, before a push could
     // send that field empty.
     const bool backfill = contract < pullContractVersion;
     const QString cursor = backfill || stored.isEmpty() ? PbDates::epochCursor : stored;
-    listAll(cursor, [&](const TaskListPage &page) {
-        for (const QJsonObject &wire : page.items) {
-            const QString taskId = wire.value("task_id").toString();
-            const std::optional<Task> existing = store([&](TaskStore &s) { return s.task(taskId); });
-            // A task that comes back over its tombstone merges into that
-            // row, so what is this device's own survives.
-            const std::optional<Task> buried =
-                existing ? existing : store([&](TaskStore &s) { return s.buriedTask(taskId); });
-            const std::optional<Task> mapped = WireMapper::pull(wire, buried ? &*buried : nullptr);
-            if (!mapped)
-                continue;
-            fence(owner);
-            if (!resolveTombstone(mapped->id, mapped->updatedAt, now))
-                continue;
-            Task incoming = *mapped;
-            incoming.updatedAt = RemoteStamp::capped(mapped->updatedAt, now);
-            // A stamp from the far future does not overrule a write that
-            // waits here: the push heals the record instead.
-            const bool heldOff = RemoteStamp::isPastCeiling(mapped->updatedAt, now) && hasQueued(taskId, false);
-            if (heldOff && !existing)
-                continue;
-            MergeRow remoteRow = rowOf(incoming);
-            if (heldOff)
-                remoteRow.updatedAt = existing->updatedAt.toMSecsSinceEpoch() - 1;
-            const PullMerge merge =
-                pullMerge(contract, existing ? std::optional<MergeRow>(rowOf(*existing)) : std::nullopt, remoteRow);
-            if (merge.action == PullAction::None)
-                continue;
-            if (merge.action == PullAction::CopyFields) {
-                Task kept = *existing;
-                kept.focusDate = merge.row.focusDate;
-                kept.focusRank = merge.row.focusRank;
-                // Saved for later only when it can be: a completion or a
-                // running timer here is the newer word.
-                if (!kept.completed && !TimeTracking::runningSince(kept))
-                    kept.savedAt = merge.row.savedAt;
-                fence(owner);
-                write([&](TaskStore &s) { s.upsertFromRemote(kept); });
-                m_touched << kept.id;
-                continue;
+    listAll(
+        cursor,
+        [&](const TaskListPage &page) {
+            // Fail-closed: decrypt every record in the page before applying or advancing cursor.
+            QList<QJsonObject> records;
+            records.reserve(page.items.size());
+            if (activeE2ee) {
+                for (const QJsonObject &enc : page.items)
+                    records << E2eeWireMapper::decrypt(enc, activeE2ee->dek);
+            } else {
+                records = page.items;
             }
-            if (merge.conflict)
-                ++outcome.conflicts;
-            fence(owner);
-            write([&](TaskStore &s) { s.upsertFromRemote(incoming); });
-            m_touched << incoming.id;
-            ++outcome.pulled;
-            const QDateTime stamp = PbDates::parse(wire.value("updated").toString());
-            if (stamp.isValid() && (!maxApplied.isValid() || stamp > maxApplied))
-                maxApplied = stamp;
-        }
-    });
+            for (const QJsonObject &wire : records) {
+                const QString taskId = wire.value("task_id").toString();
+                const std::optional<Task> existing = store([&](TaskStore &s) { return s.task(taskId); });
+                // A task that comes back over its tombstone merges into that
+                // row, so what is this device's own survives.
+                const std::optional<Task> buried =
+                    existing ? existing : store([&](TaskStore &s) { return s.buriedTask(taskId); });
+                const std::optional<Task> mapped = WireMapper::pull(wire, buried ? &*buried : nullptr);
+                if (!mapped)
+                    continue;
+                fence(owner);
+                if (!resolveTombstone(mapped->id, mapped->updatedAt, now))
+                    continue;
+                Task incoming = *mapped;
+                incoming.updatedAt = RemoteStamp::capped(mapped->updatedAt, now);
+                // A stamp from the far future does not overrule a write that
+                // waits here: the push heals the record instead.
+                const bool heldOff = RemoteStamp::isPastCeiling(mapped->updatedAt, now) && hasQueued(taskId, false);
+                if (heldOff && !existing)
+                    continue;
+                MergeRow remoteRow = rowOf(incoming);
+                if (heldOff)
+                    remoteRow.updatedAt = existing->updatedAt.toMSecsSinceEpoch() - 1;
+                const PullMerge merge =
+                    pullMerge(contract, existing ? std::optional<MergeRow>(rowOf(*existing)) : std::nullopt, remoteRow);
+                if (merge.action == PullAction::None)
+                    continue;
+                if (merge.action == PullAction::CopyFields) {
+                    Task kept = *existing;
+                    kept.focusDate = merge.row.focusDate;
+                    kept.focusRank = merge.row.focusRank;
+                    // Saved for later only when it can be: a completion or a
+                    // running timer here is the newer word.
+                    if (!kept.completed && !TimeTracking::runningSince(kept))
+                        kept.savedAt = merge.row.savedAt;
+                    fence(owner);
+                    write([&](TaskStore &s) { s.upsertFromRemote(kept); });
+                    m_touched << kept.id;
+                    continue;
+                }
+                if (merge.conflict)
+                    ++outcome.conflicts;
+                fence(owner);
+                write([&](TaskStore &s) { s.upsertFromRemote(incoming); });
+                m_touched << incoming.id;
+                ++outcome.pulled;
+                const QDateTime stamp = PbDates::parse(wire.value("updated").toString());
+                if (stamp.isValid() && (!maxApplied.isValid() || stamp > maxApplied))
+                    maxApplied = stamp;
+            }
+        },
+        activeE2ee != nullptr);
     fence(owner);
     if (maxApplied.isValid()) {
         const QString next = PbDates::cursorAfter(maxApplied);
         // A backfill never moves the cursor back.
-        if (!backfill || stored.isEmpty() || next > stored)
-            write([&](TaskStore &s) { s.setSyncCursor(next); });
+        if (!backfill || stored.isEmpty() || next > stored) {
+            write([&](TaskStore &s) {
+                if (activeE2ee)
+                    s.setEncryptedSyncCursor(next);
+                else
+                    s.setSyncCursor(next);
+            });
+        }
     }
     outcome.stampsContract = stored.isEmpty() || backfill;
     return outcome;
@@ -306,17 +367,17 @@ SyncEngine::PullOutcome SyncEngine::pull(const QString &owner) {
 // here is newer than the server's copy. So one listing of the account,
 // with the owner confirmed, brings back each remembered id it finds, and
 // then forgets them.
-int SyncEngine::resurrectOnSight(const QString &owner) {
+int SyncEngine::resurrectOnSight(const QString &owner, const ActiveE2ee *activeE2ee) {
     const QStringList remembered = store([](TaskStore &s) { return s.resurrectOnSight(); });
     if (remembered.isEmpty())
         return 0;
-    const QList<QJsonObject> listing = listAll(PbDates::epochCursor);
+    const QList<QJsonObject> rawListing = listAll(PbDates::epochCursor, {}, activeE2ee != nullptr);
     m_remote.confirmIdentity(owner);
     const QDateTime now = m_clock();
     int pulled = 0;
     QStringList kept;
-    for (const QJsonObject &wire : listing) {
-        const QString taskId = wire.value("task_id").toString();
+    for (const QJsonObject &rawWire : rawListing) {
+        const QString taskId = rawWire.value("task_id").toString();
         if (!remembered.contains(taskId))
             continue;
         // The archive was the last act, so it stands.
@@ -327,6 +388,7 @@ int SyncEngine::resurrectOnSight(const QString &owner) {
             kept << taskId;
             continue;
         }
+        const QJsonObject wire = activeE2ee ? E2eeWireMapper::decrypt(rawWire, activeE2ee->dek) : rawWire;
         const std::optional<Task> existing = store([&](TaskStore &s) { return s.task(taskId); });
         const std::optional<Task> buried =
             existing ? existing : store([&](TaskStore &s) { return s.buriedTask(taskId); });
@@ -358,7 +420,7 @@ int SyncEngine::resurrectOnSight(const QString &owner) {
     return pulled;
 }
 
-void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
+void SyncEngine::push(const QString &owner, const ActiveE2ee *activeE2ee, int &pushed, int &failures) {
     const QList<QueueItem> pending = store([](TaskStore &s) { return s.pendingQueue(); });
     // The index is for the queue. With nothing queued, reconciliation's
     // listing is the only one.
@@ -366,7 +428,7 @@ void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
         return;
     const QString deviceId = store([](TaskStore &s) { return s.deviceId(); });
     const int defaultReminder = store([](TaskStore &s) { return s.reminderSettings().defaultReminder; });
-    QHash<QString, RemoteEntry> index = fetchRemoteIndex();
+    QHash<QString, RemoteEntry> index = fetchRemoteIndex(activeE2ee);
     bool identityConfirmed = false;
     // The version this push wrote for a task, so that a delete of it later
     // in the same push knows the listed version as its own.
@@ -426,10 +488,16 @@ void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
                 const int offset = current && current->notifyBefore ? *current->notifyBefore : defaultReminder;
                 QJsonObject wire = WireMapper::push(sending, deviceId, owner, offset, current.has_value());
                 if (listed) {
+                    // Compute +1ms CAS bump BEFORE encrypting so AAD matches wire column.
                     const QString outgoing = wire.value("client_updated_at").toString();
                     const QString sent = RemoteStamp::guardedVersion(outgoing, remoteEntry.version);
                     wire["client_updated_at"] = sent;
-                    m_remote.updateTaskGuarded(remoteEntry.recordId, remoteEntry.version, wire);
+                    if (activeE2ee) {
+                        const QJsonObject enc = E2eeWireMapper::encrypt(wire, activeE2ee->dek, activeE2ee->keyVersion);
+                        m_remote.updateEncryptedTaskGuarded(remoteEntry.recordId, remoteEntry.version, enc);
+                    } else {
+                        m_remote.updateTaskGuarded(remoteEntry.recordId, remoteEntry.version, wire);
+                    }
                     index.insert(item.taskId, {remoteEntry.recordId, sent, PbDates::parse(sent), deviceId});
                     writtenThisPush.insert(item.taskId, sent);
                     if (sent != outgoing) {
@@ -444,7 +512,10 @@ void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
                         });
                     }
                 } else {
-                    const QJsonObject created = m_remote.createTask(wire);
+                    const QJsonObject created =
+                        activeE2ee ? m_remote.createEncryptedTask(
+                                         E2eeWireMapper::encrypt(wire, activeE2ee->dek, activeE2ee->keyVersion))
+                                   : m_remote.createTask(wire);
                     const QString version = created.value("client_updated_at").toString();
                     index.insert(item.taskId, {created.value("id").toString(), version, PbDates::parse(version),
                                                created.value("device_id").toString()});
@@ -471,8 +542,12 @@ void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
                     write([&](TaskStore &s) { s.markQueueItemDone(item.id); });
                     continue;
                 }
-                if (listed)
-                    m_remote.deleteTaskGuarded(entry.recordId, entry.version);
+                if (listed) {
+                    if (activeE2ee)
+                        m_remote.deleteEncryptedTaskGuarded(entry.recordId, entry.version);
+                    else
+                        m_remote.deleteTaskGuarded(entry.recordId, entry.version);
+                }
                 index.remove(item.taskId);
                 write([&](TaskStore &s) { s.markQueueItemDone(item.id); });
                 ++pushed;
@@ -481,6 +556,8 @@ void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
                 QThread::msleep(static_cast<unsigned long>(m_throttleMs));
         } catch (const RateLimited &) {
             return; // what waits goes on waiting for the next run
+        } catch (const VaultConflict &) {
+            return; // vault migrated or rotated concurrently; stay pending without spending retries
         } catch (const VersionConflict &) {
             continue; // another device wrote since the listing: not charged, and the next run decides
         } catch (const StaleSyncSession &) {
@@ -503,9 +580,9 @@ void SyncEngine::push(const QString &owner, int &pushed, int &failures) {
 // it goes to the trash, where it can be had back; with neither, the delete
 // came from another device and is applied here. A guest's listing is empty
 // too, so nothing is removed until the server confirms the owner.
-void SyncEngine::reconcileDeletions(const QString &owner) {
+void SyncEngine::reconcileDeletions(const QString &owner, const ActiveE2ee *activeE2ee) {
     const QSet<QString> remoteIds = [&] {
-        const QHash<QString, RemoteEntry> index = fetchRemoteIndex();
+        const QHash<QString, RemoteEntry> index = fetchRemoteIndex(activeE2ee);
         return QSet<QString>(index.keyBegin(), index.keyEnd());
     }();
     // Tasks before queues: a task and its queue row are written together,
